@@ -49,11 +49,21 @@ public sealed class GlobalPayServiceBuilder : IPaymentGatewayBuilder
         AddProvider(factory);
 
     /// <summary>
-    /// Overrides the default <see cref="IPaymentRouter"/> implementation.
+    /// Overrides the default <see cref="IPaymentRouter"/> implementation (zero-reflection AOT-safe registration).
     /// </summary>
-    public GlobalPayServiceBuilder UseRouter<TRouter>() where TRouter : class, IPaymentRouter
+    public GlobalPayServiceBuilder UseRouter<TRouter>() where TRouter : class, IPaymentRouter, new()
     {
-        Services.Replace(ServiceDescriptor.Singleton<IPaymentRouter, TRouter>());
+        Services.Replace(ServiceDescriptor.Singleton<IPaymentRouter>(_ => new TRouter()));
+        return this;
+    }
+
+    /// <summary>
+    /// Overrides the default <see cref="IPaymentRouter"/> with an explicit instance.
+    /// </summary>
+    public GlobalPayServiceBuilder UseRouter(IPaymentRouter router)
+    {
+        if (router is null) throw new ArgumentNullException(nameof(router));
+        Services.Replace(ServiceDescriptor.Singleton(router));
         return this;
     }
 }
