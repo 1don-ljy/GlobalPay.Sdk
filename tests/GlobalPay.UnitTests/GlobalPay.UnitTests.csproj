@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <IsAotCompatible>false</IsAotCompatible>
+    <EnableTrimAnalyzer>false</EnableTrimAnalyzer>
+    <EnableSingleFileAnalyzer>false</EnableSingleFileAnalyzer>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\GlobalPay.Core\GlobalPay.Core.csproj" />
+    <ProjectReference Include="..\..\src\GlobalPay.Providers.Airwallex\GlobalPay.Providers.Airwallex.csproj" />
+    <ProjectReference Include="..\..\src\GlobalPay.Providers.Momo\GlobalPay.Providers.Momo.csproj" />
+    <ProjectReference Include="..\..\src\GlobalPay.Providers.ZaloPay\GlobalPay.Providers.ZaloPay.csproj" />
+    <ProjectReference Include="..\..\src\GlobalPay.Extensions.DependencyInjection\GlobalPay.Extensions.DependencyInjection.csproj" />
+  </ItemGroup>
+</Project>

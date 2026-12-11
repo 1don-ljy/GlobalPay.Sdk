@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net462;netstandard2.0;net8.0</TargetFrameworks>
+    <RootNamespace>GlobalPay.Providers.ZaloPay</RootNamespace>
+    <PackageId>GlobalPay.Providers.ZaloPay</PackageId>
+    <Description>Vietnam ZaloPay v2 payment provider for GlobalPay SDK (CreateOrder, Query, Refund, Dual-Key MAC Webhook verification, Native AOT ready).</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GlobalPay.Core\GlobalPay.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net462'">
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" PrivateAssets="all" />
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+</Project>

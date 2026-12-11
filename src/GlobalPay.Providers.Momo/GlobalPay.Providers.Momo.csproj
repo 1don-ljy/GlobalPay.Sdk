@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net462;netstandard2.0;net8.0</TargetFrameworks>
+    <RootNamespace>GlobalPay.Providers.Momo</RootNamespace>
+    <PackageId>GlobalPay.Providers.Momo</PackageId>
+    <Description>Vietnam MoMo Pay v2 payment provider for GlobalPay SDK (PayWithMethod, DeepLink, VietQR, Refunds, IPN signature verification, Native AOT ready).</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GlobalPay.Core\GlobalPay.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net462'">
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" PrivateAssets="all" />
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+</Project>

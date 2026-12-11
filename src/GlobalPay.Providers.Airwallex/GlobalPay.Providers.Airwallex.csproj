@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net462;netstandard2.0;net8.0</TargetFrameworks>
+    <RootNamespace>GlobalPay.Providers.Airwallex</RootNamespace>
+    <PackageId>GlobalPay.Providers.Airwallex</PackageId>
+    <Description>Airwallex international payment provider for GlobalPay SDK (PaymentIntents, OAuth2 token caching, Refunds, Webhooks, Native AOT ready).</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GlobalPay.Core\GlobalPay.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net462'">
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" PrivateAssets="all" />
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+</Project>
