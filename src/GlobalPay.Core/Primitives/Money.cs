@@ -1,0 +1,126 @@
+using System.Globalization;
+
+namespace GlobalPay;
+
+/// <summary>
+/// ISO-4217 currency representation with built-in decimal exponent rules.
+/// Prevents 100x scaling bugs between zero-decimal currencies (VND, JPY) and two-decimal currencies (USD, EUR).
+/// </summary>
+public readonly struct Currency : IEquatable<Currency>
+{
+    public string Code { get; }
+    public int DecimalDigits { get; }
+
+    public Currency(string code, int? decimalDigits = null)
+    {
+        if (string.IsNullOrWhiteSpace(code) || code.Trim().Length != 3)
+        {
+            throw new ArgumentException("Currency code must be a 3-letter ISO-4217 code.", nameof(code));
+        }
+
+        Code = code.Trim().ToUpperInvariant();
+        DecimalDigits = decimalDigits ?? ResolveDefaultDecimalDigits(Code);
+    }
+
+    public static readonly Currency USD = new("USD", 2);
+    public static readonly Currency EUR = new("EUR", 2);
+    public static readonly Currency GBP = new("GBP", 2);
+    public static readonly Currency HKD = new("HKD", 2);
+    public static readonly Currency SGD = new("SGD", 2);
+    public static readonly Currency CNY = new("CNY", 2);
+    public static readonly Currency AUD = new("AUD", 2);
+    public static readonly Currency VND = new("VND", 0);
+    public static readonly Currency JPY = new("JPY", 0);
+    public static readonly Currency KRW = new("KRW", 0);
+
+    private static int ResolveDefaultDecimalDigits(string code) => code switch
+    {
+        "VND" or "JPY" or "KRW" or "CLP" or "PYG" or "ISK" or "UGX" or "VUV" or "XAF" or "XOF" => 0,
+        "BHD" or "JOD" or "KWD" or "OMR" or "TND" => 3,
+        _ => 2
+    };
+
+    public bool Equals(Currency other) =>
+        string.Equals(Code, other.Code, StringComparison.OrdinalIgnoreCase);
+
+    public override bool Equals(object? obj) => obj is Currency other && Equals(other);
+
+    public override int GetHashCode() =>
+        Code is null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(Code);
+
+    public override string ToString() => Code ?? string.Empty;
+
+    public static bool operator ==(Currency left, Currency right) => left.Equals(right);
+    public static bool operator !=(Currency left, Currency right) => !left.Equals(right);
+}
+
+/// <summary>
+/// Immutable Monetary value object that safely converts between major units (e.g., 10.50 USD)
+/// and minor integer units (e.g., 1050 cents or 150000 VND).
+/// </summary>
+public readonly struct Money : IEquatable<Money>
+{
+    public decimal Amount { get; }
+    public Currency Currency { get; }
+
+    public Money(decimal amount, Currency currency)
+    {
+        if (string.IsNullOrEmpty(currency.Code))
+        {
+            throw new ArgumentException("Currency must be specified.", nameof(currency));
+        }
+
+        Amount = Math.Round(amount, currency.DecimalDigits, MidpointRounding.AwayFromZero);
+        Currency = currency;
+    }
+
+    public static Money FromMajor(decimal majorAmount, Currency currency) => new(majorAmount, currency);
+
+    public static Money FromMajor(decimal majorAmount, string currencyCode) =>
+        new(majorAmount, new Currency(currencyCode));
+
+    public static Money FromMinor(long minorUnits, Currency currency)
+    {
+        decimal divisor = GetScaleFactor(currency.DecimalDigits);
+        return new Money(minorUnits / divisor, currency);
+    }
+
+    public static Money Usd(decimal amount) => new(amount, Currency.USD);
+    public static Money Eur(decimal amount) => new(amount, Currency.EUR);
+    public static Money Sgd(decimal amount) => new(amount, Currency.SGD);
+    public static Money Hkd(decimal amount) => new(amount, Currency.HKD);
+    public static Money Vnd(long amount) => new(amount, Currency.VND);
+
+    /// <summary>
+    /// Returns the amount in minor units (e.g. 10.50 USD -> 1050, 150000 VND -> 150000).
+    /// Used by integer-based gateways like MoMo and ZaloPay.
+    /// </summary>
+    public long ToMinorUnits()
+    {
+        decimal factor = GetScaleFactor(Currency.DecimalDigits);
+        return (long)Math.Round(Amount * factor, 0, MidpointRounding.AwayFromZero);
+    }
+
+    /// <summary>
+    /// Formats major unit amount using InvariantCulture according to the currency's decimal precision.
+    /// </summary>
+    public string ToMajorString() =>
+        Amount.ToString($"F{Currency.DecimalDigits}", CultureInfo.InvariantCulture);
+
+    private static decimal GetScaleFactor(int digits) => digits switch
+    {
+        0 => 1m,
+        1 => 10m,
+        2 => 100m,
+        3 => 1000m,
+        _ => (decimal)Math.Pow(10, digits)
+    };
+
+    public bool Equals(Money other) => Amount == other.Amount && Currency.Equals(other.Currency);
+    public override bool Equals(object? obj) => obj is Money other && Equals(other);
+    public override int GetHashCode() => Amount.GetHashCode() ^ Currency.GetHashCode();
+    public override string ToString() => $"{ToMajorString()} {Currency.Code}";
+
+    public static bool operator ==(Money left, Money right) => left.Equals(right);
+    public static bool operator !=(Money left, Money right) => !left.Equals(right);
+}

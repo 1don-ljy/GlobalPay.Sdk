@@ -1,0 +1,74 @@
+namespace GlobalPay;
+
+/// <summary>
+/// Describes a provider's supported currencies, countries, payment methods, wallet brands, and routing priority.
+/// Used by <see cref="IPaymentRouter"/> to transparently resolve a <see cref="PaymentProviderKey"/>.
+/// </summary>
+public sealed record PaymentProviderDescriptor
+{
+    public required PaymentProviderKey ProviderKey { get; init; }
+    public required string DisplayName { get; init; }
+    public int Priority { get; init; } = 100;
+    public IReadOnlyCollection<string> SupportedCountries { get; init; } = Array.Empty<string>();
+    public IReadOnlyCollection<Currency> SupportedCurrencies { get; init; } = Array.Empty<Currency>();
+    public IReadOnlyCollection<PaymentMethodType> SupportedMethods { get; init; } = Array.Empty<PaymentMethodType>();
+    public IReadOnlyCollection<string> SupportedWalletBrands { get; init; } = Array.Empty<string>();
+}
+
+/// <summary>
+/// Routing criteria supplied when the caller wants the SDK to resolve the best provider automatically.
+/// </summary>
+public sealed record PaymentRouteCriteria
+{
+    public Currency? Currency { get; init; }
+    public string? CountryCode { get; init; }
+    public PaymentMethodType PaymentMethod { get; init; } = PaymentMethodType.Any;
+    public string? WalletBrand { get; init; }
+}
+
+/// <summary>
+/// Core interface implemented by every payment channel provider (Airwallex, MoMo, ZaloPay, etc.).
+/// </summary>
+public interface IPaymentProvider
+{
+    PaymentProviderKey ProviderKey { get; }
+    PaymentProviderDescriptor Descriptor { get; }
+
+    Task<PaymentResult> CreatePaymentAsync(
+        CreatePaymentRequest request,
+        CancellationToken cancellationToken = default);
+
+    Task<PaymentResult> QueryPaymentAsync(
+        QueryPaymentRequest request,
+        CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Capability interface for providers that support full or partial refunds.
+/// </summary>
+public interface IRefundablePaymentProvider : IPaymentProvider
+{
+    Task<RefundResult> RefundAsync(
+        RefundRequest request,
+        CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Capability interface for providers that support webhook sniffing and cryptographic verification.
+/// </summary>
+public interface IWebhookPaymentProvider : IPaymentProvider
+{
+    /// <summary>
+    /// Fast, non-throwing inspection of headers and raw JSON payload to determine whether this provider
+    /// originated the webhook callback.
+    /// </summary>
+    bool CanHandleWebhook(WebhookRawContext context);
+
+    /// <summary>
+    /// Verifies cryptographic signature (HMAC/RSA) and parses the payload into a unified <see cref="WebhookEvent"/>.
+    /// Throws <see cref="WebhookSignatureException"/> if signature verification fails.
+    /// </summary>
+    Task<WebhookEvent> VerifyAndParseWebhookAsync(
+        WebhookRawContext context,
+        CancellationToken cancellationToken = default);
+}
