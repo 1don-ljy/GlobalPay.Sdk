@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Http;
 using System.Text.Json;
 using GlobalPay.Http;
 using GlobalPay.Providers.Airwallex.Models;
@@ -77,7 +78,7 @@ public sealed class AirwallexPaymentProvider : IRefundablePaymentProvider, IWebh
             Descriptor = awxOptions?.StatementDescriptor ?? (string.IsNullOrWhiteSpace(request.Description) ? null : request.Description),
             ReturnUrl = request.ReturnUrl,
             CustomerId = request.CustomerId,
-            Metadata = request.Metadata is not null ? new Dictionary<string, string>(request.Metadata) : null
+            Metadata = CopyMetadata(request.Metadata)
         };
 
         var headers = BuildAuthHeaders(token, awxOptions?.OnBehalfOfAccountId);
@@ -312,6 +313,21 @@ public sealed class AirwallexPaymentProvider : IRefundablePaymentProvider, IWebh
         }
 
         return headers;
+    }
+
+    private static Dictionary<string, string>? CopyMetadata(IReadOnlyDictionary<string, string>? source)
+    {
+        if (source is null || source.Count == 0)
+        {
+            return null;
+        }
+
+        var copy = new Dictionary<string, string>(source.Count);
+        foreach (var kvp in source)
+        {
+            copy[kvp.Key] = kvp.Value;
+        }
+        return copy;
     }
 
     private PaymentResult MapToPaymentResult(AirwallexPaymentIntentResponse response, string? fallbackMerchantOrderId = null)
