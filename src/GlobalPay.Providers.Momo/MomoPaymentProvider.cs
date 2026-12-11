@@ -415,23 +415,26 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
 }
 
 /// <summary>
-/// Fluent builder extensions for registering Vietnam MoMo Pay on <see cref="PaymentGatewayBuilder"/>.
+/// Fluent builder extensions for registering Vietnam MoMo Pay on both <see cref="PaymentGatewayBuilder"/> and DI <c>GlobalPayServiceBuilder</c>.
 /// </summary>
 public static class MomoGatewayBuilderExtensions
 {
-    public static PaymentGatewayBuilder AddMomo(
-        this PaymentGatewayBuilder builder,
+    public static TBuilder AddMomo<TBuilder>(
+        this TBuilder builder,
         MomoOptions options)
+        where TBuilder : IPaymentGatewayBuilder
     {
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (options is null) throw new ArgumentNullException(nameof(options));
 
-        return builder.AddProvider(transport => new MomoPaymentProvider(transport, options));
+        builder.AddProvider(transport => new MomoPaymentProvider(transport, options));
+        return builder;
     }
 
-    public static PaymentGatewayBuilder AddMomo(
-        this PaymentGatewayBuilder builder,
+    public static TBuilder AddMomo<TBuilder>(
+        this TBuilder builder,
         Action<MomoOptions> configure)
+        where TBuilder : IPaymentGatewayBuilder
     {
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (configure is null) throw new ArgumentNullException(nameof(configure));

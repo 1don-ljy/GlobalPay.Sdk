@@ -131,10 +131,19 @@ public sealed class PaymentGateway : IPaymentGateway
 }
 
 /// <summary>
+/// Common contract for registering payment providers on both standalone <see cref="PaymentGatewayBuilder"/>
+/// and dependency-injection <c>GlobalPayServiceBuilder</c>, so each provider's <c>AddXxx</c> extension works everywhere.
+/// </summary>
+public interface IPaymentGatewayBuilder
+{
+    IPaymentGatewayBuilder AddProvider(Func<IPaymentHttpTransport, IPaymentProvider> factory);
+}
+
+/// <summary>
 /// Standalone builder for constructing <see cref="IPaymentGateway"/> in non-DI environments (such as .NET Framework 4.6.2)
 /// while sharing a single unified <see cref="IPaymentHttpTransport"/> instance across all registered channels.
 /// </summary>
-public sealed class PaymentGatewayBuilder
+public sealed class PaymentGatewayBuilder : IPaymentGatewayBuilder
 {
     private readonly List<Func<IPaymentHttpTransport, IPaymentProvider>> _factories = new();
     private IPaymentHttpTransport? _transport;
@@ -165,6 +174,9 @@ public sealed class PaymentGatewayBuilder
         _factories.Add(factory);
         return this;
     }
+
+    IPaymentGatewayBuilder IPaymentGatewayBuilder.AddProvider(Func<IPaymentHttpTransport, IPaymentProvider> factory) =>
+        AddProvider(factory);
 
     public PaymentGatewayBuilder AddProvider(IPaymentProvider provider)
     {

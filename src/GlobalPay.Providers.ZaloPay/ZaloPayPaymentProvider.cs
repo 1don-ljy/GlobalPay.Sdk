@@ -410,23 +410,26 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhoo
 }
 
 /// <summary>
-/// Fluent builder extensions for registering Vietnam ZaloPay on <see cref="PaymentGatewayBuilder"/>.
+/// Fluent builder extensions for registering Vietnam ZaloPay on both <see cref="PaymentGatewayBuilder"/> and DI <c>GlobalPayServiceBuilder</c>.
 /// </summary>
 public static class ZaloPayGatewayBuilderExtensions
 {
-    public static PaymentGatewayBuilder AddZaloPay(
-        this PaymentGatewayBuilder builder,
+    public static TBuilder AddZaloPay<TBuilder>(
+        this TBuilder builder,
         ZaloPayOptions options)
+        where TBuilder : IPaymentGatewayBuilder
     {
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (options is null) throw new ArgumentNullException(nameof(options));
 
-        return builder.AddProvider(transport => new ZaloPayPaymentProvider(transport, options));
+        builder.AddProvider(transport => new ZaloPayPaymentProvider(transport, options));
+        return builder;
     }
 
-    public static PaymentGatewayBuilder AddZaloPay(
-        this PaymentGatewayBuilder builder,
+    public static TBuilder AddZaloPay<TBuilder>(
+        this TBuilder builder,
         Action<ZaloPayOptions> configure)
+        where TBuilder : IPaymentGatewayBuilder
     {
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (configure is null) throw new ArgumentNullException(nameof(configure));

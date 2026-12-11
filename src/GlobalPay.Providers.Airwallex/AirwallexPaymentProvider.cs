@@ -388,23 +388,26 @@ public sealed class AirwallexPaymentProvider : IRefundablePaymentProvider, IWebh
 }
 
 /// <summary>
-/// Fluent builder extensions for registering Airwallex on <see cref="PaymentGatewayBuilder"/>.
+/// Fluent builder extensions for registering Airwallex on both <see cref="PaymentGatewayBuilder"/> and DI <c>GlobalPayServiceBuilder</c>.
 /// </summary>
 public static class AirwallexGatewayBuilderExtensions
 {
-    public static PaymentGatewayBuilder AddAirwallex(
-        this PaymentGatewayBuilder builder,
+    public static TBuilder AddAirwallex<TBuilder>(
+        this TBuilder builder,
         AirwallexOptions options)
+        where TBuilder : IPaymentGatewayBuilder
     {
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (options is null) throw new ArgumentNullException(nameof(options));
 
-        return builder.AddProvider(transport => new AirwallexPaymentProvider(transport, options));
+        builder.AddProvider(transport => new AirwallexPaymentProvider(transport, options));
+        return builder;
     }
 
-    public static PaymentGatewayBuilder AddAirwallex(
-        this PaymentGatewayBuilder builder,
+    public static TBuilder AddAirwallex<TBuilder>(
+        this TBuilder builder,
         Action<AirwallexOptions> configure)
+        where TBuilder : IPaymentGatewayBuilder
     {
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (configure is null) throw new ArgumentNullException(nameof(configure));
