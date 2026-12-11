@@ -1,0 +1,77 @@
+namespace GlobalPay.Providers.Airwallex;
+
+/// <summary>
+/// Configuration options for Airwallex international payment gateway.
+/// </summary>
+public sealed class AirwallexOptions
+{
+    public const string ProductionBaseUrl = "https://api.airwallex.com";
+    public const string SandboxBaseUrl = "https://api-demo.airwallex.com";
+
+    /// <summary>
+    /// Optional custom provider key if multiple Airwallex merchant accounts are registered.
+    /// Defaults to <see cref="PaymentProviders.Airwallex"/> ("airwallex").
+    /// </summary>
+    public PaymentProviderKey ProviderKey { get; set; } = PaymentProviders.Airwallex;
+
+    /// <summary>
+    /// Airwallex API Client ID (sent as x-client-id during authentication).
+    /// </summary>
+    public string ClientId { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Airwallex API Key (sent as x-api-key during authentication).
+    /// </summary>
+    public string ApiKey { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Webhook secret key configured in Airwallex dashboard for verifying x-signature.
+    /// </summary>
+    public string WebhookSecret { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Whether to use the sandbox environment (api-demo.airwallex.com).
+    /// </summary>
+    public bool UseSandbox { get; set; } = true;
+
+    /// <summary>
+    /// Optional override for API base URL.
+    /// </summary>
+    public string? CustomBaseUrl { get; set; }
+
+    /// <summary>
+    /// Routing priority when multiple providers match a route criteria (lower value = higher priority).
+    /// </summary>
+    public int Priority { get; set; } = 100;
+
+    public string GetEffectiveBaseUrl() =>
+        !string.IsNullOrWhiteSpace(CustomBaseUrl)
+            ? CustomBaseUrl!.TrimEnd('/')
+            : (UseSandbox ? SandboxBaseUrl : ProductionBaseUrl);
+
+    public void Validate()
+    {
+        if (string.IsNullOrWhiteSpace(ClientId))
+            throw new ArgumentException("Airwallex ClientId is required.", nameof(ClientId));
+        if (string.IsNullOrWhiteSpace(ApiKey))
+            throw new ArgumentException("Airwallex ApiKey is required.", nameof(ApiKey));
+    }
+}
+
+/// <summary>
+/// Airwallex-specific per-request options (Escape Hatch).
+/// </summary>
+public sealed record AirwallexPaymentOptions : IProviderPaymentOptions
+{
+    public PaymentProviderKey ProviderKey => PaymentProviders.Airwallex;
+
+    /// <summary>
+    /// Optional Airwallex connected account ID (x-on-behalf-of).
+    /// </summary>
+    public string? OnBehalfOfAccountId { get; init; }
+
+    /// <summary>
+    /// Optional descriptor shown on customer bank statement.
+    /// </summary>
+    public string? StatementDescriptor { get; init; }
+}
