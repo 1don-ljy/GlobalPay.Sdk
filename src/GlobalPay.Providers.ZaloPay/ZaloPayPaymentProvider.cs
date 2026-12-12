@@ -56,9 +56,14 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
         }
 
         var zpOptions = request.ProviderOptions as ZaloPayPaymentOptions;
-        long appTime = zpOptions?.ExplicitAppTimeMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var requestId = request.ResolveRequestId();
+        long appTime = zpOptions?.ExplicitAppTimeMs ?? _options.UtcNow().ToUnixTimeMilliseconds();
         long amount = request.Amount.ToMinorUnits();
-        string appTransId = FormatAppTransId(request.MerchantOrderId, appTime);
+        string appTransId = request.ProviderOrderId ?? FormatAppTransId(requestId ?? request.MerchantOrderId, appTime);
+        if (!HasDatePrefix(appTransId) || appTransId.Length > 40 ||
+            !appTransId.StartsWith(VietnamDate(appTime).ToString("yyMMdd_", CultureInfo.InvariantCulture), StringComparison.Ordinal) ||
+            appTransId.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c == '|'))
+            throw new ArgumentException("Expected a current Vietnam date prefix and valid app_trans_id.", nameof(request));
         string appUser = string.IsNullOrWhiteSpace(request.CustomerId) ? _options.DefaultAppUser : request.CustomerId!;
         string itemsJson = string.IsNullOrWhiteSpace(zpOptions?.ItemsJson) ? "[]" : zpOptions!.ItemsJson!;
 
@@ -123,16 +128,24 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
             ZaloPayJsonContext.Default.ZaloPayCreateResponse,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        PaymentStatus status = response.ReturnCode == 1
-            ? PaymentStatus.RequiresAction
-            : PaymentStatus.Failed;
+        PaymentStatus status = response.ReturnCode switch
+        {
+            1 => PaymentStatus.RequiresAction,
+            2 when response.SubReturnCode == -68 => PaymentStatus.Pending,
+            2 => PaymentStatus.Failed,
+            3 => PaymentStatus.Pending,
+            _ => throw new PaymentProtocolException("Invalid ZaloPay create status.", ProviderKey)
+        };
+        bool qr = request.PreferredMethod == PaymentMethodType.QrCode;
+        if (response.ReturnCode == 1 && (qr ? string.IsNullOrWhiteSpace(response.QrCode) :
+            string.IsNullOrWhiteSpace(response.OrderUrl) && string.IsNullOrWhiteSpace(response.ZpTransToken)))
+            throw new PaymentProtocolException("Missing ZaloPay payment action.", ProviderKey);
 
         var nextAction = response.ReturnCode == 1
             ? new PaymentNextAction
             {
-                ActionType = !string.IsNullOrWhiteSpace(response.QrCode) && request.PreferredMethod == PaymentMethodType.QrCode
-                    ? NextActionType.QrCode
-                    : NextActionType.RedirectUrl,
+                ActionType = qr ? NextActionType.QrCode : !string.IsNullOrWhiteSpace(response.OrderUrl)
+                    ? NextActionType.RedirectUrl : NextActionType.ClientSdk,
                 RedirectUrl = response.OrderUrl,
                 QrCodeContent = response.QrCode,
                 ClientSecret = response.ZpTransToken
@@ -144,6 +157,12 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
             ProviderKey = ProviderKey,
             MerchantOrderId = appTransId,
             ProviderTransactionId = response.ZpTransToken ?? appTransId,
+            Identifiers = new PaymentIdentifiers
+            {
+                ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId,
+                PaymentAttemptId = request.PaymentAttemptId, ProviderOrderId = appTransId
+            },
+            RawSubStatusCode = response.SubReturnCode?.ToString(CultureInfo.InvariantCulture),
             Status = status,
             Amount = Money.Vnd(amount),
             NextAction = nextAction,
@@ -158,7 +177,8 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
 
-        string appTransId = request.MerchantOrderId;
+        string appTransId = request.ResolveOrderId(ProviderKey) ?? request.MerchantOrderId;
+        if (string.IsNullOrWhiteSpace(appTransId)) throw new ArgumentException("An app_trans_id is required.");
         string mac = ComputeQueryOrderMac(_options.Key1, _options.AppId, appTransId);
 
         var form = new Dictionary<string, string>
@@ -179,13 +199,26 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
         PaymentStatus status = response.ReturnCode switch
         {
             1 => PaymentStatus.Succeeded,
-            2 => PaymentStatus.Failed,
-            3 => PaymentStatus.Pending,
-            _ => PaymentStatus.Pending
+            2 when response.SubReturnCode == -54 => PaymentStatus.Expired,
+            2 when response.SubReturnCode is -332 or -333 => PaymentStatus.Failed,
+            2 or 3 => PaymentStatus.Pending,
+            _ => throw new PaymentProtocolException("Invalid ZaloPay query status.", ProviderKey)
         };
-
+        string? transaction = response.ZpTransId > 0 ? response.ZpTransId.ToString(CultureInfo.InvariantCulture) : null;
+        if (status == PaymentStatus.Succeeded && (response.IsProcessing || response.Amount <= 0 || transaction == null ||
+            (request.ExpectedAmount is { } expected && Money.Vnd(response.Amount) != expected) ||
+            (request.Payment?.ProviderTransactionId is { } original && original != transaction)))
+            throw new PaymentProtocolException("ZaloPay did not confirm the expected transaction.", ProviderKey);
         return new PaymentResult
         {
+            Identifiers = new PaymentIdentifiers
+            {
+                ProviderKey = ProviderKey,
+                MerchantOrderId = request.Payment != null || request.ProviderOrderId != null ? request.MerchantOrderId : null,
+                PaymentAttemptId = request.Payment?.PaymentAttemptId, ProviderOrderId = appTransId,
+                ProviderTransactionId = status == PaymentStatus.Succeeded ? transaction : null
+            },
+            RawSubStatusCode = response.SubReturnCode?.ToString(CultureInfo.InvariantCulture),
             ProviderKey = ProviderKey,
             MerchantOrderId = appTransId,
             ProviderTransactionId = response.ZpTransId.ToString(CultureInfo.InvariantCulture),
@@ -406,10 +439,10 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
     {
         if (context is null) throw new ArgumentNullException(nameof(context));
 
-        string json = context.GetBodyAsUtf8String();
-        ZaloPayCallbackEnvelope? envelope = JsonSerializer.Deserialize(
-            json,
-            ZaloPayJsonContext.Default.ZaloPayCallbackEnvelope);
+        cancellationToken.ThrowIfCancellationRequested();
+        ZaloPayCallbackEnvelope? envelope;
+        try { envelope = JsonSerializer.Deserialize(context.RawBody.Span, ZaloPayJsonContext.Default.ZaloPayCallbackEnvelope); }
+        catch (JsonException) { throw new WebhookSignatureException("Malformed ZaloPay callback.", ProviderKey); }
 
         if (envelope is null || string.IsNullOrWhiteSpace(envelope.Data) || string.IsNullOrWhiteSpace(envelope.Mac))
         {
@@ -422,17 +455,22 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
             throw new WebhookSignatureException("ZaloPay callback MAC verification failed (Key2 mismatch).", ProviderKey);
         }
 
-        ZaloPayCallbackInnerData? inner = JsonSerializer.Deserialize(
-            envelope.Data,
-            ZaloPayJsonContext.Default.ZaloPayCallbackInnerData);
-
-        if (inner is null)
-        {
-            throw new WebhookSignatureException("Failed to deserialize ZaloPay callback inner 'data' JSON.", ProviderKey);
-        }
+        ZaloPayCallbackInnerData? inner;
+        try { inner = JsonSerializer.Deserialize(envelope.Data, ZaloPayJsonContext.Default.ZaloPayCallbackInnerData); }
+        catch (JsonException ex) { throw new PaymentProtocolException("Malformed ZaloPay callback data.", ProviderKey, ex); }
+        if (inner == null || inner.AppId != _options.AppId)
+            throw new WebhookSignatureException("ZaloPay callback application mismatch.", ProviderKey);
+        if (envelope.Type != 1 || string.IsNullOrWhiteSpace(inner.AppTransId) ||
+            inner.ZpTransId <= 0 || inner.Amount <= 0 || inner.ServerTime > 253402300799999L)
+            throw new PaymentProtocolException("Invalid ZaloPay payment callback.", ProviderKey);
 
         return Task.FromResult(new WebhookEvent
         {
+            Identifiers = new PaymentIdentifiers
+            {
+                ProviderKey = ProviderKey, ProviderOrderId = inner.AppTransId,
+                ProviderTransactionId = inner.ZpTransId.ToString(CultureInfo.InvariantCulture)
+            },
             ProviderKey = ProviderKey,
             EventId = inner.ZpTransId.ToString(CultureInfo.InvariantCulture),
             EventType = "zalopay.payment.succeeded",
@@ -513,7 +551,7 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
     /// </summary>
     public static string FormatAppTransId(string merchantOrderId, long unixTimeMs)
     {
-        if (merchantOrderId.Length > 7 && merchantOrderId[6] == '_')
+        if (HasDatePrefix(merchantOrderId))
         {
             return merchantOrderId;
         }
