@@ -11,7 +11,7 @@ public abstract record WebhookNotification(
     PaymentProviderKey ProviderKey, string EventId, string EventType, string? AccountId);
 
 public sealed record PaymentNotification(WebhookEvent Payment)
-    : WebhookNotification(Payment.ProviderKey, Payment.EventId, Payment.EventType, Payment.Identifiers?.AccountId);
+    : WebhookNotification(Payment.ProviderKey, Payment.EventId, Payment.EventType, Payment.SubscriptionAccountId);
 
 public sealed record RefundNotification(
     PaymentProviderKey ProviderKey, string EventId, string EventType, string? AccountId,

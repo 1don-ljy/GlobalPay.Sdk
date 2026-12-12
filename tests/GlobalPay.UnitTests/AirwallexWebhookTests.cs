@@ -82,6 +82,20 @@ public sealed class AirwallexWebhookTests
     }
 
     [Fact]
+    public async Task SignedSubscriptionIdIsNeverUsedAsDelegatedAccountAuthority()
+    {
+        var direct = Assert.IsType<PaymentNotification>(await Provider().VerifyNotificationAsync(Sign(Payment)));
+        Assert.Equal("merchant", direct.AccountId);
+        Assert.Null(direct.Payment.Identifiers!.AccountId);
+
+        var options = Options();
+        options.OnBehalfOfAccountId = "connected";
+        var platform = Assert.IsType<PaymentNotification>(await Provider(options).VerifyNotificationAsync(Sign(Payment)));
+        Assert.Equal("merchant", platform.AccountId);
+        Assert.Equal("connected", platform.Payment.Identifiers!.AccountId);
+    }
+
+    [Fact]
     public async Task ValidRefundAndUnknownEventsNeverBecomePaymentEvents()
     {
         var provider = Provider();

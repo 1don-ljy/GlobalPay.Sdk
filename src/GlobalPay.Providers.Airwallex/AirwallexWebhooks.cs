@@ -88,13 +88,13 @@ public sealed partial class AirwallexPaymentProvider
 
         return new PaymentNotification(new WebhookEvent
         {
-            ProviderKey = ProviderKey, EventId = envelope.Id, EventType = name,
+            ProviderKey = ProviderKey, EventId = envelope.Id, EventType = name, SubscriptionAccountId = account,
             MerchantOrderId = intent.MerchantOrderId, ProviderTransactionId = intent.Id,
             PaymentStatus = MapPaymentStatus(intent.Status), Amount = ParseMoney(intent.Amount, intent.Currency),
             Identifiers = new PaymentIdentifiers
             {
                 ProviderKey = ProviderKey, MerchantOrderId = intent.MerchantOrderId, ProviderOrderId = intent.Id,
-                ProviderRequestId = intent.RequestId, AccountId = account
+                ProviderRequestId = intent.RequestId, AccountId = _options.OnBehalfOfAccountId
             },
             RawMessage = name, RawStatusCode = intent.Status,
             RecommendedAckBody = "{\"received\":true}", RecommendedAckStatusCode = 200

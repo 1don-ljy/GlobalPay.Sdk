@@ -218,6 +218,8 @@ public sealed record WebhookRawContext
 /// </summary>
 public sealed record WebhookEvent
 {
+    /// <summary>Authenticated subscription identity. Never use it as a delegated API authorization header.</summary>
+    public string? SubscriptionAccountId { get; init; }
     public PaymentIdentifiers? Identifiers { get; init; }
     public string? RawStatusCode { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
