@@ -1,0 +1,43 @@
+name: Verify SDK
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Build all frameworks
+        run: dotnet build GlobalPay.sln -c Release
+      - name: Test payments and host reconciliation
+        run: dotnet test tests/GlobalPay.UnitTests/GlobalPay.UnitTests.csproj -c Release --logger trx --results-directory artifacts/results
+      - name: Compile README examples
+        run: ./eng/Verify-Readme.ps1
+      - name: Compare packages and run legacy and current consumers
+        run: ./eng/Verify-Packages.ps1
+      - name: Run framework-dependent smoke test
+        run: dotnet run --project tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj -c Release
+      - name: Publish trimmed executable
+        run: dotnet publish tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj -c Release -r win-x64 --self-contained true -p:SmokePublishMode=Trimmed -o artifacts/smoke/trim
+      - name: Run trimmed executable
+        run: ./artifacts/smoke/trim/GlobalPay.AotSmokeTest.exe
+      - name: Publish native executable
+        run: dotnet publish tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj -c Release -r win-x64 --self-contained true -p:SmokePublishMode=NativeAot -o artifacts/smoke/aot
+      - name: Run native executable
+        run: ./artifacts/smoke/aot/GlobalPay.AotSmokeTest.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-test-results
+          path: artifacts/results/*.trx
