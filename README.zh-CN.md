@@ -6,7 +6,7 @@ GlobalPay 支持在 .NET Framework 4.6.2、.NET Standard 2.0 和 .NET 8 上接�
 
 **从旧版升级？** 启用 ZaloPay 退款前，请先阅读[升级说明](MIGRATION.md)。渠道受理退款后，退款状态仍为 `Pending`，需要通过退款查询确认最终结果。
 
-商户配置存放在数据库时，可参考[动态多商户架构设计与兼容性评审](docs/dynamic-multi-merchant.md)。文中包含现有版本可用的启动注册示例和尚未实现的运行时配置方案。
+接入多个商户时，可参考[现版启动注册示例与 2.0 统一网关设计](docs/dynamic-multi-merchant.md)和[现有架构影响与兼容性评审](docs/payment-gateway-v2-impact.md)。运行时动态配置仍处于提案阶段。
 
 | NuGet 包 | 功能 |
 | --- | --- |
