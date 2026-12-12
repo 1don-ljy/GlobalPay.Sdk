@@ -6,6 +6,8 @@ GlobalPay supports Airwallex, MoMo and ZaloPay on .NET Framework 4.6.2, .NET Sta
 
 **Upgrading an existing integration?** Read the [migration notes](MIGRATION.md) before enabling ZaloPay refunds. An accepted submission now remains pending until a status query confirms the outcome.
 
+For database-backed merchants, see the [architecture and compatibility review (Chinese)](docs/dynamic-multi-merchant.md). It covers today's startup registration and a proposed runtime configuration API.
+
 | Package | Responsibility |
 | --- | --- |
 | GlobalPay.Core | Money, payment contracts, registry, routing, transport and HMAC utilities |
