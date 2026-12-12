@@ -17,11 +17,13 @@ GlobalPay.sln
 │   ├── GlobalPay.Providers.Momo                 # Vietnam MoMo v2 provider
 │   └── GlobalPay.Providers.ZaloPay              # Vietnam ZaloPay v2 provider
 └── tests/
-    ├── GlobalPay.UnitTests                      # xUnit test suite (official crypto vectors, routing, webhook sniffing, HTTP mocks)
+    ├── GlobalPay.UnitTests                      # xUnit test suite (official crypto vectors, routing, bound notifications, HTTP mocks, store lifecycle)
+    ├── GlobalPay.PackageConsumer                # NuGet-only application compiled by eng/Verify-Packages.ps1
     └── GlobalPay.AotSmokeTest                   # Trimming & Native AOT verification executable
 ```
 
 ### Dependency Direction Rule
+- Both the standalone builder and DI implement `IPaymentRegistrationBuilder`, which extends `IPaymentGatewayBuilder`. Host database integrations belong in the application or `samples/Host`.
 - `GlobalPay.Core` **must never** reference any `GlobalPay.Providers.*` or `Microsoft.Extensions.*` (except polyfill packages for `net462`/`netstandard2.0`).
 - `GlobalPay.Extensions.DependencyInjection` references **only** `GlobalPay.Core` and `Microsoft.Extensions.*`. It **must never** reference specific provider packages.
 - Each `GlobalPay.Providers.<Channel>` package references **only** `GlobalPay.Core` and exposes its registration extension on `IPaymentGatewayBuilder` (which works for both `PaymentGatewayBuilder` and `GlobalPayServiceBuilder`).
@@ -59,7 +61,9 @@ GlobalPay.sln
 
 ---
 
-## 3. Capability Interfaces & Escape Hatches
+## 3. Gateway and Provider Capabilities
+
+Use `IPaymentGateway` as the business entry point. Derive `PaymentScope` from server authorization. Persist the selected `PaymentBinding`, identifiers and effective product before dispatch. Reuse the original binding for queries, refunds and endpoint verification. Configuration credentials are confined to store snapshots and provider factories.
 
 To keep `GlobalPay.Core` clean while supporting rich channel-specific features, capabilities are layered:
 
@@ -69,10 +73,11 @@ To keep `GlobalPay.Core` clean while supporting rich channel-specific features, 
    - `IRefundablePaymentProvider`: `RefundAsync`
    - `IWebhookPaymentProvider`: `CanHandleWebhook` (fast, non-throwing header/payload sniffer) + `VerifyAndParseWebhookAsync`
    - `IPaymentMethodQueryProvider`: `GetAvailablePaymentMethodsAsync`
-3. **Per-Request Escape Hatch** (`CreatePaymentRequest.ProviderOptions` / `ExtraProperties`):
+3. **Per-Request Escape Hatch** (`CreatePaymentRequest.ProviderOptions`):
    - Implement `IProviderPaymentOptions` (e.g., `AirwallexPaymentOptions`, `MomoPaymentOptions`, `ZaloPayPaymentOptions`) for channel-specific request fields without polluting `CreatePaymentRequest`.
-4. **Provider-Exclusive Interface Downcast** (`gateway.GetProvider<TProvider>(key)`):
-   - When a channel has unique APIs (e.g., `IAirwallexPaymentProvider.GetAvailableBanksAsync` or `SendAuthenticatedAsync`), define a public interface `I<Channel>PaymentProvider : IPaymentProvider` in `GlobalPay.Providers.<Channel>` and implement it on the provider class. Callers access it via `gateway.GetProvider<I<Channel>PaymentProvider>(key)` with zero reflection.
+4. **Channel-specific operations** (`PaymentOperation<TRequest, TResult>`)
+   - Provide typed gateway extensions and register their operation objects explicitly with `IPaymentRegistrationBuilder.AddOperation`. Choose whether each operation requires an active registration. Channel packages can use their own provider interfaces internally. Gateway results must never expose a provider or an arbitrary authenticated HTTP client.
+   - Keep payment, refund and unsupported notifications distinct in `VerifyNotificationAsync`. A server-side endpoint determines the binding before signature verification.
 
 ---
 
@@ -93,10 +98,11 @@ When adding a new provider (e.g., `GlobalPay.Providers.Stripe`):
 5. **Implement Provider**:
    - Implement `IPaymentProvider` and applicable capability interfaces (`IRefundablePaymentProvider`, `IWebhookPaymentProvider`, `IPaymentMethodQueryProvider`, plus any `I<Channel>PaymentProvider`).
    - Populate `PaymentProviderDescriptor` accurately (`SupportedCountries`, `SupportedCurrencies`, `SupportedMethods`, `SupportedWalletBrands`, `Priority`) so `DefaultPaymentRouter` can route to it automatically.
-   - Expose an `Add<Channel>(this IPaymentGatewayBuilder builder, Action<<Channel>Options> configure)` extension method.
+   - Implement `IPaymentMerchantIdentity` and provide secret-free descriptors with the registration key, channel key and environment. Check the original identity and any pinned callback endpoint before I/O.
+   - Provide fixed options and explicit binding overloads. The parameterless overload registers the external configuration factory. Both builders must register the same operations. Use the existing Airwallex, MoMo and ZaloPay extensions as examples.
 6. **Add Tests & AOT Verification**:
    - Add unit tests in `tests/GlobalPay.UnitTests/` using `RecordedHttpMessageHandler` and official signature test vectors.
-   - Register and exercise the new provider in `tests/GlobalPay.AotSmokeTest/Program.cs`.
+   - Exercise fixed and dynamic registrations in `tests/GlobalPay.AotSmokeTest/Program.cs`. Verify same-key tenant and environment isolation, credential rotation, missing registrations and revoked access.
 
 ---
 

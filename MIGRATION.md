@@ -1,8 +1,41 @@
-# GlobalPay SDK 升级说明
+# GlobalPay SDK 2.0 迁移指南
 
-适用于从 `6fd5c4f` 升级的宿主。五个 SDK 包的依赖方向及目标框架不变。建议五个包一起升级。先扩展业务存储并部署支持退款待确认的处理逻辑，再为各商户逐步放量。
+## 从 1.x 升级到 2.0.0
 
-## 交易和退款
+**需要修改源代码并重新编译所有网关调用方。** 把 Core、DI 和实际使用的渠道包一起升级到 `2.0.0`。目标框架仍为 `net462`、`netstandard2.0` 和 `net8.0`。可通过 [中文 README](README.zh-CN.md) 或 [English README](README.md) 获取可编译示例，完整 API 对照见[架构影响评审](docs/payment-gateway-v2-impact.md)。
+
+| 1.x 场景 | 2.0 操作 |
+| --- | --- |
+| 固定多商户 | 保留 `AddAirwallex(options)` 等注册。简写默认租户为 `default`、注册 ID 为规范化注册键。自有租户或已有稳定 ID 使用 `AddAirwallex(binding, options)` |
+| 按注册键取 Provider | 使用授权后的 `PaymentScope` 和 `GetRegistrationAsync` 读取无密钥元数据。执行时传 `PaymentBinding`。网关不返回 Provider |
+| 自动路由并创建 | `ResolveBindingAsync` 返回绑定、版本和有效请求。事务提交预留后再 `CreatePaymentAsync`。查单、退款和通知只恢复原绑定 |
+| 枚举与收银台 | `ListRegistrationsAsync(scope)` 仅列出可接新单的商户。`GetPaymentMethodsReportAsync` 在范围内报告部分失败，检查 `BindingFailures`。自动选路和聚合需要一致的目录分页 |
+| 支付与退款通知 | 将受信任端点映射到一个绑定，调用 `VerifyNotificationAsync`。按 `PaymentNotification`、`RefundNotification` 和未知事件分别处理。移除自动猜测商户的代码 |
+| 渠道扩展 | 改用 `GetAirwallexBanksAsync`、`GenerateZaloPayOrderIdAsync`、`GenerateZaloPayRefundRequestIdAsync`、`ValidateZaloPayRefundAsync`、`QueryRefundAsync`。原始授权 HTTP 调用需在受信任的渠道集成中另行审查 |
+| 自定义实现 | 重写网关、装饰器和模拟对象。`IPaymentRouter` 接收描述符集合。固定 Provider 需声明渠道与环境，外部商户还需声明身份并注册显式工厂 |
+
+### 先确定历史归属
+
+1. **建立映射。** 以租户、环境和规范化注册键唯一确定地址。在租户和环境内分配不可复用的注册 ID，记录渠道、收款主体和代收账户。Airwallex 使用 `ClientId` 和 `OnBehalfOfAccountId`，MoMo 使用 `PartnerCode`，ZaloPay 使用 `AppId` 的十进制字符串。
+2. **扩展存储。** 在支付尝试、退款、事件去重和履约记录中保存原绑定或关联到不可变的绑定表。保留尝试号、业务订单号、金额币种与精度、有效产品、渠道编号和预留状态。配置版本用于审计，后续操作根据原绑定核验当前有效版本。
+3. **逐笔回填。** 按旧环境、键、收款主体和生效时间核实归属。不唯一的记录继续交由旧处理方或人工核对。不要直接用今天的配置补齐历史记录。[ZaloPay 示例](samples/Host/ZaloPayHost.cs)仅在宿主明确传入 `importVerifiedLegacyScope: true` 时，才在同一事务迁移已核实的旧分区、退款、回调和履约记录。
+4. **迁移写入。** 新支付在出站前唯一预留，退款同时预留额度。Airwallex 必须提供稳定请求号，可通过 `ProviderRequestId`、`IdempotencyKey` 或 `PaymentAttemptId` 传入。ZaloPay 要先生成并保留 `ProviderOrderId`、`ProviderRefundRequestId`。如果预留已存在，按原编号对账。禁止为未知结果重新生成编号或更换收款主体。
+
+### 数据库接入和切流
+
+- 单一外部 Store 提供按地址读取元数据、按绑定和版本读取密钥快照的能力。按渠道调用无参注册方法。参见 [SQLite 商户存储](samples/Host/SqliteAirwallexStore.cs)。同一主体从固定注册迁到数据库时保持绑定不变，撤出固定地址前冻结写入并排空在途操作，禁止两个来源同时接管地址。
+- 默认逐次读取权威元数据。每次配置、状态或密钥变化都递增版本，提交后把地址和最低版本发到每个节点。`Draining` 拒绝新支付，允许处理原单。`Revoked` 拒绝使用相关凭据，连回调也应隔离复核。切换密钥前为延迟通知准备查单或人工复核流程。
+- 外部配置禁用自定义渠道主机。MoMo 及 ZaloPay 的建单通知地址必须预先绑定为 HTTPS。Airwallex 外部回调必须设置订阅密钥、校验账户和正的时间容差。订阅身份不能用于授权代收。验签后才可按原绑定查单和去重。
+- 首先只读比较新旧系统选出的注册、环境、账户及产品。通过沙箱后按注册切换新单。任一时刻，同一笔支付、退款或通知只交给一个写入方。回滚时停新单、核对在途请求并保留新版的原单服务。只有确认身份、凭据和去重数据均可恢复，才将新单交给旧系统。配置回滚也要使用更高版本。
+- [包检查](eng/Verify-Packages.ps1)验证两个主版本各自的二进制兼容性和[跨版本诊断](eng/ApiChanges-2.0.txt)。同主版本换 DLL 的结果不能外推到 1.x → 2.0。
+
+---
+
+## 历史迁移参考 · 早期版本到 1.x
+
+下文保留从 `6fd5c4f` 升级到 `b209635` 时的字段语义和旧版处理方式，方便核对存量订单。文中的同步入口、自动识别和直接调用 Provider 属于 1.x。继续升级到 2.0 时请应用上面的网关迁移步骤。
+
+### 交易和退款
 
 业务订单可以有多次支付尝试。每次尝试首次出站前先保存环境、商户注册键、业务订单号、尝试号、金额、币种与精度、代收账户、支付产品、渠道订单号或请求号。保存实际选择的注册键。超时后沿用原键和账户追查，避免重新选路。退款按业务退款号单独幂等。
 
@@ -19,7 +52,7 @@
 - ZaloPay 提交受理返回 `Pending`。发送前调用 `GenerateRefundRequestId`，将结果和业务退款号、原支付标识、商户、金额、额度占用一起落库。首次提交传 `ProviderRefundRequestId`。跨日查询仍传原值。只有查询确认成功才记退款完成，只有确定失败才释放额度。未知码、处理中、无记录及通信失败保留占用并安排复核。查询无结算金额时不回填申请金额。
 - 业务拒绝读取统一状态和渠道原码。协议异常是 `PaymentProtocolException`，兼容 `PaymentApiException`。后者的 `ProviderErrorCode` 区分 `TIMEOUT`、`NETWORK_ERROR`、`HTTP_ERROR` 和 `INVALID_RESPONSE`。主动取消透传 `OperationCanceledException`。已经发出的请求即使本地取消也可能已经生效。
 
-## 商户、回调和产品
+### 商户、回调和产品
 
 - 每个商户和环境分配不同的 `PaymentProviderKey`。键不区分大小写，空键或重复键会在网关构造时失败。配置在注册时复制。更换凭据时重建注册实例，以更换实例内的令牌缓存。
 - 同渠道多商户的回调地址由服务端绑定注册键。自动识别遇到多个候选会拒绝。按环境、商户键和稳定事件标识去重。MoMo 的事件标识现在包含请求号及结果码，历史去重表需核对旧请求号记录和已完成状态。验签后核对订单、金额、币种及交易号，将去重、状态更新和履约任务写入同一个事务。终态与新结果冲突时保留审计记录并复核。
@@ -29,7 +62,7 @@
 - MoMo 和 ZaloPay 的国际卡、国内卡分别使用 `EnableInternationalCard`、`EnableDomesticCard`。MoMo 的默认请求类型也可显式启用对应产品。ATM 卡归类为卡支付。ZaloPay 网关会在签名前合并回跳地址和支付选项。只有商户已签约并通过沙箱验证后才打开旧 `CC`、`ATM` 的 `EnableLegacyCardBankCodes`。
 - DI 使用短生命周期命名客户端。独立构建器在 .NET 8 使用两分钟的池内连接生命周期。.NET Framework 端点的 `ConnectionLeaseTimeout` 由宿主评估。诊断钩子仅提供服务源地址及关联号、耗时、状态等摘要。异常中的原始响应可能含敏感信息，避免直接记录。
 
-## 验证与回退
+### 验证与回退
 
 [宿主示例](samples/Host/ZaloPayHost.cs) 使用 SQLite 演示单商户 VND 交易。数据库代码只由测试项目引用。线上需由业务方运行查单调度、复核队列和幂等履约消费者。示例不包含生产数据库迁移、真实商户数据回填和渠道凭据。
 

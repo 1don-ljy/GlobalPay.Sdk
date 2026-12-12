@@ -1,34 +1,32 @@
 # 统一支付网关 | 现有架构影响与兼容性评审
 
-**评审基线为 `b209635`。建议通过[单网关架构设计](dynamic-multi-merchant.md)进入原型验证，按破坏性主版本规划。** 本次只交付设计和评审，现有生产代码及包契约未变。文中“现版”表示仓库基线，“2.0”表示拟议目标。
+**本次实现采用[单网关架构](dynamic-multi-merchant.md)，作为 2.0.0 交付。** 兼容性基线为 `b209635` 的 1.x 契约。第 4 节分别记录了基线实验和当前代码验证。SDK 代码已通过本地离线检查，生产放行仍需满足第 6 节的商户与部署条件。
 
 ## 1. 影响有多大
 
-**对 SDK 核心和现有调用方影响较大，对支付协议影响较小。** 目标是把商户配置来源从业务调用中移除。保留网关的类型名不能保证现有调用、第三方实现或已编译程序兼容。
+**对 SDK 核心和现有调用方影响较大，对支付协议影响较小。** 商户配置来源由宿主启动时决定。保留网关的类型名不能保证现有调用、第三方实现或已编译程序兼容。
 
 | 使用方式 | 影响 | 迁移工作 |
 | --- | --- | --- |
-| 固定商户，显式键支付 | 中 | 启动时配置渠道的写法可保留。为商户补上确定的租户、环境和稳定身份，改用绑定提交。单一范围有条件提供旧键适配 |
+| 固定商户，显式键支付 | 中 | 启动时配置渠道的写法可保留。为商户补上确定的租户、环境和稳定身份，改用绑定提交。可在唯一授权范围内按键调用 `GetRegistrationAsync` |
 | 数据库多商户 | 中至高 | 宿主实现按键读取元数据与按版本加载配置，提供授权和变更通知。应用不再循环构建所有实例 |
 | 自动路由、聚合、自定义路由 | 高 | 候选从完整的进程内实例集改为授权目录中的描述符。宿主需要候选范围、分页与歧义处理 |
 | 持有 Provider 或调用渠道专有 API | 高 | 改为受控操作。业务若依赖任意授权请求，必须先解决该能力的权限边界 |
 | 已上线订单、退款、回调 | 高 | 原绑定持久化、历史数据核对、回调端点映射、去重及跨版本对账均不可省略 |
-| 只依赖金额、币种或协议 DTO | 低 | 计划复用模型与精度规则。重新验证目标包依赖和编译结果 |
+| 只依赖金额、币种或协议 DTO | 低 | 现有模型和精度规则保留。重新验证目标包依赖和编译结果 |
 
-### 当前依赖链
+### 依赖链的变化
 
-现版 [DI 入口](../src/GlobalPay.Extensions.DependencyInjection/GlobalPayServiceCollectionExtensions.cs) 把每个 Provider 注册为单例。首次解析网关时枚举所有实例并调用 [PaymentGateway 构造函数](../src/GlobalPay.Core/Gateway/PaymentGateway.cs)。独立构建器在 `Build()` 时生成相同的固定字典。即使支付方法返回 `Task`，也先同步调用 `GetRequiredProvider`。
-
-因此只在 DI 中注册一个解析器仍无法改变分派。把字典改成并发字典也无法表达租户范围、完整路由候选、旧订单归属及失效后仍被持有的实例。改造应落在网关内部的选择与执行边界。
+1.x 中，DI 和独立构建器都把完整实例集交给网关。即使业务方法返回 `Task`，网关仍先同步取得 Provider。2.0 的[组合入口](../src/GlobalPay.Extensions.DependencyInjection/GlobalPayServiceCollectionExtensions.cs)将固定来源、渠道工厂、受控操作和可选 Store 交给[同一个构建器](../src/GlobalPay.Core/Gateway/PaymentGatewayBuilder.cs)。网关按授权元数据选路，再按原绑定解析实例，运行中新增商户无需重建容器。
 
 ## 2. 逐项审查现有公共接口
 
-[IPaymentGateway](../src/GlobalPay.Core/Abstractions/IPaymentGateway.cs) 有 1 个属性和 12 个方法。下表覆盖全部 13 项。方法名相同但参数从 `PaymentProviderKey` 改为 `PaymentBinding` 时，旧二进制仍需要原签名才能调用。
+1.x 的 `IPaymentGateway` 有 1 个属性和 12 个方法。下表将全部 13 项映射到[2.0 接口](../src/GlobalPay.Core/Abstractions/IPaymentGateway.cs)。方法名相同但参数从 `PaymentProviderKey` 改为 `PaymentBinding` 时，旧二进制仍需要原签名才能调用。
 
-| 现有成员 | 2.0 目标 | 对现有调用方的影响 |
+| 1.x 成员 | 2.0 替代方式 | 对现有调用方的影响 |
 | --- | --- | --- |
-| `RegisteredKeys` | 改为授权目录分页查询 | 全量枚举调用改写。当前缓存键不代表全部商户 |
-| `TryGetProvider` | 按地址异步查询无密钥元数据 | 明确区分不存在、无权、禁用和存储故障，不能把故障当成缺失 |
+| `RegisteredKeys` | `ListRegistrationsAsync(scope)` 读取一致分页 | 全量枚举调用改写。当前缓存键不代表全部商户 |
+| `TryGetProvider` | `GetRegistrationAsync(scope, key)` | 不存在和越权统一为 `MERCHANT_NOT_FOUND`。禁用与存储故障另行处理 |
 | `GetRequiredProvider` | 下沉到内部解析器 | 改为直接请求网关业务操作 |
 | `GetProvider<T>` | 渠道扩展方法或通用能力操作 | 停止缓存实例。银行列表、退款查询等必须有等价入口 |
 | `GetAvailablePaymentMethodsAsync` | 绑定 + 查询条件 | 调用前确认已授权绑定，保持方法、币种与限额过滤 |
@@ -38,26 +36,27 @@
 | `CreatePaymentByRouteAsync` | 选择绑定 → 宿主预留 → 显式提交 | 将原来一次调用拆开，超时前已能恢复商户、产品及请求号 |
 | `QueryPaymentAsync` | 原绑定 + 原始交易标识 | 从订单恢复，不依赖当前默认渠道。缺少渠道查询标识时进入对账 |
 | `RefundAsync` | 原绑定 + 已预留的退款请求 | 保留幂等号和原单账户。是否支持退款查询按能力判断 |
-| `VerifyAndParseWebhookAsync` | `VerifyNotificationAsync`，支付事件可提供窄适配 | 调用方区分支付、退款和未知事件。支付专用适配维持 `NonPaymentWebhookException` |
+| `VerifyAndParseWebhookAsync` | `VerifyNotificationAsync` | 调用方区分支付、退款和未知事件。仅处理支付的宿主可自行抛出 `NonPaymentWebhookException` |
 | `DetectAndVerifyWebhookAsync` | 服务端按端点确定绑定后显式验签 | 通用回调地址需要分流或增加受信任映射。未知或多重匹配时拒绝处理 |
 
-### 直接依赖上述成员的契约
+### 关联契约的迁移
 
-- [IPaymentRouter 与默认路由](../src/GlobalPay.Core/Routing/DefaultPaymentRouter.cs) 当前接收 `IReadOnlyCollection<IPaymentProvider>`。新契约以带注册身份的无密钥描述符为输入。读取候选异步，纯规则选择仍可同步。仅依赖描述符的路由器可移植，依赖具体 Provider 的实现须重写。`UseRouter` 也要同步升级。
-- [支付方式聚合扩展](../src/GlobalPay.Core/Gateway/PaymentMethodAggregation.cs) 的 `GetPaymentMethodsReportAsync` 在接口之外，依赖 `RegisteredKeys` 和 `GetRequiredProvider`。当前失败字典只按注册键索引，跨租户聚合会丢失归属。将结果限定到一个授权范围或携带完整绑定。
-- [PaymentGatewayBuilder 和 IPaymentGatewayBuilder](../src/GlobalPay.Core/Gateway/PaymentGateway.cs) 当前只接受创建实例的静态工厂。保留 `AddProvider` 作为固定来源接入点，显式提供地址和稳定身份。通过独立的工厂注册能力支持无参渠道扩展，旧自定义构建器不自动具备该能力。直接调用 `new PaymentGateway(providers, router)` 的代码需要固定来源适配或改用构建器。
-- 现有第三方 `IPaymentProvider` 实现可继续通过固定入口执行原协议。要支持动态来源，需提供配置映射、渠道标识、环境及工厂。对自定义网关实现、模拟对象和装饰器，修改 `IPaymentGateway` 的抽象成员会要求重新实现和编译。
+- [IPaymentRouter 和默认路由](../src/GlobalPay.Core/Routing/DefaultPaymentRouter.cs)接收 `IReadOnlyCollection<PaymentProviderDescriptor>`。候选已按授权范围筛选。纯规则仍可同步执行，依赖具体 Provider 的路由器须重写，`UseRouter` 的组合方式保留。
+- 原来的 `PaymentMethodAggregation` 扩展类已移除。`GetPaymentMethodsReportAsync` 成为网关成员，限定一个授权范围。[报告](../src/GlobalPay.Core/Gateway/PaymentMethodAggregation.cs)同时提供按键的 `Failures`、按完整绑定的 `BindingFailures` 与 `IsComplete`。
+- [PaymentGatewayBuilder](../src/GlobalPay.Core/Gateway/PaymentGatewayBuilder.cs)保留固定来源的 `AddProvider` 和 `IPaymentGatewayBuilder`。`new PaymentGateway(providers, router)` 仍适合简单的固定来源。通过内置渠道扩展注册专有操作及工厂。自定义构建器要支持这一能力，须实现 [IPaymentRegistrationBuilder](../src/GlobalPay.Core/Abstractions/MerchantGateway.cs)。
+- 第三方 `IPaymentProvider` 接入固定来源时需要准确声明 `ChannelKey` 和 `UseSandbox`。动态实现还须提供受信任的配置类型、`IPaymentProviderFactory` 和 `IPaymentMerchantIdentity`。自定义网关、模拟对象和装饰器需要逐项重写并编译。
+- 旧式 DI 固定注册仍可能暴露 `IPaymentProvider`。显式绑定注册及动态工厂不会加入这一集合。业务端只依赖网关，禁用通过 DI 持有实例的处理路径，避免绕过注册身份和状态校验。
 
 ## 3. 五个包与宿主逐层影响
 
-| 模块 | 影响 | 保留什么 | 需要改动什么 |
+| 模块 | 影响 | 保留什么 | 2.0 变化 |
 | --- | --- | --- | --- |
 | [GlobalPay.Core](../src/GlobalPay.Core/Gateway/PaymentGateway.cs) | 高 | `Money`、币种与精度、渠道请求和结果、Provider 能力、共享 HTTP 与验签工具 | 网关改为异步解析，新增绑定、配置与工厂契约，拆出目录、路由选择、每次操作的状态检查及版本缓存 |
 | [GlobalPay.Extensions.DependencyInjection](../src/GlobalPay.Extensions.DependencyInjection/GlobalPayServiceCollectionExtensions.cs) | 高 | `AddGlobalPay`、命名客户端、共享传输层 | 构建来源与工厂映射。外部 Store 每次读取独立作用域，网关单例不捕获 scoped 服务。`IEnumerable<IPaymentProvider>` 不能代表动态目录 |
 | [Airwallex](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentProvider.cs) | 中 | PaymentIntent、金额、实例内令牌与刷新锁、签名及通知解析 | 添加工厂及银行列表等受控扩展。区分固定收款主体、代收账户与订阅账户。换凭据替换实例，拒绝跨账户操作 |
 | [MoMo](../src/GlobalPay.Providers.Momo/MomoPaymentProvider.cs) | 中 | VND、HMAC、IPN、产品代码和标识映射 | 绑定 PartnerCode 与回调地址，退款恢复原产品及已确认 transId |
 | [ZaloPay](../src/GlobalPay.Providers.ZaloPay/ZaloPayPaymentProvider.cs) | 中至高 | AppId、Key1 / Key2、越南日期规则、跨日退款查询 | 通过网关完成建单与退款编号预生成、预校验、提交与查询。不得在切换后重新生成原请求号 |
-| [宿主样例](../samples/Host/ZaloPayHost.cs) | 高 | 事务预留、事件去重、履约记录和补偿查询 | 移除构造函数中的长期 `_provider` 引用。当前 `UseSandbox / key` 分区需加租户及注册身份。远程配置读取和渠道请求放在业务事务之外 |
+| [宿主样例](../samples/Host/ZaloPayHost.cs) | 高 | 事务预留、事件去重、履约记录和补偿查询 | 移除构造函数中的长期 `_provider` 引用。原 `UseSandbox / key` 分区已加租户及注册身份。远程配置读取和渠道请求放在业务事务之外 |
 
 SDK 继续以 `net462`、`netstandard2.0` 和 `net8.0` 为目标。保留 Core 不依赖渠道或 Microsoft.Extensions、渠道只依赖 Core、DI 不引用渠道的方向。静态、动态两种构建路径都要使用显式工厂和源生成序列化，避免靠反射扫描渠道或仅新运行时可用的默认接口实现维持兼容。
 
@@ -80,7 +79,7 @@ SDK 继续以 `net462`、`netstandard2.0` 和 `net8.0` 为目标。保留 Core �
 
 ### 4.2 旧程序为什么不能直接换 DLL
 
-本次用 `b209635` 的两份隔离 Core 副本做了最小改动实验。原仓库的 `src`、`tests` 均未修改。实验只验证接口删除的影响，没有模拟整套 2.0。
+设计阶段用 `b209635` 的两份隔离 Core 副本做了最小改动实验。该实验只验证删除两个接口成员的影响，完整 2.0 对比见 4.3。
 
 1. 用原版 Core 分别编译 `net462` 和 `net8.0` 调用程序。通过 `IPaymentGateway` 调用 `GetProvider<T>` 和 `ResolveProviderKey`。使用空网关时，两次调用均进入原有分派并得到预期的业务异常。
 2. 仅在另一份副本的 `IPaymentGateway` 接口删去这两个声明，保留 `PaymentGateway` 类中的两个公开方法。编译修改后的 Core，分别比较 API、运行未经重新编译的旧程序、重新编译调用源码。
@@ -93,12 +92,21 @@ SDK 继续以 `net462`、`netstandard2.0` 和 `net8.0` 为目标。保留 Core �
 
 **结论。** 调用方引用的是接口成员，仅保留具体类方法无法修复旧程序。扩展方法适配可减少重新编译时的改动，不能补回已编译程序集依赖的接口成员。若某条发布线承诺兼容既有 DLL，须保留其原始类型、签名和分派语义，并继续执行旧程序换 DLL 测试。
 
-### 4.3 仓库中的具体迁移点
+### 4.3 2.0 已执行的检查
 
-- 两份 README 的路由、Airwallex 通知与银行列表、ZaloPay 退款和查询示例均需更新。[示例编译脚本](../eng/Verify-Readme.ps1) 仍应运行，开发中的草案与现版可运行示例分开。
-- 在 `tests/GlobalPay.UnitTests` 内检索同步访问、路由创建、自动识别、方式聚合及报告调用，命中 **8 个测试文件、39 行**。这是指定调用点的文本统计，未包含普通支付、查单和退款改参带来的额外改动。
-- [冒烟程序](../tests/GlobalPay.AotSmokeTest/Program.cs) 依赖同步枚举、路由、强类型访问及自动识别。[包消费程序](../tests/GlobalPay.PackageConsumer/Program.cs) 也使用了同步接口。正式升级时保留现版消费程序作为基准，独立增加迁移后的消费程序。
-- 本次用 [Verify-Packages.ps1](../eng/Verify-Packages.ps1) 比较 `b209635` 的 SDK 源码和 `6fd5c4f`，五个包通过 API 检查，旧版和现版程序在两个可执行目标上通过，旧程序换用现版 DLL 也通过。当前 win-x64 全裁剪与 Native AOT 均发布并实际执行通过。基线通过只证明现有代码的行为。
+[包验证脚本](../eng/Verify-Packages.ps1)从 Git 独立提取 `6fd5c4f`、`b209635` 和 `4c7b4c2`，分别构建早期 1.x、迁移前 1.x 与初始 2.x。打包当前源代码作为候选版本。`b209635` 与架构设计提交 `f2890d4` 的 SDK 源码相同。
+
+| 验证 | 本地结果 |
+| --- | --- |
+| 1.x 和 2.x 各自的兼容性 | 两条线分别执行五包 ApiCompat。各自的已编译消费者换用同一主版本的新 DLL，在 `net462`、`net8.0` 上执行通过 |
+| 1.x → 2.0 | 三个目标框架各 43 项 Core 诊断，合计 129 项，与[逐成员差异清单](../eng/ApiChanges-2.0.txt)一致。其他四包没有 ApiCompat 破坏性诊断。跨主版本不承诺二进制兼容 |
+| 源码迁移 | [2.0 消费程序](../tests/GlobalPay.PackageConsumer/Program.cs)仅引用 NuGet 包，在三目标上编译，两个可执行目标实际运行固定与外部商户路径。双语 README 各 6 段示例均通过编译 |
+| 网关与渠道 | 114 项单元及集成测试通过。覆盖同名键跨租户与环境、100 请求冷加载和单个取消、旧版本迟到、存储故障、分页不一致、部分失败、轮换与撤销，以及回调、订单与退款 |
+| Windows x64 | [冒烟程序](../tests/GlobalPay.AotSmokeTest/Program.cs)在普通、全裁剪和 Native AOT 三种模式实际运行。覆盖 DI 和独立构建器、固定与动态商户、三渠道及凭据轮换 |
+
+每个框架的 43 项由 1 个移除的聚合类型（`CP0001`）、28 个移除的旧签名（`CP0002`，网关接口和实现各 13 个，路由接口和实现各 1 个）以及 14 个新增的接口实现义务（`CP0006`，网关 13 个、路由 1 个）组成。检查会拒绝未列明或已不再发生的诊断。该对比覆盖二进制契约，无法证明业务语义兼容。
+
+离线证据见[配置缓存并发测试](../tests/GlobalPay.UnitTests/VersionedProviderCacheTests.cs)、[Airwallex 账户隔离](../tests/GlobalPay.UnitTests/DynamicAirwallexTests.cs)、[两个网关实例共享 SQLite](../tests/GlobalPay.UnitTests/SqliteMerchantStoreTests.cs)和[历史订单与重启恢复](../tests/GlobalPay.UnitTests/HostLifecycleTests.cs)。渠道 HTTP 为模拟响应，两个节点为同一进程内的独立网关。真实商户沙箱、分布式部署、业务数据回填和生产回滚仍需在目标环境验证。
 
 ## 5. 迁移、运行和回滚
 
@@ -106,7 +114,7 @@ SDK 继续以 `net462`、`netstandard2.0` 和 `net8.0` 为目标。保留 Core �
 
 1. **维护现版兼容性。** 在现版维护线上保留旧网关、接口和已编译程序。先为所有活跃注册建立稳定 ID，对照 [MIGRATION.md](../MIGRATION.md) 清理订单、退款和渠道标识。新旧宿主可独立部署，业务层不长期并列注入两套网关。
 2. **为新版本预留数据。** 先添加可空的绑定字段与映射记录，按租户、环境、原键、收款主体及生效时间核对历史归属。只有唯一且可审计的映射才自动补齐。键被复用、环境缺失或收款主体不明的旧单留在原处理路径或进入人工核对。
-3. **提供有限的源码适配。** 对固定单租户、单环境且旧键稳定的调用，在完成授权与唯一性检查后可用扩展方法映射到新绑定。无法确定唯一商户时拒绝。禁止用同步阻塞包装数据库访问，也不提供返回真实 Provider 的兼容捷径。
+3. **按需在宿主适配旧键。** 对固定单租户、单环境且旧键稳定的调用，在完成授权与唯一性检查后可用扩展方法映射到新绑定。无法确定唯一商户时拒绝。禁止用同步阻塞包装数据库访问，也不提供返回真实 Provider 的兼容捷径。
 4. **验证再切流。** 先只读比对候选、注册 ID、收款主体、环境和产品。核对一致后按租户和注册逐批切新单。原单按持久化绑定交给唯一的处理方。禁止同时向两个版本发起同一笔支付或退款。
 5. **逐步退役旧处理路径。** 查单、退款和通知都能按原绑定恢复，未结算订单、待确认退款和回调积压已迁移或处理完，再停用旧进程。回收旧字段需另做数据迁移评审。
 
@@ -132,4 +140,4 @@ SDK 继续以 `net462`、`netstandard2.0` 和 `net8.0` 为目标。保留 Core �
 | P3 交易与渠道 | 两节点模拟 v7 迟到、v8 失效、丢通知和配置库故障。验证 MoMo IPN、ZaloPay 跨日退款、Airwallex 退款通知、重复回调与未知结果 | 超过声明停用时限、验签绕过、重复预留或重复履约 |
 | P4 对外发布 | 路由候选分页一致性、聚合部分失败、渠道扩展、示例迁移、商户沙箱与回滚演练。三目标构建、单测、双语示例、消费程序、全裁剪和 Native AOT 实际执行新路径 | 只有静态冒烟通过、旧单无法恢复、关键扩展无替代或没有可行回滚路径 |
 
-[现有 CI](../.github/workflows/verify.yml) 的包兼容检查会把任何破坏性差异判为失败。2.0 开发线需把与现版的差异审查、迁移程序编译运行、同一主版本内的兼容性回归分别验证。保留旧线原有门槛，不能用新版基线掩盖未审查的变化。
+[验证工作流](../.github/workflows/verify.yml)分别检查跨主版本差异、迁移后的消费程序和同一主版本内的兼容性，并输出五个 NuGet 包。上线前应使用业务系统的实际授权、数据库和每个商户的沙箱配置完成验收，保留回滚和原单处理路径。

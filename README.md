@@ -1,26 +1,30 @@
-# GlobalPay SDK
+# GlobalPay SDK 2.0
 
 **English** | [简体中文](README.zh-CN.md)
 
-GlobalPay supports Airwallex, MoMo and ZaloPay on .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8. Install the provider packages you need. The SDK keeps configuration snapshots, HTTP pools and per-registration bearer tokens. Your application owns transaction storage, reconciliation and fulfillment.
+Inject **`IPaymentGateway`** to use Airwallex, MoMo and ZaloPay. Register merchants at startup, load configuration from a database on demand or combine both sources. The same gateway handles checkout, queries, refunds and notifications.
 
-**Upgrading an existing integration?** Read the [migration notes](MIGRATION.md) before enabling ZaloPay refunds. An accepted submission now remains pending until a status query confirms the outcome.
+**Upgrading from 1.x requires source changes and recompilation.** See the [migration guide](MIGRATION.md), [architecture](docs/dynamic-multi-merchant.md) and [compatibility review](docs/payment-gateway-v2-impact.md) in Chinese. Supported targets are .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8.
 
-For multiple merchants, see the [startup registration example and proposed 2.0 gateway design](docs/dynamic-multi-merchant.md) and the [compatibility and migration review](docs/payment-gateway-v2-impact.md), both in Chinese. Runtime configuration is still a proposal.
-
-| Package | Responsibility |
+| NuGet package | Purpose |
 | --- | --- |
-| GlobalPay.Core | Money, payment contracts, registry, routing, transport and HMAC utilities |
-| GlobalPay.Extensions.DependencyInjection | Named HTTP clients and DI registration |
-| GlobalPay.Providers.Airwallex | PaymentIntents, connected accounts, refund events and checkout configuration |
-| GlobalPay.Providers.Momo | MoMo v2 payments, refunds and signed IPNs |
-| GlobalPay.Providers.ZaloPay | Orders, callbacks, refund submission and reconciliation |
+| GlobalPay.Core | Money, merchant bindings, routing, versioned cache, HTTP transport and signature helpers |
+| GlobalPay.Extensions.DependencyInjection | Optional DI integration, named HTTP clients and isolated scopes for store reads |
+| GlobalPay.Providers.Airwallex | PaymentIntents, connected accounts, refund notifications, payment methods and banks |
+| GlobalPay.Providers.Momo | MoMo v2 payments, refunds and IPN verification |
+| GlobalPay.Providers.ZaloPay | Orders, callbacks, refund validation and reconciliation |
 
-## Registration
+Reference the channels you use and keep all GlobalPay packages at `2.0.0`. To create a local NuGet source, run `dotnet pack GlobalPay.sln -c Release -o artifacts/sdk` and use the output directory. The six C# snippets below compile together with all three channels and DI.
 
-The C# blocks below compile together. Supply secrets from the host's secret store. Register a distinct key for each merchant and environment. Keys ignore case. Register new instances to rotate credentials. Resolve `IPaymentGateway` during startup to validate DI registrations.
+## Register several Airwallex merchants at startup
+
+For configurations that change with deployments, call `AddAirwallex(options)` once per registration. Both sandbox registrations below belong to the `default` tenant. Supply each merchant's credentials from a server-side secret store.
 
 ```csharp
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using GlobalPay;
 using GlobalPay.DependencyInjection;
 using GlobalPay.Providers.Airwallex;
@@ -30,165 +34,190 @@ using Microsoft.Extensions.DependencyInjection;
 
 public static partial class Examples
 {
-    public static void Register(IServiceCollection services, Func<string, string> secret,
-        TimeSpan deliveryTolerance, int zaloAppId)
+    public static void Fixed(IServiceCollection services, Func<string, string> secret)
     {
-        services.AddGlobalPay(http => http.Timeout = TimeSpan.FromSeconds(30))
-            .AddAirwallex(o =>
-            {
-                o.ClientId = secret("AWX_CLIENT");
-                o.ApiKey = secret("AWX_API_KEY");
-                o.EnableWebhooks = true;
-                o.WebhookSecret = secret("AWX_WEBHOOK_SECRET");
-                o.WebhookAccountId = secret("AWX_WEBHOOK_ACCOUNT");
-                o.WebhookTimestampTolerance = deliveryTolerance;
-                o.CheckoutMethodCodes = new[] { "card" };
-            })
-            .AddMomo(o =>
-            {
-                o.PartnerCode = secret("MOMO_PARTNER");
-                o.AccessKey = secret("MOMO_ACCESS");
-                o.SecretKey = secret("MOMO_SECRET");
-            })
-            .AddZaloPay(o =>
-            {
-                o.AppId = zaloAppId;
-                o.Key1 = secret("ZALO_KEY1");
-                o.Key2 = secret("ZALO_KEY2");
-            });
+        AirwallexOptions Options(string shop) => new()
+        {
+            ProviderKey = new PaymentProviderKey(shop), UseSandbox = true,
+            ClientId = secret(shop + "/client-id"), ApiKey = secret(shop + "/key"),
+            EnableWebhooks = false
+        };
+        services.AddGlobalPay()
+            .AddAirwallex(Options("awx-hk"))
+            .AddAirwallex(Options("awx-sg"));
     }
-
-    public static IPaymentGateway Standalone(ZaloPayOptions merchant) =>
-        new PaymentGatewayBuilder().AddZaloPay(merchant).Build();
 }
 ```
 
-Providers default to the sandbox. For a payment-only Airwallex instance omit the webhook secret or set `EnableWebhooks = false`. Set `OnBehalfOfAccountId` on the registration for platform payments. A host authorizing different connected accounts per request must persist the selected account and pass the saved identity to queries and refunds.
+Keys are trimmed and case-insensitive within a tenant and environment. The short form uses the normalized key as the stable registration ID. Use the explicit binding overload below for your own tenant, ID or state. Fixed registrations copy options at startup. Rebuild the gateway to rotate their credentials.
 
-## Create and query
+## Database and mixed registrations
 
-Persist the provider key, environment, merchant order, attempt, native request or order ID and original amount **before** sending. The example uses MoMo and a saved attempt ID as its channel order ID. For routing, resolve and persist the key before creating the order. Retry reconciliation against that same registration after a timeout.
+**Register each channel factory once, regardless of the merchant count.** Implement `IPaymentConfigurationStore` in the host. Choose either DI with a scoped store or a standalone gateway with a host-owned, concurrency-safe store.
 
 ```csharp
 public static partial class Examples
 {
-    public static PaymentProviderKey ChooseMoMo(IPaymentGateway gateway, Money amount) =>
-        gateway.ResolveProviderKey(new PaymentRouteCriteria
-        {
-            CountryCode = "VN", Amount = amount, UseSandbox = true,
-            PaymentMethod = PaymentMethodType.Wallet, WalletBrand = "momo"
-        });
-
-    public static async Task<PaymentResult> SubmitAsync(IPaymentGateway gateway,
-        PaymentProviderKey savedKey, string order, string attempt, decimal savedVnd,
-        string returnUrl, string notifyUrl, Action<string> showCheckout)
+    public static void FromDatabase<TStore>(IServiceCollection services,
+        Func<IServiceProvider, TStore> open) where TStore : class, IPaymentConfigurationStore
     {
-        var created = await gateway.CreatePaymentAsync(savedKey, new CreatePaymentRequest
-        {
-            MerchantOrderId = order, PaymentAttemptId = attempt, ProviderRequestId = attempt,
-            Amount = Money.FromMajorExact(savedVnd, Currency.VND),
-            PreferredMethod = PaymentMethodType.Wallet, ReturnUrl = returnUrl, NotifyUrl = notifyUrl
-        });
-        if (created.Status == PaymentStatus.RequiresAction &&
-            created.NextAction.ActionType == NextActionType.RedirectUrl)
-            showCheckout(created.NextAction.RedirectUrl!);
-        return created;
+        services.AddScoped(open);
+        services.AddGlobalPay()
+            .AddAirwallex()
+            .AddMomo()
+            .AddZaloPay()
+            .UseConfigurationStore<TStore>();
     }
 
-    public static Task<PaymentResult> QueryAsync(IPaymentGateway gateway, PaymentIdentifiers saved,
-        string order, Money original) =>
-        gateway.QueryPaymentAsync(saved.ProviderKey, new QueryPaymentRequest
-        {
-            MerchantOrderId = order, Payment = saved, ExpectedAmount = original
-        });
+    public static IPaymentGateway Mixed(IPaymentConfigurationStore store, AirwallexOptions hk)
+    {
+        var binding = new PaymentBinding(new PaymentAddress("tenant-a", hk.UseSandbox, hk.ProviderKey),
+            "reg-hk-001", PaymentProviders.Airwallex, hk.ClientId, hk.OnBehalfOfAccountId);
+        return new PaymentGatewayBuilder()
+            .AddAirwallex(binding, hk)
+            .AddAirwallex()
+            .UseConfigurationStore(store)
+            .Build();
+    }
 }
 ```
 
-Persist `created.Identifiers` when available. If the create response is lost, recover from the pre-saved record. With Airwallex, reuse the same UUID `ProviderRequestId` and identical payload if the PaymentIntent ID is still unknown. Keep `Authorized`, `Pending` and `RequiresAction` out of fulfillment.
+Resolve the gateway and run `await gateway.ValidateConfigurationAsync(ct)` at startup. Mixed deployments check each fixed address for conflicts in the external store. Reserve these addresses on writes too. Fixed-only deployments never need database access.
 
-## Webhook handling
+| Store operation | Host responsibility |
+| --- | --- |
+| `GetRevisionAsync` | Read identity, state, revision and descriptor together by tenant, environment and key. Return `null` for absence and throw for a store failure. |
+| `LoadAsync` | Match the full binding and expected revision. Return `null` when the revision changed. Resolve secret references here and create the typed configuration snapshot. |
+| Optional `IPaymentRegistrationDirectory.GetPageAsync` | Supply authorized pages with a consistent snapshot ID for routing, listing and aggregation. Explicit keys work without a directory. |
 
-Bind the URL to a server-side registration key. Preserve the unmodified request bytes. Automatic detection rejects ambiguous registrations. The following MoMo example takes an order from the host's store and an atomic persistence operation. Return the channel acknowledgement only after that operation commits.
+See the [SQLite Airwallex store](samples/Host/SqliteAirwallexStore.cs) and [two-node test](tests/GlobalPay.UnitTests/SqliteMerchantStoreTests.cs). The sample stores versioned secret references and disables webhooks. By default, each external operation checks the current revision and reuses the provider and token for the same revision. Increment the revision on changes and call `IMerchantCacheInvalidator.Invalidate(address, revision)` on every node after commit. A positive `MetadataLifetime` permits temporary staleness. `Draining` stops new payments while keeping existing orders serviceable. `Revoked` blocks use of the credentials.
+
+## Select, reserve, submit and query
+
+Derive a `PaymentScope` from server-side authorization, for example `new PaymentScope(PaymentScope.DefaultTenant, true, new[] { new PaymentProviderKey("awx-hk") })`. An empty allowlist grants no keys. Omitting it allows the entire tenant and environment. Never accept executable bindings from clients.
+
+Look up an existing attempt first and reconcile it using its original binding. For a new attempt, use a stable channel-compatible ID such as a UUID for Airwallex. The `tryReserve` callback must atomically persist the binding, revision, effective product, amount, currency, order and request IDs under a unique constraint. Return `true` only after committing a new reservation. For automatic routing, supply product or wallet criteria. Narrow the scope or specify a key if multiple merchants on the same channel match.
 
 ```csharp
 public static partial class Examples
 {
-    public static async Task<int> HandleMoMoAsync(IPaymentGateway gateway, PaymentProviderKey boundKey,
-        ReadOnlyMemory<byte> bytes, IReadOnlyDictionary<string, string> headers,
-        string savedOrderId, Money original, Func<WebhookEvent, Task> applyOnce)
+    public static async Task<PaymentResult> PayAsync(IPaymentGateway gateway, PaymentScope scope,
+        PaymentProviderKey authorizedKey, string order, string savedAttempt, Money amount,
+        Func<PaymentSelection, CancellationToken, Task<bool>> tryReserve, CancellationToken ct)
     {
-        var input = new WebhookRawContext { RawBody = bytes, Headers = headers };
-        var evt = await gateway.VerifyAndParseWebhookAsync(boundKey, input);
-        if (evt.ProviderKey != boundKey || evt.Identifiers?.ProviderOrderId != savedOrderId ||
-            evt.Amount != original)
-            throw new InvalidOperationException("Review the signed event against the saved order.");
-        if (evt.PaymentStatus == PaymentStatus.Succeeded &&
-            string.IsNullOrWhiteSpace(evt.Identifiers?.ProviderTransactionId))
-            throw new InvalidOperationException("Missing settlement identity.");
-        // In one transaction, deduplicate by environment, bound key and EventId,
-        // enforce monotonic state and enqueue fulfillment once for a confirmed order.
-        await applyOnce(evt);
-        return evt.RecommendedAckStatusCode;
+        var request = new CreatePaymentRequest
+        {
+            MerchantOrderId = order, PaymentAttemptId = savedAttempt, Amount = amount
+        };
+        var choice = await gateway.ResolveBindingAsync(scope,
+            new PaymentRouteCriteria { ProviderKey = authorizedKey }, request, ct);
+
+        if (choice.Binding.ChannelKey == PaymentProviders.ZaloPay)
+        {
+            var id = await gateway.GenerateZaloPayOrderIdAsync(choice.Binding, savedAttempt, ct);
+            choice = choice with { Request = choice.Request with { ProviderOrderId = id } };
+        }
+        if (!await tryReserve(choice, ct))
+            throw new InvalidOperationException("Reconcile the existing payment attempt.");
+        return await gateway.CreatePaymentAsync(choice.Binding, choice.Request, ct);
     }
 
-    public static Task<WebhookNotification> VerifyAirwallexAsync(IPaymentGateway gateway,
-        PaymentProviderKey boundKey, WebhookRawContext input) =>
-        gateway.GetProvider<IWebhookNotificationProvider>(boundKey).VerifyNotificationAsync(input);
+    public static Task<PaymentResult> QueryAsync(IPaymentGateway gateway, PaymentBinding saved,
+        string order, PaymentIdentifiers ids, Money expected, CancellationToken ct) =>
+        gateway.QueryPaymentAsync(saved, new QueryPaymentRequest
+        {
+            MerchantOrderId = order, Payment = ids, ExpectedAmount = expected
+        }, ct);
 }
 ```
 
-Dispatch Airwallex `PaymentNotification` and `RefundNotification` to separate records. A verified `UnsupportedNotification` can be logged and acknowledged without mutating either record. A signature error must follow the failure path. The payment-only API throws `NonPaymentWebhookException` for a verified non-payment event.
+Persist the returned `Identifiers`. Recover the original binding for queries and refunds. Keep the reservation after a timeout or cancellation and reconcile on that merchant. Store the Airwallex request ID separately from the PaymentIntent ID. For MoMo distinguish the business order, `orderId`, `requestId` and confirmed `transId`.
 
-## ZaloPay refunds
+## Refunds and reconciliation across dates
 
-The [SQLite host example](samples/Host/ZaloPayHost.cs) implements pre-send persistence, matching, event deduplication, a fulfillment outbox and concurrent refund reservations. Its [lifecycle tests](tests/GlobalPay.UnitTests/HostLifecycleTests.cs) use recorded HTTP responses. The host schedules pending work and handles manual review.
+First check for a prior reservation and verify ownership of the original payment. The Vietnamese channels require a confirmed transaction ID. The example assumes channel-compatible refund references. The reservation callback verifies currency, atomically reserves refundable funds and saves the request ID.
 
 ```csharp
 public static partial class Examples
 {
-    public static async Task<RefundResult?> SubmitRefundAsync(IPaymentGateway gateway,
-        PaymentIdentifiers confirmed, string order, string refund, Money amount,
-        Func<RefundRequest, Task<bool>> reserveAndSaveOnce)
+    public static async Task<RefundResult> RefundAsync(IPaymentGateway gateway, PaymentBinding saved,
+        string order, PaymentIdentifiers paid, string refund, Money amount,
+        Func<RefundRequest, CancellationToken, Task<bool>> tryReserve, CancellationToken ct)
     {
-        var provider = gateway.GetProvider<ZaloPayPaymentProvider>(confirmed.ProviderKey);
+        bool zalo = saved.ChannelKey == PaymentProviders.ZaloPay;
         var request = new RefundRequest
         {
-            MerchantOrderId = order, MerchantRefundId = refund, Payment = confirmed,
-            RefundAmount = amount, ProviderRefundRequestId = provider.GenerateRefundRequestId(refund)
+            Binding = saved, MerchantOrderId = order, MerchantRefundId = refund,
+            Payment = paid, RefundAmount = amount,
+            ProviderRefundRequestId = zalo
+                ? await gateway.GenerateZaloPayRefundRequestIdAsync(saved, refund, ct)
+                : refund
         };
-        // Only the first successful reservation can send. Reconcile duplicates using the saved ID.
-        if (!await reserveAndSaveOnce(request)) return null;
-        return await provider.RefundAsync(request);
+        if (zalo) await gateway.ValidateZaloPayRefundAsync(saved, request, ct);
+        if (!await tryReserve(request, ct))
+            throw new InvalidOperationException("Reconcile the existing refund.");
+        return await gateway.RefundAsync(saved, request, ct);
     }
 
-    public static Task<RefundQueryResult> ReconcileAsync(IPaymentGateway gateway,
-        PaymentProviderKey savedKey, string merchantRefundId, string savedChannelId) =>
-        gateway.GetProvider<IRefundQueryProvider>(savedKey).QueryRefundAsync(new QueryRefundRequest
+    public static Task<RefundQueryResult> QueryZaloPayRefundAsync(IPaymentGateway gateway,
+        PaymentBinding saved, string refund, string savedRequestId, CancellationToken ct) =>
+        gateway.QueryRefundAsync(saved, new QueryRefundRequest
         {
-            MerchantRefundId = merchantRefundId, ProviderRefundRequestId = savedChannelId
-        });
+            Binding = saved, MerchantRefundId = refund, ProviderRefundRequestId = savedRequestId
+        }, ct);
 }
 ```
 
-Use the original `m_refund_id` even after midnight in Vietnam. Preserve the reservation for pending, missing, contradictory or unverified results. Record the raw codes. A response without a confirmed amount leaves `ConfirmedAmount` null.
+An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_id` even after midnight in Vietnam. Keep unconfirmed amounts reserved. `ConfirmedAmount` is `null` if the channel does not confirm an amount. The [SQLite host](samples/Host/ZaloPayHost.cs) demonstrates reservations, restart recovery, deduplication and migration of legacy partitions.
 
-## Checkout and diagnostics
+## Notifications
 
-Select both `Category` and `MethodCode` from the same registration. Pass them as `PreferredMethod` and `PaymentMethodCode`. Airwallex's client checkout receives `NextAction.PaymentMethodCode` together with the client secret. Use `GetPaymentMethodsReportAsync` to inspect `IsComplete` and `Failures` before showing a partial list. The original aggregate fails on the first error.
+Map each endpoint to one trusted binding on the server. Supply the original bytes and headers. External Airwallex webhooks require a subscription secret, a bound account and a positive timestamp tolerance. Configure fixed HTTPS callback URLs for external MoMo and ZaloPay registrations before checkout.
 
 ```csharp
 public static partial class Examples
 {
-    public static Task<IReadOnlyList<AirwallexBankInfo>> BanksAsync(IPaymentGateway gateway,
-        PaymentProviderKey key) =>
-        gateway.GetProvider<IAirwallexPaymentProvider>(key)
-            .GetAvailableBanksAsync("online_banking", countryCode: "VN");
+    public static async Task ReceiveAsync(IPaymentGateway gateway, PaymentBinding endpoint,
+        WebhookRawContext raw, Func<PaymentBinding, WebhookEvent, Task> recordPayment,
+        Func<PaymentBinding, RefundNotification, Task> recordRefund,
+        Func<PaymentBinding, WebhookNotification, Task> recordOther, CancellationToken ct)
+    {
+        var notification = await gateway.VerifyNotificationAsync(endpoint, raw, ct);
+        switch (notification)
+        {
+            case PaymentNotification p: await recordPayment(endpoint, p.Payment); break;
+            case RefundNotification r: await recordRefund(endpoint, r); break;
+            default: await recordOther(endpoint, notification); break;
+        }
+    }
 }
 ```
 
-## Build and verify on Windows x64
+After verification, check the original order, account, amount and currency. Deduplicate by tenant, environment, registration ID and event ID. Record the state transition and fulfillment task in one transaction. Keep unknown events for audit only.
 
-Install the .NET SDK, .NET 8 runtime and Visual Studio C++ desktop tools. Run PowerShell 7 from the repository root. Each smoke executable must exit with code zero.
+## Checkout and channel extensions
+
+```csharp
+public static partial class Examples
+{
+    public static async Task<IReadOnlyList<AirwallexBankInfo>> BanksAsync(IPaymentGateway gateway,
+        PaymentScope scope, PaymentProviderKey key, CancellationToken ct)
+    {
+        var registration = await gateway.GetRegistrationAsync(scope, key, ct);
+        return await gateway.GetAirwallexBanksAsync(registration.Binding, "online_banking", "VN", ct);
+    }
+
+    public static Task<PaymentMethodReport> MethodsAsync(IPaymentGateway gateway,
+        PaymentScope scope, Money amount, CancellationToken ct) =>
+        gateway.GetPaymentMethodsReportAsync(scope, new AvailablePaymentMethodsQuery { Amount = amount }, ct);
+}
+```
+
+Inspect `IsComplete` and `BindingFailures`. `GetAllAvailablePaymentMethodsAsync` stops at the first channel error. Use the selected registration's `Category` and `MethodCode` as `PreferredMethod` and `PaymentMethodCode`. Pass `NextAction.PaymentMethodCode` and the client secret to Airwallex checkout. Keep secrets and raw callbacks out of logs.
+
+## Verify on Windows x64
+
+Use a checkout with full history, the .NET SDK, .NET 8 runtime and Visual Studio C++ desktop tools. Run these commands in PowerShell 7 at the repository root.
 
 ```powershell
 dotnet build GlobalPay.sln -c Release
@@ -203,4 +232,4 @@ dotnet publish $smoke -c Release -r win-x64 --self-contained true -p:SmokePublis
 & ./artifacts/smoke/aot/GlobalPay.AotSmokeTest.exe
 ```
 
-See [AGENTS.md](AGENTS.md) for dependency, serialization and contribution rules. The offline fixtures exercise SDK behavior. Merchant sandbox testing is a separate release gate.
+See [engineering guidelines](AGENTS.md) for dependencies and AOT requirements. Offline checks use simulated channels. Verify real merchant sandbox transactions, notifications and rollback before production cutover.
