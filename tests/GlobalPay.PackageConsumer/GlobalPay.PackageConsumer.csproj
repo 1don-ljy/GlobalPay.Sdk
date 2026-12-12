@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net462;netstandard2.0;net8.0</TargetFrameworks>
+    <OutputType Condition="'$(TargetFramework)' != 'netstandard2.0'">Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <DefineConstants Condition="'$(TestModernContract)' == 'true'">$(DefineConstants);MODERN_CONTRACT</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="GlobalPay.Core" Version="[$(TestPackageVersion)]" />
+    <PackageReference Include="GlobalPay.Extensions.DependencyInjection" Version="[$(TestPackageVersion)]" />
+    <PackageReference Include="GlobalPay.Providers.Airwallex" Version="[$(TestPackageVersion)]" />
+    <PackageReference Include="GlobalPay.Providers.Momo" Version="[$(TestPackageVersion)]" />
+    <PackageReference Include="GlobalPay.Providers.ZaloPay" Version="[$(TestPackageVersion)]" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3"
+                      PrivateAssets="all" Condition="'$(TargetFramework)' == 'net462'" />
+    <Reference Include="System.Net.Http" Condition="'$(TargetFramework)' == 'net462'" />
+  </ItemGroup>
+</Project>
