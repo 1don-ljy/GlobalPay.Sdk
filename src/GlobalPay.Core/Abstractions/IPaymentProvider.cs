@@ -7,6 +7,15 @@ namespace GlobalPay;
 public sealed record PaymentProviderDescriptor
 {
     public required PaymentProviderKey ProviderKey { get; init; }
+    public PaymentProviderKey? ChannelKey { get; init; }
+    public bool? UseSandbox { get; init; }
+    private IReadOnlyList<AvailablePaymentMethod> _methods = Array.Empty<AvailablePaymentMethod>();
+    public IReadOnlyList<AvailablePaymentMethod> Methods
+    {
+        get => _methods;
+        init => _methods = Array.AsReadOnly(value.ToArray());
+    }
+
     public required string DisplayName { get; init; }
     public int Priority { get; init; } = 100;
     private IReadOnlyCollection<string> _supportedCountries = Array.Empty<string>();
@@ -24,7 +33,7 @@ public sealed record PaymentProviderDescriptor
     private IReadOnlyCollection<PaymentMethodType> _supportedMethods = Array.Empty<PaymentMethodType>();
     public IReadOnlyCollection<PaymentMethodType> SupportedMethods
     {
-        get => _supportedMethods;
+        get => Methods.Count == 0 ? _supportedMethods : Array.AsReadOnly(Methods.Select(m => m.Category).Distinct().ToArray());
         init => _supportedMethods = Array.AsReadOnly(value.ToArray());
     }
     private IReadOnlyCollection<string> _supportedWalletBrands = Array.Empty<string>();
@@ -40,6 +49,11 @@ public sealed record PaymentProviderDescriptor
 /// </summary>
 public sealed record PaymentRouteCriteria
 {
+    public PaymentProviderKey? ProviderKey { get; init; }
+    public PaymentProviderKey? ChannelKey { get; init; }
+    public bool? UseSandbox { get; init; }
+    public Money? Amount { get; init; }
+    public string? PaymentMethodCode { get; init; }
     public Currency? Currency { get; init; }
     public string? CountryCode { get; init; }
     public PaymentMethodType PaymentMethod { get; init; } = PaymentMethodType.Any;

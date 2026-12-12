@@ -16,6 +16,8 @@ public interface IProviderPaymentOptions
 /// </summary>
 public sealed record CreatePaymentRequest
 {
+    /// <summary>Optional provider-native selection from AvailablePaymentMethod.MethodCode.</summary>
+    public string? PaymentMethodCode { get; init; }
     public string? PaymentAttemptId { get; init; }
     public string? ProviderOrderId { get; init; }
     public string? ProviderRequestId { get; init; }
@@ -240,6 +242,9 @@ public sealed record WebhookEvent
 /// </summary>
 public sealed record AvailablePaymentMethodsQuery
 {
+    public Money? Amount { get; init; }
+    public bool? UseSandbox { get; init; }
+
     /// <summary>
     /// Optional filter by transaction currency (e.g. Currency.VND, Currency.USD).
     /// </summary>
@@ -266,6 +271,14 @@ public sealed record AvailablePaymentMethodsQuery
 /// </summary>
 public sealed record AvailablePaymentMethod
 {
+    public decimal? MinimumAmount { get; init; }
+    public decimal? MaximumAmount { get; init; }
+    public bool RequiresClientSelection { get; init; }
+
+    public bool SupportsAmount(Money? value) => value is not { } money ||
+        (money.Amount > 0 && !(money.Amount < MinimumAmount) && !(money.Amount > MaximumAmount) &&
+         (SupportedCurrencies.Count == 0 || SupportedCurrencies.Contains(money.Currency)));
+
     public required PaymentProviderKey ProviderKey { get; init; }
 
     /// <summary>

@@ -113,8 +113,33 @@ public sealed class PaymentGateway : IPaymentGateway
         CreatePaymentRequest request,
         CancellationToken cancellationToken = default)
     {
-        PaymentProviderKey resolvedKey = ResolveProviderKey(criteria);
-        return CreatePaymentAsync(resolvedKey, request, cancellationToken);
+        if (criteria == null) throw new ArgumentNullException(nameof(criteria));
+        if (request == null) throw new ArgumentNullException(nameof(request));
+        request.Amount.EnsurePositive();
+        if ((criteria.Currency.HasValue && criteria.Currency.Value != request.Amount.Currency) ||
+            (criteria.Amount.HasValue && criteria.Amount.Value != request.Amount) ||
+            (criteria.PaymentMethod != PaymentMethodType.Any && request.PreferredMethod != PaymentMethodType.Any &&
+                criteria.PaymentMethod != request.PreferredMethod) ||
+            (criteria.PaymentMethodCode != null && request.PaymentMethodCode != null && criteria.PaymentMethodCode != request.PaymentMethodCode) ||
+            (criteria.ChannelKey.HasValue && request.ProviderOptions != null && criteria.ChannelKey != request.ProviderOptions.ProviderKey))
+            throw new ArgumentException("Route criteria conflict with the payment request.");
+
+        var effective = criteria with
+        {
+            Currency = request.Amount.Currency,
+            Amount = request.Amount,
+            ChannelKey = criteria.ChannelKey ?? request.ProviderOptions?.ProviderKey,
+            PaymentMethod = criteria.PaymentMethod == PaymentMethodType.Any ? request.PreferredMethod : criteria.PaymentMethod,
+            PaymentMethodCode = criteria.PaymentMethodCode ?? request.PaymentMethodCode
+        };
+        var key = ResolveProviderKey(effective);
+        var provider = GetRequiredProvider(key);
+        if (!DefaultPaymentRouter.Matches(effective, provider.Descriptor))
+            throw new GlobalPayException("Selected provider does not satisfy the payment route.", key);
+        return provider.CreatePaymentAsync(request with
+        {
+            PreferredMethod = effective.PaymentMethod, PaymentMethodCode = effective.PaymentMethodCode
+        }, cancellationToken);
     }
 
     public Task<PaymentResult> QueryPaymentAsync(

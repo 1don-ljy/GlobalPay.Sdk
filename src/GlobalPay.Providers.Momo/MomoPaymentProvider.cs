@@ -28,6 +28,8 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         Descriptor = new PaymentProviderDescriptor
         {
             ProviderKey = _options.ProviderKey,
+            ChannelKey = PaymentProviders.Momo,
+            UseSandbox = _options.UseSandbox,
             DisplayName = "MoMo E-Wallet (Vietnam)",
             Priority = _options.Priority,
             SupportedCountries = new[] { "VN" },

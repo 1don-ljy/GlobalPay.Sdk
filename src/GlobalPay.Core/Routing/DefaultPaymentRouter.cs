@@ -1,107 +1,43 @@
 namespace GlobalPay.Routing;
 
-/// <summary>
-/// Default rule-based router that scores registered providers against <see cref="PaymentRouteCriteria"/>
-/// and returns the matching <see cref="PaymentProviderKey"/>.
-/// </summary>
+/// <summary>Filter by merchant and product first. Lower priority wins, then the ordinal registration key.</summary>
 public sealed class DefaultPaymentRouter : IPaymentRouter
 {
-    public PaymentProviderKey ResolveProviderKey(
-        PaymentRouteCriteria criteria,
-        IReadOnlyCollection<IPaymentProvider> registeredProviders)
+    public PaymentProviderKey ResolveProviderKey(PaymentRouteCriteria criteria, IReadOnlyCollection<IPaymentProvider> registeredProviders)
     {
-        if (criteria is null) throw new ArgumentNullException(nameof(criteria));
-        if (registeredProviders is null || registeredProviders.Count == 0)
-        {
-            throw new GlobalPayException("No payment providers are registered in the gateway.");
-        }
-
-        IPaymentProvider? bestMatch = null;
-        int bestScore = -1;
-        int bestPriority = int.MaxValue;
-
-        foreach (var provider in registeredProviders)
-        {
-            var desc = provider.Descriptor;
-            int score = EvaluateCandidate(criteria, desc);
-            if (score < 0)
-            {
-                continue;
-            }
-
-            if (score > bestScore || (score == bestScore && desc.Priority < bestPriority))
-            {
-                bestMatch = provider;
-                bestScore = score;
-                bestPriority = desc.Priority;
-            }
-        }
-
-        if (bestMatch is null)
-        {
-            throw new GlobalPayException(
-                $"No registered payment provider matched route criteria (Currency={criteria.Currency}, Country={criteria.CountryCode}, Method={criteria.PaymentMethod}, Wallet={criteria.WalletBrand}).");
-        }
-
-        return bestMatch.ProviderKey;
+        if (criteria == null) throw new ArgumentNullException(nameof(criteria));
+        if (registeredProviders == null) throw new ArgumentNullException(nameof(registeredProviders));
+        var candidates = registeredProviders.Where(p => Matches(criteria, p.Descriptor))
+            .OrderBy(p => p.Descriptor.Priority).ThenBy(p => p.ProviderKey).ToArray();
+        if (candidates.Length == 0) throw new GlobalPayException("No registered provider matches the requested payment.");
+        var selected = candidates[0].Descriptor;
+        if (candidates.Select(p => p.Descriptor.UseSandbox).Where(x => x.HasValue).Distinct().Count() > 1 ||
+            (selected.ChannelKey.HasValue && candidates.Skip(1).Any(p => p.Descriptor.ChannelKey == selected.ChannelKey)))
+            throw new GlobalPayException("Ambiguous merchant or environment. Specify a server-authorized registration key.");
+        return selected.ProviderKey;
     }
 
-    private static int EvaluateCandidate(PaymentRouteCriteria criteria, PaymentProviderDescriptor desc)
+    internal static bool Matches(PaymentRouteCriteria criteria, PaymentProviderDescriptor desc)
     {
-        int score = 0;
+        if (criteria.ProviderKey.HasValue && criteria.ProviderKey != desc.ProviderKey) return false;
+        if (criteria.ChannelKey.HasValue && criteria.ChannelKey != (desc.ChannelKey ?? desc.ProviderKey)) return false;
+        if (criteria.UseSandbox.HasValue && criteria.UseSandbox != desc.UseSandbox) return false;
 
-        // 1. Wallet brand filter (strongest specific match)
-        if (!string.IsNullOrWhiteSpace(criteria.WalletBrand))
-        {
-            if (!ContainsIgnoreCase(desc.SupportedWalletBrands, criteria.WalletBrand!))
-            {
-                return -1;
-            }
-            score += 50;
-        }
+        var currency = criteria.Currency ?? criteria.Amount?.Currency;
+        if (currency.HasValue && (string.IsNullOrEmpty(currency.Value.Code) ||
+            (desc.SupportedCurrencies.Count > 0 && !desc.SupportedCurrencies.Contains(currency.Value)))) return false;
+        if (criteria.Amount is { } amount && (amount.Amount <= 0 || amount.Currency != currency)) return false;
 
-        // 2. Currency filter
-        if (criteria.Currency.HasValue && !string.IsNullOrEmpty(criteria.Currency.Value.Code))
-        {
-            if (desc.SupportedCurrencies.Count > 0 && !desc.SupportedCurrencies.Contains(criteria.Currency.Value))
-            {
-                return -1;
-            }
-            score += 20;
-        }
-
-        // 3. Country filter
-        if (!string.IsNullOrWhiteSpace(criteria.CountryCode))
-        {
-            if (desc.SupportedCountries.Count > 0 && !ContainsIgnoreCase(desc.SupportedCountries, criteria.CountryCode!))
-            {
-                return -1;
-            }
-            score += 15;
-        }
-
-        // 4. Payment method filter
-        if (criteria.PaymentMethod != PaymentMethodType.Any)
-        {
-            if (desc.SupportedMethods.Count > 0 && !desc.SupportedMethods.Contains(criteria.PaymentMethod))
-            {
-                return -1;
-            }
-            score += 10;
-        }
-
-        return score;
-    }
-
-    private static bool ContainsIgnoreCase(IEnumerable<string> collection, string target)
-    {
-        foreach (var item in collection)
-        {
-            if (string.Equals(item, target, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-        return false;
+        if (!string.IsNullOrWhiteSpace(criteria.CountryCode) && desc.SupportedCountries.Count > 0 &&
+            !desc.SupportedCountries.Contains(criteria.CountryCode!, StringComparer.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrWhiteSpace(criteria.WalletBrand) &&
+            (criteria.PaymentMethod is not (PaymentMethodType.Any or PaymentMethodType.Wallet or PaymentMethodType.QrCode) ||
+             !desc.SupportedWalletBrands.Contains(criteria.WalletBrand!, StringComparer.OrdinalIgnoreCase))) return false;
+        if (desc.Methods.Count != 0)
+            return desc.Methods.Any(m => m.IsActive && m.SupportsAmount(criteria.Amount) &&
+                (criteria.PaymentMethod == PaymentMethodType.Any || m.Category == criteria.PaymentMethod) &&
+                (criteria.PaymentMethodCode == null || criteria.PaymentMethodCode == m.MethodCode));
+        return criteria.PaymentMethod == PaymentMethodType.Any || desc.SupportedMethods.Count == 0 ||
+            desc.SupportedMethods.Contains(criteria.PaymentMethod);
     }
 }

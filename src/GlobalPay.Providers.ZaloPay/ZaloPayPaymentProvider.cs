@@ -28,6 +28,8 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
         Descriptor = new PaymentProviderDescriptor
         {
             ProviderKey = _options.ProviderKey,
+            ChannelKey = PaymentProviders.ZaloPay,
+            UseSandbox = _options.UseSandbox,
             DisplayName = "ZaloPay E-Wallet (Vietnam)",
             Priority = _options.Priority,
             SupportedCountries = new[] { "VN" },

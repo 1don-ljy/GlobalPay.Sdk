@@ -36,6 +36,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         Descriptor = new PaymentProviderDescriptor
         {
             ProviderKey = _options.ProviderKey,
+            ChannelKey = PaymentProviders.Airwallex,
+            UseSandbox = _options.UseSandbox,
             DisplayName = "Airwallex Global Payments",
             Priority = _options.Priority,
             SupportedCountries = new[] { "US", "GB", "SG", "HK", "AU", "EU", "VN", "JP" },

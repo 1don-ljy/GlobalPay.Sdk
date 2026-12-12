@@ -56,6 +56,8 @@ public enum NextActionType
 /// </summary>
 public sealed record PaymentNextAction
 {
+    /// <summary>Native method to pass to the client checkout when selection happens after intent creation.</summary>
+    public string? PaymentMethodCode { get; init; }
     public NextActionType ActionType { get; init; } = NextActionType.None;
     public string? RedirectUrl { get; init; }
     public string? QrCodeContent { get; init; }
