@@ -11,12 +11,14 @@ namespace GlobalPay.Providers.Momo;
 /// Official Vietnam MoMo Pay v2 payment provider implementation.
 /// Supports PayUrl, App-to-App DeepLink, VietQR/MoMo QR, Query, Refund, and alphabetical HMAC-SHA256 IPN verification.
 /// </summary>
-public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider
+public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly MomoOptions _options;
 
     public PaymentProviderKey ProviderKey => _options.ProviderKey;
+    string IPaymentMerchantIdentity.MerchantId => _options.PartnerCode;
+    string? IPaymentMerchantIdentity.AccountId => null;
     public PaymentProviderDescriptor Descriptor { get; }
 
     public MomoPaymentProvider(IPaymentHttpTransport transport, MomoOptions options)
@@ -25,16 +27,22 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         _options = options?.Snapshot() ?? throw new ArgumentNullException(nameof(options));
         _options.Validate();
 
-        Descriptor = new PaymentProviderDescriptor
+        Descriptor = Describe(_options);
+    }
+
+    public static PaymentProviderDescriptor Describe(MomoOptions options)
+    {
+        if (options == null) throw new ArgumentNullException(nameof(options));
+        return new PaymentProviderDescriptor
         {
-            ProviderKey = _options.ProviderKey,
+            ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.Momo,
-            UseSandbox = _options.UseSandbox,
+            UseSandbox = options.UseSandbox,
             DisplayName = "MoMo E-Wallet (Vietnam)",
-            Priority = _options.Priority,
+            Priority = options.Priority,
             SupportedCountries = new[] { "VN" },
             SupportedCurrencies = new[] { Currency.VND },
-            Methods = BuildMethods(),
+            Methods = BuildMethods(options),
             SupportedWalletBrands = new[] { "momo" }
         };
     }
@@ -45,6 +53,9 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
         request.Amount.EnsurePositive();
+        if (_options.BindNotificationUrl && (string.IsNullOrEmpty(_options.DefaultIpnUrl) ||
+            (request.NotifyUrl != null && request.NotifyUrl != _options.DefaultIpnUrl)))
+            throw new ArgumentException("External registrations require the configured callback endpoint.", nameof(request));
         if (request.Amount.Currency != Currency.VND)
         {
             throw new GlobalPayException(
@@ -352,13 +363,13 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         return Task.FromResult(Descriptor.FilterMethods(query));
     }
 
-    private IReadOnlyList<AvailablePaymentMethod> BuildMethods()
+    private static IReadOnlyList<AvailablePaymentMethod> BuildMethods(MomoOptions options)
     {
         var methods = new List<AvailablePaymentMethod>();
         void Add(string code, string title, PaymentMethodType type, params string[] flows) =>
             methods.Add(new AvailablePaymentMethod
             {
-                ProviderKey = ProviderKey, MethodCode = code, DisplayName = title, Category = type,
+                ProviderKey = options.ProviderKey, MethodCode = code, DisplayName = title, Category = type,
                 Flows = Array.AsReadOnly(flows), SupportedCurrencies = Array.AsReadOnly(new[] { Currency.VND }),
                 SupportedCountries = Array.AsReadOnly(new[] { "VN" }),
                 MinimumAmount = code == "payWithATM" ? 10_000 : 1_000, MaximumAmount = 50_000_000
@@ -367,11 +378,11 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         Add("captureWallet", "MoMo Wallet", PaymentMethodType.Wallet, "redirect", "deeplink");
         Add("captureWallet", "MoMo QR", PaymentMethodType.QrCode, "qrcode");
         Add("captureWallet", "MoMo Web", PaymentMethodType.RedirectGateway, "redirect");
-        if (_options.EnablePayWithMethod || _options.DefaultRequestType == "payWithMethod")
+        if (options.EnablePayWithMethod || options.DefaultRequestType == "payWithMethod")
             Add("payWithMethod", "MoMo Checkout", PaymentMethodType.RedirectGateway, "redirect");
-        if (_options.EnableInternationalCard || _options.DefaultRequestType == "payWithCC")
+        if (options.EnableInternationalCard || options.DefaultRequestType == "payWithCC")
             Add("payWithCC", "International Card", PaymentMethodType.Card, "redirect");
-        if (_options.EnableDomesticCard || _options.DefaultRequestType == "payWithATM")
+        if (options.EnableDomesticCard || options.DefaultRequestType == "payWithATM")
             Add("payWithATM", "Domestic ATM / NAPAS Card", PaymentMethodType.Card, "redirect");
         return methods;
     }
@@ -547,7 +558,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
 /// <summary>
 /// Fluent builder extensions for registering Vietnam MoMo Pay on both <see cref="PaymentGatewayBuilder"/> and DI <c>GlobalPayServiceBuilder</c>.
 /// </summary>
-public static class MomoGatewayBuilderExtensions
+public static partial class MomoGatewayBuilderExtensions
 {
     public static TBuilder AddMomo<TBuilder>(
         this TBuilder builder,

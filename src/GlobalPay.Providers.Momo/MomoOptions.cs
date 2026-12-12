@@ -58,6 +58,8 @@ public sealed class MomoOptions
             ? CustomBaseUrl!.TrimEnd('/')
             : (UseSandbox ? SandboxBaseUrl : ProductionBaseUrl);
 
+    internal bool BindNotificationUrl { get; set; }
+
     internal MomoOptions Snapshot() => (MomoOptions)MemberwiseClone();
 
     public void Validate()
