@@ -1,11 +1,9 @@
 using System.Globalization;
 using System.Net.Http;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using GlobalPay.Http;
 using GlobalPay.Providers.Airwallex.Models;
-using GlobalPay.Security;
 
 namespace GlobalPay.Providers.Airwallex;
 
@@ -14,7 +12,7 @@ namespace GlobalPay.Providers.Airwallex;
 /// Features automatic OAuth2 bearer token caching & refresh, PaymentIntents API, Refunds API,
 /// dynamic PaymentMethodTypes & Banks query APIs, and HMAC-SHA256 webhook verification (x-timestamp + raw body).
 /// </summary>
-public sealed class AirwallexPaymentProvider : IAirwallexPaymentProvider
+public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider, IWebhookNotificationProvider
 {
     public const string TimestampHeaderName = "x-timestamp";
     public const string SignatureHeaderName = "x-signature";
@@ -179,13 +177,6 @@ public sealed class AirwallexPaymentProvider : IAirwallexPaymentProvider
             Status = MapRefundStatus(response.Status),
             RawStatusCode = response.Status
         };
-    }
-
-    public bool CanHandleWebhook(WebhookRawContext context)
-    {
-        if (context is null) return false;
-        return context.TryGetHeader(SignatureHeaderName, out _) &&
-               context.TryGetHeader(TimestampHeaderName, out _);
     }
 
     public async Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(
@@ -358,65 +349,6 @@ public sealed class AirwallexPaymentProvider : IAirwallexPaymentProvider
         }
         return PaymentMethodType.Wallet;
     }
-
-    public Task<WebhookEvent> VerifyAndParseWebhookAsync(
-        WebhookRawContext context,
-        CancellationToken cancellationToken = default)
-    {
-        if (context is null) throw new ArgumentNullException(nameof(context));
-
-        if (!context.TryGetHeader(TimestampHeaderName, out string timestamp) ||
-            !context.TryGetHeader(SignatureHeaderName, out string signature))
-        {
-            throw new WebhookSignatureException(
-                "Missing required Airwallex webhook headers 'x-timestamp' or 'x-signature'.",
-                ProviderKey);
-        }
-
-        string expectedSignature = ComputeWebhookSignature(_options.WebhookSecret, timestamp, context.RawBody.Span);
-        if (!CryptoHelper.FixedTimeEqualsAsciiCaseInsensitive(expectedSignature, signature))
-        {
-            throw new WebhookSignatureException(
-                "Airwallex webhook HMAC-SHA256 signature verification failed.",
-                ProviderKey);
-        }
-
-        string json = context.GetBodyAsUtf8String();
-        AirwallexWebhookPayload? payload = JsonSerializer.Deserialize(
-            json,
-            AirwallexJsonContext.Default.AirwallexWebhookPayload);
-
-        if (payload?.Data?.Object is null)
-        {
-            throw new WebhookSignatureException(
-                "Airwallex webhook payload is missing 'data.object'.",
-                ProviderKey);
-        }
-
-        var intent = payload.Data.Object;
-        var currency = new Currency(string.IsNullOrWhiteSpace(intent.Currency) ? "USD" : intent.Currency);
-
-        return Task.FromResult(new WebhookEvent
-        {
-            ProviderKey = ProviderKey,
-            EventId = payload.Id,
-            EventType = payload.Name,
-            MerchantOrderId = intent.MerchantOrderId,
-            ProviderTransactionId = intent.Id,
-            PaymentStatus = MapPaymentStatus(intent.Status),
-            Amount = new Money(intent.Amount, currency),
-            RawMessage = payload.Name,
-            RecommendedAckBody = "{\"received\":true}",
-            RecommendedAckStatusCode = 200
-        });
-    }
-
-    /// <summary>
-    /// Computes Airwallex webhook HMAC-SHA256 hex digest: HMAC_SHA256(webhookSecret, x-timestamp + raw_json_body).
-    /// Exposed publicly for unit testing against official test vectors.
-    /// </summary>
-    public static string ComputeWebhookSignature(string webhookSecret, string timestamp, ReadOnlySpan<byte> rawBody) =>
-        CryptoHelper.ComputeHmacSha256Hex(webhookSecret, timestamp, rawBody);
 
     private async Task<string> GetValidBearerTokenAsync(CancellationToken cancellationToken)
     {

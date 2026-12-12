@@ -29,6 +29,14 @@ public sealed class AirwallexOptions
     /// </summary>
     public string WebhookSecret { get; set; } = string.Empty;
 
+    /// <summary>Null preserves legacy opt-in via a nonempty WebhookSecret.</summary>
+    public bool? EnableWebhooks { get; set; }
+    public string? WebhookAccountId { get; set; }
+    public TimeSpan? WebhookTimestampTolerance { get; set; }
+    public Func<DateTimeOffset> UtcNow { get; set; } = () => DateTimeOffset.UtcNow;
+
+    internal bool CanVerify => EnableWebhooks != false && !string.IsNullOrWhiteSpace(WebhookSecret);
+
     /// <summary>
     /// Whether to use the sandbox environment (api-demo.airwallex.com).
     /// </summary>
@@ -51,6 +59,13 @@ public sealed class AirwallexOptions
 
     public void Validate()
     {
+        if (UtcNow is null) throw new ArgumentNullException(nameof(UtcNow));
+        if (EnableWebhooks == true && !CanVerify)
+            throw new ArgumentException("Enabled webhooks require a subscription secret.", nameof(WebhookSecret));
+        if (WebhookTimestampTolerance <= TimeSpan.Zero || (EnableWebhooks == true && !WebhookTimestampTolerance.HasValue))
+            throw new ArgumentException("Choose a positive webhook timestamp tolerance for this subscription.", nameof(WebhookTimestampTolerance));
+        if (WebhookAccountId != null && string.IsNullOrWhiteSpace(WebhookAccountId))
+            throw new ArgumentException("Webhook account cannot be blank.", nameof(WebhookAccountId));
         if (string.IsNullOrWhiteSpace(ClientId))
             throw new ArgumentException("Airwallex ClientId is required.", nameof(ClientId));
         if (string.IsNullOrWhiteSpace(ApiKey))

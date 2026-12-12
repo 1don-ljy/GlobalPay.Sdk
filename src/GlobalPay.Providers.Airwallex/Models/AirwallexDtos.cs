@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace GlobalPay.Providers.Airwallex.Models;
@@ -62,7 +63,7 @@ internal sealed class AirwallexPaymentIntentResponse
     public decimal Amount { get; set; }
 
     [JsonPropertyName("currency")]
-    public string Currency { get; set; } = "USD";
+    public string Currency { get; set; } = string.Empty;
 
     [JsonPropertyName("merchant_order_id")]
     public string MerchantOrderId { get; set; } = string.Empty;
@@ -100,6 +101,9 @@ internal sealed class AirwallexCreateRefundRequest
 
 internal sealed class AirwallexRefundResponse
 {
+    [JsonPropertyName("metadata")]
+    public Dictionary<string, string>? Metadata { get; set; }
+
     [JsonPropertyName("id")]
     public string Id { get; set; } = string.Empty;
 
@@ -113,7 +117,7 @@ internal sealed class AirwallexRefundResponse
     public decimal Amount { get; set; }
 
     [JsonPropertyName("currency")]
-    public string Currency { get; set; } = "USD";
+    public string Currency { get; set; } = string.Empty;
 
     [JsonPropertyName("status")]
     public string Status { get; set; } = string.Empty;
@@ -130,6 +134,9 @@ internal sealed class AirwallexWebhookPayload
     [JsonPropertyName("name")]
     public string Name { get; set; } = string.Empty;
 
+    [JsonPropertyName("accountId")]
+    public string? SubscriptionAccountId { get; set; }
+
     [JsonPropertyName("account_id")]
     public string? AccountId { get; set; }
 
@@ -143,7 +150,7 @@ internal sealed class AirwallexWebhookPayload
 internal sealed class AirwallexWebhookDataWrapper
 {
     [JsonPropertyName("object")]
-    public AirwallexPaymentIntentResponse? Object { get; set; }
+    public JsonElement Object { get; set; }
 }
 
 internal sealed class AirwallexPaymentMethodTypesPageResponse
