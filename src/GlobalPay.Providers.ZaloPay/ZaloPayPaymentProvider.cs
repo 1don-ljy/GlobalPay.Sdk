@@ -47,6 +47,7 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhoo
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
+        request.Amount.EnsurePositive();
         if (request.Amount.Currency != Currency.VND)
         {
             throw new GlobalPayException(
@@ -200,6 +201,9 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhoo
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
+        request.RefundAmount.EnsurePositive();
+        if (request.RefundAmount.Currency != Currency.VND)
+            throw new GlobalPayException("ZaloPay refunds require VND.", ProviderKey);
         if (string.IsNullOrWhiteSpace(request.ProviderTransactionId))
         {
             throw new ArgumentException("ZaloPay RefundAsync requires ProviderTransactionId (zp_trans_id).", nameof(request));
