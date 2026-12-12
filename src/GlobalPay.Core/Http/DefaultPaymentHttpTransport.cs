@@ -75,7 +75,8 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
 {
     private static readonly Lazy<HttpClient> SharedFallbackClient = new(CreatePooledHttpClient, isThreadSafe: true);
 
-    private readonly HttpClient _httpClient;
+    private readonly HttpClient? _httpClient;
+    private readonly Func<HttpClient>? _createClient;
     private readonly PaymentHttpOptions _options;
 
     public DefaultPaymentHttpTransport(HttpClient? httpClient = null, PaymentHttpOptions? options = null)
@@ -83,6 +84,16 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
         _options = options ?? new PaymentHttpOptions();
         _httpClient = httpClient ?? SharedFallbackClient.Value;
     }
+
+    private DefaultPaymentHttpTransport(PaymentHttpOptions options, Func<HttpClient> createClient)
+    {
+        _options = options;
+        _createClient = createClient ?? throw new ArgumentNullException(nameof(createClient));
+    }
+
+    /// <summary>Creates and disposes a short-lived client per request. The factory owns the underlying handler pool.</summary>
+    public static DefaultPaymentHttpTransport FromClientFactory(Func<HttpClient> createClient, PaymentHttpOptions? options = null)
+        => new(options ?? new PaymentHttpOptions(), createClient);
 
     public async Task<TResponse> SendJsonAsync<TRequest, TResponse>(
         PaymentProviderKey providerKey,
@@ -165,7 +176,9 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, cts.Token)
+            using var ownedClient = _createClient?.Invoke();
+            var client = ownedClient ?? _httpClient!;
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cts.Token)
                 .ConfigureAwait(false);
             status = (int)response.StatusCode;
             string body = response.Content is null ? string.Empty : await response.Content.ReadAsStringAsync().ConfigureAwait(false);

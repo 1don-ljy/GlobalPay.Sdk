@@ -93,12 +93,11 @@ public static class GlobalPayServiceCollectionExtensions
         services.TryAddSingleton<IPaymentHttpTransport>(sp =>
         {
             var factory = sp.GetRequiredService<IHttpClientFactory>();
-            var client = factory.CreateClient(HttpClientName);
             var options = sp.GetRequiredService<PaymentHttpOptions>();
-            return new DefaultPaymentHttpTransport(client, options);
+            return DefaultPaymentHttpTransport.FromClientFactory(() => factory.CreateClient(HttpClientName), options);
         });
 
-        services.TryAddSingleton<IPaymentRouter, DefaultPaymentRouter>();
+        services.TryAddSingleton<IPaymentRouter>(_ => new DefaultPaymentRouter());
         services.TryAddSingleton<IPaymentGateway>(sp =>
         {
             var providers = sp.GetServices<IPaymentProvider>();
