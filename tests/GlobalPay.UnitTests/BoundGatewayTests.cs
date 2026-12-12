@@ -29,6 +29,9 @@ public sealed class BoundGatewayTests
         var scope = new PaymentScope("a", true);
         var selection = await gateway.ResolveBindingAsync(scope, new PaymentRouteCriteria { WalletBrand = "momo" }, Request);
         Assert.Equal(Binding(), selection.Binding);
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(Binding("b"), selection.Request));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(selection.Binding,
+            selection.Request with { Amount = Money.Vnd(60000) }));
         var result = await gateway.CreatePaymentAsync(selection.Binding, selection.Request);
         Assert.Equal(Binding(), result.Identifiers!.Binding);
         Assert.Single(await gateway.ListRegistrationsAsync(scope));

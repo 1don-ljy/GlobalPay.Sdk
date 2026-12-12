@@ -12,10 +12,10 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
     public PaymentGateway(IEnumerable<IPaymentProvider> providers, IPaymentRouter? router = null)
         : this((providers ?? throw new ArgumentNullException(nameof(providers)))
                 .Select(p => new FixedRegistration(p)).ToArray(), router, Array.Empty<IPaymentProviderFactory>(),
-            new DefaultPaymentHttpTransport(), null, new PaymentResolverOptions(), Array.Empty<PaymentOperation>()) { }
+            null, null, new PaymentResolverOptions(), Array.Empty<PaymentOperation>()) { }
 
     internal PaymentGateway(IReadOnlyList<FixedRegistration> registrations, IPaymentRouter? router,
-        IEnumerable<IPaymentProviderFactory> factories, IPaymentHttpTransport transport, IPaymentConfigurationStore? store,
+        IEnumerable<IPaymentProviderFactory> factories, IPaymentHttpTransport? transport, IPaymentConfigurationStore? store,
         PaymentResolverOptions options, IEnumerable<PaymentOperation> operations)
     {
         _router = router ?? new DefaultPaymentRouter();
@@ -78,9 +78,12 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
                 code = brand.MethodCode;
             }
         }
+        if (request.Binding != null && request.Binding != selected.Binding)
+            throw MerchantErrors.Mismatch(key);
         ValidateIdentity(selected.Binding, request.ProviderOptions);
         return new PaymentSelection(selected.Binding, selected.Revision, request with
         {
+            Binding = selected.Binding, SelectedRoute = effective with { PaymentMethodCode = code },
             PreferredMethod = DefaultPaymentRouter.EffectiveMethod(effective), PaymentMethodCode = code
         });
     }
@@ -90,6 +93,7 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
     {
         if (request == null) throw new ArgumentNullException(nameof(request));
         ValidateIdentity(binding, request.ProviderOptions);
+        if (request.Binding != null && request.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
         request.Amount.EnsurePositive();
         request.ResolveRequestId();
         var provider = await _resolver.GetAsync(binding, true, cancellationToken).ConfigureAwait(false);
@@ -99,6 +103,11 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
             Currency = request.Amount.Currency, Amount = request.Amount,
             PaymentMethod = request.PreferredMethod, PaymentMethodCode = request.PaymentMethodCode
         };
+        if (request.SelectedRoute is { } selectedRoute &&
+            (selectedRoute.Amount != request.Amount || !DefaultPaymentRouter.Matches(selectedRoute, provider.Descriptor) ||
+             selectedRoute.PaymentMethodCode != request.PaymentMethodCode ||
+             DefaultPaymentRouter.EffectiveMethod(selectedRoute) != request.PreferredMethod))
+            throw new GlobalPayException("The original payment route has changed.", binding.ProviderKey, "PAYMENT_ROUTE_CHANGED");
         if (!DefaultPaymentRouter.Matches(route, provider.Descriptor))
             throw new GlobalPayException("Payment product is unavailable on the selected registration.", binding.ProviderKey);
         return Bind(binding, await provider.CreatePaymentAsync(request, cancellationToken).ConfigureAwait(false));

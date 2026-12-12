@@ -40,7 +40,7 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
     internal PaymentResolverOptions Options { get; }
 
     internal PaymentProviderResolver(IEnumerable<FixedRegistration> registrations,
-        IEnumerable<IPaymentProviderFactory> factories, IPaymentHttpTransport transport,
+        IEnumerable<IPaymentProviderFactory> factories, IPaymentHttpTransport? transport,
         IPaymentConfigurationStore? store, PaymentResolverOptions options)
     {
         Options = options;
@@ -66,7 +66,8 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
         _factories = map;
         if ((store == null) != (map.Count == 0))
             throw new InvalidOperationException("External merchants require a store and at least one channel factory.");
-        if (store != null) _cache = new VersionedProviderCache(store, transport, map, options);
+        if (store != null) _cache = new VersionedProviderCache(store,
+            transport ?? throw new ArgumentNullException(nameof(transport)), map, options);
         _validated = store == null || _fixed.Count == 0;
     }
 
@@ -168,6 +169,7 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
             {
                 if (item == null || !_factories.ContainsKey(item.Binding.ChannelKey)) throw MerchantErrors.Unavailable();
                 Add(item);
+                _cache!.Invalidate(item.Binding.Address, item.Revision);
             }
         } while (cursor != null);
         return items.AsReadOnly();

@@ -58,7 +58,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     }
 
     private static bool Fresh(long now, long since, TimeSpan limit) =>
-        since != 0 && now - since < limit.TotalSeconds * Stopwatch.Frequency;
+        limit > TimeSpan.Zero && since != 0 && now >= since && now - since < limit.TotalSeconds * Stopwatch.Frequency;
 
     private Slot Acquire(PaymentAddress address)
     {
@@ -129,6 +129,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                 bool owner;
                 lock (_gate)
                 {
+                    ct.ThrowIfCancellationRequested();
                     if (metadata.Revision < slot.MinimumRevision) continue;
                     if (slot.Registration is { } prior && (prior.Binding != binding ||
                         (prior.Revision == metadata.Revision && prior.State != metadata.State)))
@@ -156,7 +157,8 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                 lock (_gate)
                 {
                     if (provider != null && ReferenceEquals(slot.Provider, provider) &&
-                        slot.MinimumRevision == metadata.Revision)
+                        slot.MinimumRevision == metadata.Revision && (_options.MetadataLifetime == TimeSpan.Zero ||
+                            Fresh(Stopwatch.GetTimestamp(), slot.ValidatedAt, _options.MetadataLifetime)))
                         return (metadata, provider);
                 }
             }

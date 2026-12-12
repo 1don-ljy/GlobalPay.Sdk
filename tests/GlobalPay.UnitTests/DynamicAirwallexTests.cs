@@ -95,6 +95,25 @@ public sealed class DynamicAirwallexTests
     }
 
     [Fact]
+    public async Task ANewerDirectoryVersionInvalidatesAnOtherwiseFreshInstance()
+    {
+        var store = new TestMerchantStore();
+        var hk = Binding("hk");
+        Update(store, hk, 1);
+        using var client = new HttpClient(Handler());
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddAirwallex().UseConfigurationStore(store, new PaymentResolverOptions
+            {
+                MetadataLifetime = TimeSpan.FromMinutes(5)
+            }).Build();
+        await gateway.GetAirwallexBanksAsync(hk, "bank");
+        Update(store, hk, 2, MerchantState.Revoked);
+        Assert.Empty(await gateway.ListRegistrationsAsync(new PaymentScope("t", true)));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.GetAirwallexBanksAsync(hk, "bank"));
+        Assert.Equal(1, store.Loads);
+    }
+
+    [Fact]
     public async Task OriginalBindingSurvivesMigrationAndDrainingButNotRevocation()
     {
         var hk = Binding("hk");
