@@ -1,5 +1,7 @@
 # GlobalPay SDK
 
+**English** | [简体中文](README.zh-CN.md)
+
 GlobalPay supports Airwallex, MoMo and ZaloPay on .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8. Install the provider packages you need. The SDK keeps configuration snapshots, HTTP pools and per-registration bearer tokens. Your application owns transaction storage, reconciliation and fulfillment.
 
 **Upgrading an existing integration?** Read the [migration notes](MIGRATION.md) before enabling ZaloPay refunds. An accepted submission now remains pending until a status query confirms the outcome.
