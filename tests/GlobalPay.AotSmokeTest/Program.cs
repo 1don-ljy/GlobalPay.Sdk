@@ -21,7 +21,20 @@ try
         .ConfigurePrimaryHttpMessageHandler(() => new RecordedChannel());
     using var sp = services.BuildServiceProvider();
     await Exercise(sp.GetRequiredService<IPaymentGateway>());
-    Console.WriteLine("PASS standalone + DI, all three channels, payments, queries, refunds, signatures, configuration pages");
+    var standalone = new SmokeStore();
+    var external = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+        .AddAirwallex().AddMomo().AddZaloPay().UseConfigurationStore(standalone).Build();
+    await ExerciseExternal(external, standalone);
+
+    var store = new SmokeStore();
+    var dynamicServices = new ServiceCollection();
+    dynamicServices.AddScoped(_ => store);
+    dynamicServices.AddGlobalPay().AddAirwallex().AddMomo().AddZaloPay().UseConfigurationStore<SmokeStore>();
+    dynamicServices.AddHttpClient(GlobalPayServiceCollectionExtensions.HttpClientName)
+        .ConfigurePrimaryHttpMessageHandler(() => new RecordedChannel());
+    using var dynamicRoot = dynamicServices.BuildServiceProvider(validateScopes: true);
+    await ExerciseExternal(dynamicRoot.GetRequiredService<IPaymentGateway>(), store);
+    Console.WriteLine("PASS standalone + DI, fixed + dynamic, three channels, rotation, payments, queries, refunds, signatures, configuration pages");
     return 0;
 }
 catch (Exception error)
@@ -38,6 +51,19 @@ static void Configure(IPaymentGatewayBuilder builder) => builder
 static void Check(bool pass, string step)
 {
     if (!pass) throw new InvalidOperationException($"Smoke assertion failed at {step}");
+}
+
+static async Task ExerciseExternal(IPaymentGateway gateway, SmokeStore store)
+{
+    await gateway.ValidateConfigurationAsync();
+    await Exercise(gateway);
+    Check(store.Loads == 3, "one load per channel");
+    var scope = new PaymentScope(PaymentScope.DefaultTenant, true);
+    var merchant = await gateway.GetRegistrationAsync(scope, PaymentProviders.Airwallex);
+    store.Revision++;
+    ((IMerchantCacheInvalidator)gateway).Invalidate(merchant.Binding.Address, store.Revision);
+    await gateway.GetAirwallexBanksAsync(merchant.Binding, "bank");
+    Check(store.Loads == 4, "merchant rotation");
 }
 
 static async Task Exercise(IPaymentGateway gateway)
@@ -61,7 +87,8 @@ static async Task Exercise(IPaymentGateway gateway)
         var order = await gateway.CreatePaymentAsync(binding, new CreatePaymentRequest
         {
             MerchantOrderId = "order", PaymentAttemptId = "order", Amount = value,
-            ProviderOrderId = key == PaymentProviders.ZaloPay ? await gateway.GenerateZaloPayOrderIdAsync(binding, "order") : null, ReturnUrl = "https://merchant.example/return",
+            ProviderOrderId = key == PaymentProviders.ZaloPay ? await gateway.GenerateZaloPayOrderIdAsync(binding, "order") : null,
+            ReturnUrl = "https://merchant.example/return",
             PreferredMethod = key == PaymentProviders.ZaloPay ? PaymentMethodType.Card : PaymentMethodType.Any
         });
         Check(order.Status == PaymentStatus.RequiresAction && order.NextAction.ActionType != NextActionType.None, "action");
@@ -115,7 +142,7 @@ static async Task Exercise(IPaymentGateway gateway)
 
 static WebhookRawContext Signed(string json)
 {
-    const string time = "1702290000000";
+    var time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
     return WebhookRawContext.FromUtf8(json, new Dictionary<string, string>
     {
         ["x-timestamp"] = time,
