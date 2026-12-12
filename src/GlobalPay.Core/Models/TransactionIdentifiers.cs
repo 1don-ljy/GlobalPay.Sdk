@@ -3,6 +3,7 @@ namespace GlobalPay;
 /// <summary>Explicit payment identity. A request ID, action token or intent ID is never a settlement transaction ID.</summary>
 public sealed record PaymentIdentifiers
 {
+    public PaymentBinding? Binding { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
     public string? MerchantOrderId { get; init; }
     public string? PaymentAttemptId { get; init; }
@@ -22,6 +23,7 @@ public sealed record PaymentIdentifiers
 
 public sealed record RefundIdentifiers
 {
+    public PaymentBinding? Binding { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
     public required string MerchantRefundId { get; init; }
     public required string ProviderRefundRequestId { get; init; }
@@ -31,6 +33,7 @@ public sealed record RefundIdentifiers
 
 public sealed record QueryRefundRequest
 {
+    public PaymentBinding? Binding { get; init; }
     public required string MerchantRefundId { get; init; }
     public required string ProviderRefundRequestId { get; init; }
     public string? ProviderRefundId { get; init; }

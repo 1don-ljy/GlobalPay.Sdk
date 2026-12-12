@@ -3,16 +3,16 @@ namespace GlobalPay.Routing;
 /// <summary>Filter by merchant and product first. Lower priority wins, then the ordinal registration key.</summary>
 public sealed class DefaultPaymentRouter : IPaymentRouter
 {
-    public PaymentProviderKey ResolveProviderKey(PaymentRouteCriteria criteria, IReadOnlyCollection<IPaymentProvider> registeredProviders)
+    public PaymentProviderKey ResolveProviderKey(PaymentRouteCriteria criteria, IReadOnlyCollection<PaymentProviderDescriptor> registeredProviders)
     {
         if (criteria == null) throw new ArgumentNullException(nameof(criteria));
         if (registeredProviders == null) throw new ArgumentNullException(nameof(registeredProviders));
-        var candidates = registeredProviders.Where(p => Matches(criteria, p.Descriptor))
-            .OrderBy(p => p.Descriptor.Priority).ThenBy(p => p.ProviderKey).ToArray();
+        var candidates = registeredProviders.Where(p => Matches(criteria, p))
+            .OrderBy(p => p.Priority).ThenBy(p => p.ProviderKey).ToArray();
         if (candidates.Length == 0) throw new GlobalPayException("No registered provider matches the requested payment.");
-        var selected = candidates[0].Descriptor;
-        if (candidates.Select(p => p.Descriptor.UseSandbox).Where(x => x.HasValue).Distinct().Count() > 1 ||
-            (selected.ChannelKey.HasValue && candidates.Skip(1).Any(p => p.Descriptor.ChannelKey == selected.ChannelKey)))
+        var selected = candidates[0];
+        if (candidates.Select(p => p.UseSandbox).Where(x => x.HasValue).Distinct().Count() > 1 ||
+            (selected.ChannelKey.HasValue && candidates.Skip(1).Any(p => p.ChannelKey == selected.ChannelKey)))
             throw new GlobalPayException("Ambiguous merchant or environment. Specify a server-authorized registration key.");
         return selected.ProviderKey;
     }

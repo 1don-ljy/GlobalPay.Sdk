@@ -7,30 +7,10 @@ namespace GlobalPay;
 /// Default thread-safe implementation of <see cref="IPaymentGateway"/>.
 /// Supports explicit <see cref="PaymentProviderKey"/> dispatch, transparent rule-based routing, and webhook sniffing.
 /// </summary>
-public sealed class PaymentGateway : IPaymentGateway
+public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInvalidator
 {
     private readonly Dictionary<PaymentProviderKey, IPaymentProvider> _providers;
     private readonly IPaymentRouter _router;
-
-    public PaymentGateway(
-        IEnumerable<IPaymentProvider> providers,
-        IPaymentRouter? router = null)
-    {
-        if (providers is null) throw new ArgumentNullException(nameof(providers));
-
-        _providers = new Dictionary<PaymentProviderKey, IPaymentProvider>();
-
-        foreach (var provider in providers)
-        {
-            if (provider == null || provider.ProviderKey.IsEmpty || provider.Descriptor.ProviderKey != provider.ProviderKey)
-                throw new ArgumentException("A provider must have a nonempty, consistent registration key.", nameof(providers));
-            if (_providers.ContainsKey(provider.ProviderKey))
-                throw new ArgumentException($"Duplicate provider key '{provider.ProviderKey}'.", nameof(providers));
-            _providers.Add(provider.ProviderKey, provider);
-        }
-
-        _router = router ?? new DefaultPaymentRouter();
-    }
 
     public IReadOnlyCollection<PaymentProviderKey> RegisteredKeys => _providers.Keys;
 
@@ -97,7 +77,7 @@ public sealed class PaymentGateway : IPaymentGateway
     }
 
     public PaymentProviderKey ResolveProviderKey(PaymentRouteCriteria criteria) =>
-        _router.ResolveProviderKey(criteria, _providers.Values);
+        _router.ResolveProviderKey(criteria, _providers.Values.Select(p => p.Descriptor).ToArray());
 
     public Task<PaymentResult> CreatePaymentAsync(
         PaymentProviderKey providerKey,
@@ -210,73 +190,5 @@ public sealed class PaymentGateway : IPaymentGateway
         }
         if (candidate == null) throw new WebhookSignatureException("No matching provider for this webhook.");
         return candidate.VerifyAndParseWebhookAsync(context, cancellationToken);
-    }
-}
-
-/// <summary>
-/// Common contract for registering payment providers on both standalone <see cref="PaymentGatewayBuilder"/>
-/// and dependency-injection <c>GlobalPayServiceBuilder</c>, so each provider's <c>AddXxx</c> extension works everywhere.
-/// </summary>
-public interface IPaymentGatewayBuilder
-{
-    IPaymentGatewayBuilder AddProvider(Func<IPaymentHttpTransport, IPaymentProvider> factory);
-}
-
-/// <summary>
-/// Standalone builder for constructing <see cref="IPaymentGateway"/> in non-DI environments (such as .NET Framework 4.6.2)
-/// while sharing a single unified <see cref="IPaymentHttpTransport"/> instance across all registered channels.
-/// </summary>
-public sealed class PaymentGatewayBuilder : IPaymentGatewayBuilder
-{
-    private readonly List<Func<IPaymentHttpTransport, IPaymentProvider>> _factories = new();
-    private IPaymentHttpTransport? _transport;
-    private IPaymentRouter? _router;
-    private readonly PaymentHttpOptions _httpOptions = new();
-
-    public PaymentGatewayBuilder ConfigureHttp(Action<PaymentHttpOptions> configure)
-    {
-        configure?.Invoke(_httpOptions);
-        return this;
-    }
-
-    public PaymentGatewayBuilder UseHttpTransport(IPaymentHttpTransport transport)
-    {
-        _transport = transport ?? throw new ArgumentNullException(nameof(transport));
-        return this;
-    }
-
-    public PaymentGatewayBuilder UseRouter(IPaymentRouter router)
-    {
-        _router = router ?? throw new ArgumentNullException(nameof(router));
-        return this;
-    }
-
-    public PaymentGatewayBuilder AddProvider(Func<IPaymentHttpTransport, IPaymentProvider> factory)
-    {
-        if (factory is null) throw new ArgumentNullException(nameof(factory));
-        _factories.Add(factory);
-        return this;
-    }
-
-    IPaymentGatewayBuilder IPaymentGatewayBuilder.AddProvider(Func<IPaymentHttpTransport, IPaymentProvider> factory) =>
-        AddProvider(factory);
-
-    public PaymentGatewayBuilder AddProvider(IPaymentProvider provider)
-    {
-        if (provider is null) throw new ArgumentNullException(nameof(provider));
-        _factories.Add(_ => provider);
-        return this;
-    }
-
-    public IPaymentGateway Build()
-    {
-        var transport = _transport ?? new DefaultPaymentHttpTransport(options: _httpOptions);
-        var providers = new List<IPaymentProvider>(_factories.Count);
-        foreach (var factory in _factories)
-        {
-            providers.Add(factory(transport));
-        }
-
-        return new PaymentGateway(providers, _router);
     }
 }

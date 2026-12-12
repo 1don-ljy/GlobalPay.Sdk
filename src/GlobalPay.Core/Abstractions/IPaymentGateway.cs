@@ -7,14 +7,14 @@ public interface IPaymentRouter
 {
     PaymentProviderKey ResolveProviderKey(
         PaymentRouteCriteria criteria,
-        IReadOnlyCollection<IPaymentProvider> registeredProviders);
+        IReadOnlyCollection<PaymentProviderDescriptor> registeredProviders);
 }
 
 /// <summary>
 /// Unified payment gateway orchestrating multiple providers with explicit <see cref="PaymentProviderKey"/>,
 /// transparent rule-based routing, and dual-mode webhook verification (explicit + auto-sniffing).
 /// </summary>
-public interface IPaymentGateway
+public partial interface IPaymentGateway
 {
     IReadOnlyCollection<PaymentProviderKey> RegisteredKeys { get; }
 

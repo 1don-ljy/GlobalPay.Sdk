@@ -1,0 +1,77 @@
+using GlobalPay.Http;
+using GlobalPay.Providers.Momo;
+using Xunit;
+
+namespace GlobalPay.UnitTests;
+
+public sealed class BoundGatewayTests
+{
+    private static readonly PaymentProviderKey Shop = new("shop");
+    private static PaymentBinding Binding(string tenant = "a") =>
+        new(new PaymentAddress(tenant, true, Shop), "registration", PaymentProviders.Momo, "partner");
+    private static MomoPaymentProvider Momo(IPaymentHttpTransport transport) => new(transport,
+        new MomoOptions { ProviderKey = Shop, PartnerCode = "partner", AccessKey = "a", SecretKey = "s" });
+    private static readonly CreatePaymentRequest Request = new()
+    {
+        MerchantOrderId = "order", PaymentAttemptId = "attempt", Amount = Money.Vnd(50000)
+    };
+
+    [Fact]
+    public async Task SameKeyAcrossTenantsUsesTheOriginalBoundRegistration()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            """{"orderId":"attempt","requestId":"attempt","amount":50000,"resultCode":0,"payUrl":"https://pay.example"}"""));
+        using var client = new HttpClient(handler);
+        var builder = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client));
+        builder.AddFixedProvider(Binding(), Momo);
+        builder.AddFixedProvider(Binding("b"), Momo);
+        var gateway = builder.Build();
+        var scope = new PaymentScope("a", true);
+        var selection = await gateway.ResolveBindingAsync(scope, new PaymentRouteCriteria { WalletBrand = "momo" }, Request);
+        Assert.Equal(Binding(), selection.Binding);
+        var result = await gateway.CreatePaymentAsync(selection.Binding, selection.Request);
+        Assert.Equal(Binding(), result.Identifiers!.Binding);
+        Assert.Single(await gateway.ListRegistrationsAsync(scope));
+        Assert.True((await gateway.GetPaymentMethodsReportAsync(scope)).IsComplete);
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.GetRegistrationAsync(new PaymentScope("a", false), Shop));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.QueryPaymentAsync(Binding("b"), new QueryPaymentRequest
+        {
+            Payment = result.Identifiers, MerchantOrderId = "order"
+        }));
+        Assert.Single(handler.Requests);
+    }
+
+    private sealed class OtherRouter : IPaymentRouter
+    {
+        public PaymentProviderKey ResolveProviderKey(PaymentRouteCriteria criteria,
+            IReadOnlyCollection<PaymentProviderDescriptor> registeredProviders) => new("foreign");
+    }
+
+    [Fact]
+    public async Task CustomRouterAndUnregisteredOperationsCannotBypassTheAuthorizedScope()
+    {
+        var builder = new PaymentGatewayBuilder().UseRouter(new OtherRouter());
+        builder.AddFixedProvider(Binding(), Momo);
+        var gateway = builder.Build();
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.ResolveBindingAsync(new PaymentScope("a", true),
+            new PaymentRouteCriteria(), Request));
+        var unsafeOperation = new PaymentOperation<int, IPaymentProvider>(PaymentProviders.Momo, false,
+            (instance, _, _) => Task.FromResult(instance));
+        var ex = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.ExecuteAsync(Binding(), unsafeOperation, 0));
+        Assert.Equal("UNSUPPORTED_OPERATION", ex.ProviderErrorCode);
+    }
+
+    [Fact]
+    public async Task DrainingAcceptsBoundCallbacksButRejectsNewPayments()
+    {
+        var binding = new PaymentBinding(Binding().Address, "registration", PaymentProviders.Momo, "p");
+        var builder = new PaymentGatewayBuilder();
+        builder.AddFixedProvider(binding, t => new MomoPaymentProvider(t,
+            new MomoOptions { ProviderKey = Shop, PartnerCode = "p", AccessKey = "a", SecretKey = "s" }), MerchantState.Draining);
+        var gateway = builder.Build();
+        Assert.Empty(await gateway.ListRegistrationsAsync(new PaymentScope("a", true)));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(binding, Request));
+        var notification = await gateway.VerifyNotificationAsync(binding, MomoProtocolTests.Ipn(0));
+        Assert.Equal(binding, Assert.IsType<PaymentNotification>(notification).Payment.Identifiers!.Binding);
+    }
+}
