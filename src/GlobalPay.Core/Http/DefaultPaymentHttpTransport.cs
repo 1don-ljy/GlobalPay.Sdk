@@ -168,6 +168,11 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
         CancellationToken cancellationToken)
     {
         var timer = Stopwatch.StartNew();
+#if NET8_0_OR_GREATER
+        string? correlation = Activity.Current?.TraceId.ToString();
+#else
+        string? correlation = null;
+#endif
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(_options.Timeout);
         int status = 0;
@@ -205,10 +210,14 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
             code = "CANCELLED";
             throw;
         }
-        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or HttpRequestException or IOException)
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or HttpRequestException or IOException
+            or WebException or System.Net.Sockets.SocketException)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            code = cts.IsCancellationRequested || ex is OperationCanceledException or TimeoutException ? "TIMEOUT" : "NETWORK_ERROR";
+            code = cts.IsCancellationRequested || ex is OperationCanceledException or TimeoutException or
+                WebException { Status: WebExceptionStatus.Timeout } or
+                System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.TimedOut }
+                ? "TIMEOUT" : "NETWORK_ERROR";
             throw new PaymentApiException($"HTTP transport failed for '{providerKey}' ({code}).", providerKey, status, code, innerException: ex);
         }
         finally
@@ -222,7 +231,7 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
                     var origin = new UriBuilder(uri.Scheme, uri.Host, uri.Port).Uri;
                     trace(new PaymentHttpTrace(providerKey, request.Method.Method, origin, status, timer.Elapsed)
                     {
-                        CorrelationId = Guid.NewGuid().ToString("N"),
+                        CorrelationId = correlation ?? Guid.NewGuid().ToString("N"),
                         ProviderCode = code ?? (result as IPaymentResponseDiagnostics)?.ProviderCode
                     });
                 }

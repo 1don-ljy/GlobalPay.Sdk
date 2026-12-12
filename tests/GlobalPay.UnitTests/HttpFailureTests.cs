@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Net;
+using GlobalPay.Providers.Momo;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using GlobalPay.Http;
@@ -41,6 +43,22 @@ public sealed class HttpFailureTests
             Assert.Equal("https://example.org/", trace.RequestUri.AbsoluteUri);
             Assert.NotEmpty(trace.CorrelationId!);
         });
+    }
+
+    [Fact]
+    public async Task BusinessRejectionsCarryTheHostTraceAndProviderCode()
+    {
+        using var activity = new Activity("checkout").SetIdFormat(ActivityIdFormat.W3C).Start();
+        PaymentHttpTrace? observed = null;
+        using var client = new HttpClient(new RecordedHttpMessageHandler((_, _, _) =>
+            RecordedHttpMessageHandler.JsonResponse("""{"resultCode":1001,"message":"private"}""")));
+        var transport = new DefaultPaymentHttpTransport(client, new PaymentHttpOptions { OnRequestCompleted = t => observed = t });
+        var provider = new MomoPaymentProvider(transport, new MomoOptions { PartnerCode = "p", AccessKey = "a", SecretKey = "s" });
+        var result = await provider.QueryPaymentAsync(new QueryPaymentRequest { MerchantOrderId = "order" });
+        Assert.Equal(PaymentStatus.Failed, result.Status);
+        Assert.Equal(activity.TraceId.ToString(), observed?.CorrelationId);
+        Assert.Equal("1001", observed?.ProviderCode);
+        Assert.DoesNotContain("private", observed.ToString());
     }
 
     [Fact]
