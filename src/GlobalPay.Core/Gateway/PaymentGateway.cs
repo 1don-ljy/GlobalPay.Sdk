@@ -110,7 +110,7 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
             throw new GlobalPayException("The original payment route has changed.", binding.ProviderKey, "PAYMENT_ROUTE_CHANGED");
         if (!DefaultPaymentRouter.Matches(route, provider.Descriptor))
             throw new GlobalPayException("Payment product is unavailable on the selected registration.", binding.ProviderKey);
-        return Bind(binding, await provider.CreatePaymentAsync(request, cancellationToken).ConfigureAwait(false));
+        return Bind(binding, await provider.CreatePaymentAsync(request with { Binding = binding }, cancellationToken).ConfigureAwait(false));
     }
 
     public async Task<PaymentResult> QueryPaymentAsync(PaymentBinding binding, QueryPaymentRequest request,
@@ -128,9 +128,10 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
     {
         if (request == null) throw new ArgumentNullException(nameof(request));
         ValidateIdentity(binding, request.ProviderOptions, request.Payment);
+        if (request.Binding != null && request.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
         request.ValidateFor(binding.ProviderKey);
         var provider = await RequireAsync<IRefundablePaymentProvider>(binding, false, cancellationToken).ConfigureAwait(false);
-        var refund = await provider.RefundAsync(request, cancellationToken).ConfigureAwait(false);
+        var refund = await provider.RefundAsync(request with { Binding = binding }, cancellationToken).ConfigureAwait(false);
         CheckKey(binding, refund.ProviderKey);
         return refund with { Identifiers = BindRefund(binding, refund.Identifiers) };
     }
@@ -138,6 +139,7 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
     public async Task<RefundQueryResult> QueryRefundAsync(PaymentBinding binding, QueryRefundRequest request,
         CancellationToken cancellationToken = default)
     {
+        if (binding == null) throw new ArgumentNullException(nameof(binding));
         if (request == null) throw new ArgumentNullException(nameof(request));
         if (request.Binding != null && request.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
         var provider = await RequireAsync<IRefundQueryProvider>(binding, false, cancellationToken).ConfigureAwait(false);
@@ -211,6 +213,8 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
     {
         if (ids == null) return null;
         CheckKey(binding, ids.ProviderKey);
+        if (ids.Binding != null && ids.Binding != binding)
+            throw new PaymentProtocolException("Unexpected merchant in refund response.", binding.ProviderKey);
         return ids with { Binding = binding, Payment = Stamp(binding, ids.Payment) };
     }
 }

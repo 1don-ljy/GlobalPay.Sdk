@@ -133,6 +133,8 @@ public sealed record QueryPaymentRequest
 /// </summary>
 public sealed record RefundRequest
 {
+    /// <summary>The original registration for this reservation, checked again on submission.</summary>
+    public PaymentBinding? Binding { get; init; }
     public PaymentIdentifiers? Payment { get; init; }
     public string? ProviderRefundRequestId { get; init; }
     public IProviderPaymentOptions? ProviderOptions { get; init; }

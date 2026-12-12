@@ -45,6 +45,25 @@ public sealed class BoundGatewayTests
     }
 
     [Fact]
+    public async Task RefundReservationsCannotBeSubmittedOrQueriedUsingAnotherTenant()
+    {
+        var gateway = new PaymentGatewayBuilder().Build();
+        var refund = new RefundRequest
+        {
+            Binding = Binding(), MerchantOrderId = "o", MerchantRefundId = "r", RefundAmount = Money.Vnd(5000)
+        };
+        var query = new QueryRefundRequest
+        {
+            Binding = Binding(), MerchantRefundId = "r", ProviderRefundRequestId = "rr"
+        };
+        var send = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.RefundAsync(Binding("b"), refund));
+        var read = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.QueryRefundAsync(Binding("b"), query));
+        Assert.Equal("MERCHANT_BINDING_MISMATCH", send.ProviderErrorCode);
+        Assert.Equal("MERCHANT_BINDING_MISMATCH", read.ProviderErrorCode);
+        await Assert.ThrowsAsync<ArgumentNullException>(() => gateway.QueryRefundAsync(null!, query));
+    }
+
+    [Fact]
     public async Task AggregationLimitsRejectSilentTruncationAndReportTheWholeFailedBinding()
     {
         var builder = new PaymentGatewayBuilder().ConfigureResolver(new PaymentResolverOptions { MaxAggregatedMethods = 2 });
