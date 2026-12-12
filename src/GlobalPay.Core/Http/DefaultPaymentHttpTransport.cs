@@ -14,7 +14,7 @@ namespace GlobalPay.Http;
 public sealed class PaymentHttpOptions
 {
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
-    public string UserAgent { get; set; } = "GlobalPay-DotNet-Sdk/1.0";
+    public string UserAgent { get; set; } = "GlobalPay-DotNet-Sdk/2.0";
 
     /// <summary>
     /// Optional hook for structured logging / diagnostics without taking a hard dependency on ILogger.
