@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using GlobalPay.Http;
 using GlobalPay.Providers.Airwallex.Models;
 using GlobalPay.Security;
@@ -10,9 +12,9 @@ namespace GlobalPay.Providers.Airwallex;
 /// <summary>
 /// Official-spec Airwallex payment provider implementation.
 /// Features automatic OAuth2 bearer token caching & refresh, PaymentIntents API, Refunds API,
-/// and HMAC-SHA256 webhook verification (x-timestamp + raw body).
+/// dynamic PaymentMethodTypes & Banks query APIs, and HMAC-SHA256 webhook verification (x-timestamp + raw body).
 /// </summary>
-public sealed class AirwallexPaymentProvider : IRefundablePaymentProvider, IWebhookPaymentProvider
+public sealed class AirwallexPaymentProvider : IAirwallexPaymentProvider
 {
     public const string TimestampHeaderName = "x-timestamp";
     public const string SignatureHeaderName = "x-signature";
@@ -182,6 +184,177 @@ public sealed class AirwallexPaymentProvider : IRefundablePaymentProvider, IWebh
         if (context is null) return false;
         return context.TryGetHeader(SignatureHeaderName, out _) &&
                context.TryGetHeader(TimestampHeaderName, out _);
+    }
+
+    public async Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(
+        AvailablePaymentMethodsQuery? query = null,
+        CancellationToken cancellationToken = default)
+    {
+        query ??= new AvailablePaymentMethodsQuery();
+
+        var sb = new StringBuilder("/api/v1/pa/config/payment_method_types?__resources=true");
+        if (query.ActiveOnly)
+        {
+            sb.Append("&active=true");
+        }
+        if (!string.IsNullOrWhiteSpace(query.TransactionMode))
+        {
+            sb.Append("&transaction_mode=").Append(Uri.EscapeDataString(query.TransactionMode));
+        }
+        if (query.TransactionCurrency.HasValue && !string.IsNullOrEmpty(query.TransactionCurrency.Value.Code))
+        {
+            sb.Append("&transaction_currency=").Append(Uri.EscapeDataString(query.TransactionCurrency.Value.Code));
+        }
+        if (!string.IsNullOrWhiteSpace(query.CountryCode))
+        {
+            sb.Append("&country_code=").Append(Uri.EscapeDataString(query.CountryCode!));
+        }
+
+        var response = await SendAuthenticatedAsync<AirwallexCreateIntentRequest, AirwallexPaymentMethodTypesPageResponse>(
+            HttpMethod.Get,
+            sb.ToString(),
+            requestBody: null,
+            requestTypeInfo: null,
+            AirwallexJsonContext.Default.AirwallexPaymentMethodTypesPageResponse,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        if (response.Items is null || response.Items.Count == 0)
+        {
+            return Array.Empty<AvailablePaymentMethod>();
+        }
+
+        var list = new List<AvailablePaymentMethod>(response.Items.Count);
+        foreach (var item in response.Items)
+        {
+            if (query.ActiveOnly && !item.Active)
+            {
+                continue;
+            }
+
+            var currencies = new List<Currency>();
+            if (item.TransactionCurrencies is not null)
+            {
+                foreach (var code in item.TransactionCurrencies)
+                {
+                    if (!string.IsNullOrWhiteSpace(code) && code.Trim().Length == 3)
+                    {
+                        currencies.Add(new Currency(code));
+                    }
+                }
+            }
+
+            list.Add(new AvailablePaymentMethod
+            {
+                ProviderKey = ProviderKey,
+                MethodCode = item.Name,
+                DisplayName = string.IsNullOrWhiteSpace(item.DisplayName) ? item.Name : item.DisplayName!,
+                Category = InferMethodCategory(item.Name, item.Flows),
+                TransactionMode = string.IsNullOrWhiteSpace(item.TransactionMode) ? "oneoff" : item.TransactionMode!,
+                Flows = item.Flows is not null ? item.Flows.ToArray() : Array.Empty<string>(),
+                SupportedCurrencies = currencies,
+                SupportedCountries = item.CountryCodes is not null ? item.CountryCodes.ToArray() : Array.Empty<string>(),
+                HasBankList = item.Resources?.HasSchema ?? false,
+                LogoUrl = item.Resources?.Logos?.Svg ?? item.Resources?.Logos?.Png,
+                IsActive = item.Active
+            });
+        }
+
+        return list;
+    }
+
+    public async Task<IReadOnlyList<AirwallexBankInfo>> GetAvailableBanksAsync(
+        string paymentMethodType,
+        string? countryCode = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(paymentMethodType))
+        {
+            throw new ArgumentException("paymentMethodType is required.", nameof(paymentMethodType));
+        }
+
+        var sb = new StringBuilder("/api/v1/pa/config/banks?__resources=true&payment_method_type=")
+            .Append(Uri.EscapeDataString(paymentMethodType));
+
+        if (!string.IsNullOrWhiteSpace(countryCode))
+        {
+            sb.Append("&country_code=").Append(Uri.EscapeDataString(countryCode!));
+        }
+
+        var response = await SendAuthenticatedAsync<AirwallexCreateIntentRequest, AirwallexBanksPageResponse>(
+            HttpMethod.Get,
+            sb.ToString(),
+            requestBody: null,
+            requestTypeInfo: null,
+            AirwallexJsonContext.Default.AirwallexBanksPageResponse,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        if (response.Items is null || response.Items.Count == 0)
+        {
+            return Array.Empty<AirwallexBankInfo>();
+        }
+
+        var banks = new List<AirwallexBankInfo>(response.Items.Count);
+        foreach (var item in response.Items)
+        {
+            banks.Add(new AirwallexBankInfo
+            {
+                BankName = item.BankName,
+                DisplayName = string.IsNullOrWhiteSpace(item.DisplayName) ? item.BankName : item.DisplayName!,
+                LogoUrl = item.Resources?.Logos?.Svg ?? item.Resources?.Logos?.Png
+            });
+        }
+
+        return banks;
+    }
+
+    public async Task<TResponse> SendAuthenticatedAsync<TRequest, TResponse>(
+        HttpMethod method,
+        string relativePathAndQuery,
+        TRequest? requestBody,
+        JsonTypeInfo<TRequest>? requestTypeInfo,
+        JsonTypeInfo<TResponse> responseTypeInfo,
+        string? onBehalfOfAccountId = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(relativePathAndQuery))
+        {
+            throw new ArgumentException("relativePathAndQuery cannot be null or whitespace.", nameof(relativePathAndQuery));
+        }
+
+        string token = await GetValidBearerTokenAsync(cancellationToken).ConfigureAwait(false);
+        var headers = BuildAuthHeaders(token, onBehalfOfAccountId);
+        string path = relativePathAndQuery.StartsWith("/", StringComparison.Ordinal)
+            ? relativePathAndQuery
+            : "/" + relativePathAndQuery;
+        var uri = new Uri($"{_options.GetEffectiveBaseUrl()}{path}");
+
+        return await _transport.SendJsonAsync(
+            ProviderKey,
+            method,
+            uri,
+            requestBody,
+            requestTypeInfo,
+            responseTypeInfo,
+            headers,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static PaymentMethodType InferMethodCategory(string methodName, List<string>? flows)
+    {
+        string lower = methodName.ToLowerInvariant();
+        if (lower == "card" || lower.Contains("card"))
+        {
+            return PaymentMethodType.Card;
+        }
+        if (lower.Contains("bank") || lower == "fpx" || lower == "ach" || lower == "sepa")
+        {
+            return PaymentMethodType.BankTransfer;
+        }
+        if (flows is not null && flows.Contains("qrcode"))
+        {
+            return PaymentMethodType.QrCode;
+        }
+        return PaymentMethodType.Wallet;
     }
 
     public Task<WebhookEvent> VerifyAndParseWebhookAsync(

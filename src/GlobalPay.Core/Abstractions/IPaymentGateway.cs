@@ -23,6 +23,29 @@ public interface IPaymentGateway
     IPaymentProvider GetRequiredProvider(PaymentProviderKey providerKey);
 
     /// <summary>
+    /// Strongly-typed, zero-reflection downcast to a provider-specific capability interface
+    /// (e.g. <c>IAirwallexPaymentProvider</c>, <c>IPaymentMethodQueryProvider</c>, or custom channel interfaces).
+    /// Throws <see cref="GlobalPayException"/> if the provider is not registered or does not implement <typeparamref name="TProvider"/>.
+    /// </summary>
+    TProvider GetProvider<TProvider>(PaymentProviderKey providerKey) where TProvider : class, IPaymentProvider;
+
+    /// <summary>
+    /// Queries available payment methods for a specific registered provider (e.g. Airwallex dynamic checkout methods).
+    /// </summary>
+    Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(
+        PaymentProviderKey providerKey,
+        AvailablePaymentMethodsQuery? query = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Aggregates available payment methods across all registered providers matching the optional query filter.
+    /// Ideal for rendering a unified multi-channel checkout page.
+    /// </summary>
+    Task<IReadOnlyList<AvailablePaymentMethod>> GetAllAvailablePaymentMethodsAsync(
+        AvailablePaymentMethodsQuery? query = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Resolves the best <see cref="PaymentProviderKey"/> matching the given routing criteria.
     /// </summary>
     PaymentProviderKey ResolveProviderKey(PaymentRouteCriteria criteria);

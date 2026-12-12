@@ -146,6 +146,81 @@ internal sealed class AirwallexWebhookDataWrapper
     public AirwallexPaymentIntentResponse? Object { get; set; }
 }
 
+internal sealed class AirwallexPaymentMethodTypesPageResponse
+{
+    [JsonPropertyName("has_more")]
+    public bool HasMore { get; set; }
+
+    [JsonPropertyName("items")]
+    public List<AirwallexPaymentMethodTypeItemDto>? Items { get; set; }
+}
+
+internal sealed class AirwallexPaymentMethodTypeItemDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("display_name")]
+    public string? DisplayName { get; set; }
+
+    [JsonPropertyName("transaction_mode")]
+    public string? TransactionMode { get; set; }
+
+    [JsonPropertyName("flows")]
+    public List<string>? Flows { get; set; }
+
+    [JsonPropertyName("transaction_currencies")]
+    public List<string>? TransactionCurrencies { get; set; }
+
+    [JsonPropertyName("country_codes")]
+    public List<string>? CountryCodes { get; set; }
+
+    [JsonPropertyName("active")]
+    public bool Active { get; set; } = true;
+
+    [JsonPropertyName("resources")]
+    public AirwallexMethodResourcesDto? Resources { get; set; }
+}
+
+internal sealed class AirwallexMethodResourcesDto
+{
+    [JsonPropertyName("has_schema")]
+    public bool HasSchema { get; set; }
+
+    [JsonPropertyName("logos")]
+    public AirwallexMethodLogosDto? Logos { get; set; }
+}
+
+internal sealed class AirwallexMethodLogosDto
+{
+    [JsonPropertyName("png")]
+    public string? Png { get; set; }
+
+    [JsonPropertyName("svg")]
+    public string? Svg { get; set; }
+}
+
+internal sealed class AirwallexBanksPageResponse
+{
+    [JsonPropertyName("has_more")]
+    public bool HasMore { get; set; }
+
+    [JsonPropertyName("items")]
+    public List<AirwallexBankItemDto>? Items { get; set; }
+}
+
+internal sealed class AirwallexBankItemDto
+{
+    [JsonPropertyName("bank_name")]
+    public string BankName { get; set; } = string.Empty;
+
+    [JsonPropertyName("display_name")]
+    public string? DisplayName { get; set; }
+
+    [JsonPropertyName("resources")]
+    public AirwallexMethodResourcesDto? Resources { get; set; }
+}
+
 [JsonSourceGenerationOptions(
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     PropertyNameCaseInsensitive = true)]
@@ -155,6 +230,8 @@ internal sealed class AirwallexWebhookDataWrapper
 [JsonSerializable(typeof(AirwallexCreateRefundRequest))]
 [JsonSerializable(typeof(AirwallexRefundResponse))]
 [JsonSerializable(typeof(AirwallexWebhookPayload))]
+[JsonSerializable(typeof(AirwallexPaymentMethodTypesPageResponse))]
+[JsonSerializable(typeof(AirwallexBanksPageResponse))]
 internal partial class AirwallexJsonContext : JsonSerializerContext
 {
 }

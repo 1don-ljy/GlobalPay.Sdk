@@ -48,6 +48,53 @@ public sealed class PaymentGateway : IPaymentGateway
         return provider;
     }
 
+    public TProvider GetProvider<TProvider>(PaymentProviderKey providerKey)
+        where TProvider : class, IPaymentProvider
+    {
+        var provider = GetRequiredProvider(providerKey);
+        if (provider is not TProvider typedProvider)
+        {
+            throw new GlobalPayException(
+                $"Payment provider '{providerKey}' ({provider.GetType().Name}) does not implement '{typeof(TProvider).Name}'.",
+                providerKey);
+        }
+
+        return typedProvider;
+    }
+
+    public Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(
+        PaymentProviderKey providerKey,
+        AvailablePaymentMethodsQuery? query = null,
+        CancellationToken cancellationToken = default)
+    {
+        var provider = GetRequiredProvider(providerKey);
+        if (provider is not IPaymentMethodQueryProvider queryProvider)
+        {
+            throw new GlobalPayException(
+                $"Payment provider '{providerKey}' does not support querying available payment methods.",
+                providerKey);
+        }
+
+        return queryProvider.GetAvailablePaymentMethodsAsync(query, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<AvailablePaymentMethod>> GetAllAvailablePaymentMethodsAsync(
+        AvailablePaymentMethodsQuery? query = null,
+        CancellationToken cancellationToken = default)
+    {
+        var aggregated = new List<AvailablePaymentMethod>();
+        foreach (var provider in _providerList)
+        {
+            if (provider is IPaymentMethodQueryProvider queryProvider)
+            {
+                var methods = await queryProvider.GetAvailablePaymentMethodsAsync(query, cancellationToken).ConfigureAwait(false);
+                aggregated.AddRange(methods);
+            }
+        }
+
+        return aggregated;
+    }
+
     public PaymentProviderKey ResolveProviderKey(PaymentRouteCriteria criteria) =>
         _router.ResolveProviderKey(criteria, _providerList);
 

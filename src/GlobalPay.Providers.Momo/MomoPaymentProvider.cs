@@ -11,7 +11,7 @@ namespace GlobalPay.Providers.Momo;
 /// Official Vietnam MoMo Pay v2 payment provider implementation.
 /// Supports PayUrl, App-to-App DeepLink, VietQR/MoMo QR, Query, Refund, and alphabetical HMAC-SHA256 IPN verification.
 /// </summary>
-public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPaymentProvider
+public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly MomoOptions _options;
@@ -260,6 +260,58 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         return body.IndexOf("\"partnerCode\"", StringComparison.Ordinal) >= 0 &&
                body.IndexOf("\"signature\"", StringComparison.Ordinal) >= 0 &&
                body.IndexOf("\"resultCode\"", StringComparison.Ordinal) >= 0;
+    }
+
+    public Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(
+        AvailablePaymentMethodsQuery? query = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (query?.TransactionCurrency is not null && query.TransactionCurrency.Value != Currency.VND)
+        {
+            return Task.FromResult<IReadOnlyList<AvailablePaymentMethod>>(Array.Empty<AvailablePaymentMethod>());
+        }
+
+        if (!string.IsNullOrWhiteSpace(query?.CountryCode) &&
+            !string.Equals(query!.CountryCode, "VN", StringComparison.OrdinalIgnoreCase))
+        {
+            return Task.FromResult<IReadOnlyList<AvailablePaymentMethod>>(Array.Empty<AvailablePaymentMethod>());
+        }
+
+        IReadOnlyList<AvailablePaymentMethod> methods = new[]
+        {
+            new AvailablePaymentMethod
+            {
+                ProviderKey = ProviderKey,
+                MethodCode = "captureWallet",
+                DisplayName = "MoMo E-Wallet / VietQR",
+                Category = PaymentMethodType.Wallet,
+                Flows = new[] { "redirect", "qrcode", "deeplink" },
+                SupportedCurrencies = new[] { Currency.VND },
+                SupportedCountries = new[] { "VN" }
+            },
+            new AvailablePaymentMethod
+            {
+                ProviderKey = ProviderKey,
+                MethodCode = "payWithATM",
+                DisplayName = "MoMo Domestic ATM / NAPAS Card",
+                Category = PaymentMethodType.BankTransfer,
+                Flows = new[] { "redirect" },
+                SupportedCurrencies = new[] { Currency.VND },
+                SupportedCountries = new[] { "VN" }
+            },
+            new AvailablePaymentMethod
+            {
+                ProviderKey = ProviderKey,
+                MethodCode = "payWithCC",
+                DisplayName = "MoMo International Credit Card",
+                Category = PaymentMethodType.Card,
+                Flows = new[] { "redirect" },
+                SupportedCurrencies = new[] { Currency.VND },
+                SupportedCountries = new[] { "VN" }
+            }
+        };
+
+        return Task.FromResult(methods);
     }
 
     public Task<WebhookEvent> VerifyAndParseWebhookAsync(

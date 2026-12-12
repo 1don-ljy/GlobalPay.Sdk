@@ -256,4 +256,85 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         await Assert.ThrowsAsync<WebhookSignatureException>(() =>
             gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(tamperedBody)));
     }
+
+    [Fact]
+    public async Task AvailablePaymentMethods_And_ProviderSpecificInterfaceDowncast_WorksSeamlessly()
+    {
+        var handler = new RecordedHttpMessageHandler((req, _, _) =>
+        {
+            string pathAndQuery = req.RequestUri!.PathAndQuery;
+
+            if (pathAndQuery.EndsWith("/api/v1/authentication/login", StringComparison.Ordinal))
+            {
+                return RecordedHttpMessageHandler.JsonResponse(
+                    "{\"token\":\"awx_tok_methods\",\"expires_at\":\"2099-01-01T00:00:00Z\"}");
+            }
+
+            if (pathAndQuery.StartsWith("/api/v1/pa/config/payment_method_types", StringComparison.Ordinal))
+            {
+                Assert.Contains("transaction_currency=VND", pathAndQuery);
+                Assert.Contains("country_code=VN", pathAndQuery);
+                return RecordedHttpMessageHandler.JsonResponse(
+                    "{\"has_more\":false,\"items\":[" +
+                    "{\"name\":\"card\",\"display_name\":\"Card\",\"transaction_mode\":\"oneoff\",\"flows\":[\"redirect\"],\"transaction_currencies\":[\"USD\",\"VND\"],\"country_codes\":[\"US\",\"VN\"],\"active\":true,\"resources\":{\"has_schema\":false,\"logos\":{\"svg\":\"https://cdn.airwallex.com/card.svg\"}}}," +
+                    "{\"name\":\"vn_bank_transfer\",\"display_name\":\"Vietnam Bank Transfer\",\"transaction_mode\":\"oneoff\",\"flows\":[\"redirect\",\"qrcode\"],\"transaction_currencies\":[\"VND\"],\"country_codes\":[\"VN\"],\"active\":true,\"resources\":{\"has_schema\":true,\"logos\":{\"png\":\"https://cdn.airwallex.com/vnbank.png\"}}}" +
+                    "]}");
+            }
+
+            if (pathAndQuery.StartsWith("/api/v1/pa/config/banks", StringComparison.Ordinal))
+            {
+                Assert.Contains("payment_method_type=vn_bank_transfer", pathAndQuery);
+                Assert.Contains("country_code=VN", pathAndQuery);
+                return RecordedHttpMessageHandler.JsonResponse(
+                    "{\"has_more\":false,\"items\":[" +
+                    "{\"bank_name\":\"vietcombank\",\"display_name\":\"Vietcombank\",\"resources\":{\"logos\":{\"svg\":\"https://cdn.airwallex.com/vcb.svg\"}}}," +
+                    "{\"bank_name\":\"techcombank\",\"display_name\":\"Techcombank\",\"resources\":{\"logos\":{\"png\":\"https://cdn.airwallex.com/tcb.png\"}}}" +
+                    "]}");
+            }
+
+            throw new InvalidOperationException($"Unexpected URI: {req.RequestUri}");
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var transport = new DefaultPaymentHttpTransport(httpClient);
+
+        IPaymentGateway gateway = new PaymentGatewayBuilder()
+            .UseHttpTransport(transport)
+            .AddAirwallex(o => { o.ClientId = "id"; o.ApiKey = "key"; })
+            .AddMomo(o => { o.PartnerCode = "MOMO"; o.AccessKey = "ak"; o.SecretKey = "sk"; })
+            .AddZaloPay(o => { o.AppId = 2553; o.Key1 = "k1"; o.Key2 = "k2"; })
+            .Build();
+
+        // 1. Unified capability query on Airwallex (dynamic HTTP call to /api/v1/pa/config/payment_method_types)
+        var awxMethods = await gateway.GetAvailablePaymentMethodsAsync(
+            PaymentProviders.Airwallex,
+            new AvailablePaymentMethodsQuery
+            {
+                TransactionCurrency = Currency.VND,
+                CountryCode = "VN"
+            });
+
+        Assert.Equal(2, awxMethods.Count);
+        Assert.Equal("card", awxMethods[0].MethodCode);
+        Assert.Equal(PaymentMethodType.Card, awxMethods[0].Category);
+        Assert.Equal("vn_bank_transfer", awxMethods[1].MethodCode);
+        Assert.True(awxMethods[1].HasBankList);
+
+        // 2. Aggregated checkout methods across all registered providers (Airwallex + MoMo + ZaloPay) for VND/VN
+        var allVnMethods = await gateway.GetAllAvailablePaymentMethodsAsync(new AvailablePaymentMethodsQuery
+        {
+            TransactionCurrency = Currency.VND,
+            CountryCode = "VN"
+        });
+        Assert.Equal(8, allVnMethods.Count); // 2 Airwallex + 3 MoMo + 3 ZaloPay
+
+        // 3. Strongly-typed downcast to Airwallex-specific interface (IAirwallexPaymentProvider) for bank list query
+        var airwallexSpecific = gateway.GetProvider<IAirwallexPaymentProvider>(PaymentProviders.Airwallex);
+        var banks = await airwallexSpecific.GetAvailableBanksAsync("vn_bank_transfer", countryCode: "VN");
+
+        Assert.Equal(2, banks.Count);
+        Assert.Equal("vietcombank", banks[0].BankName);
+        Assert.Equal("Vietcombank", banks[0].DisplayName);
+        Assert.Equal("https://cdn.airwallex.com/vcb.svg", banks[0].LogoUrl);
+    }
 }

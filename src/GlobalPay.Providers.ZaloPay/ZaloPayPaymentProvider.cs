@@ -11,7 +11,7 @@ namespace GlobalPay.Providers.ZaloPay;
 /// Supports CreateOrder (/v2/create), Query (/v2/query), Refund (/v2/refund),
 /// and Dual-Key (Key1 request MAC + Key2 callback MAC) HMAC-SHA256 verification.
 /// </summary>
-public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhookPaymentProvider
+public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly ZaloPayOptions _options;
@@ -270,6 +270,58 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhoo
         return body.IndexOf("\"data\"", StringComparison.Ordinal) >= 0 &&
                body.IndexOf("\"mac\"", StringComparison.Ordinal) >= 0 &&
                body.IndexOf("app_trans_id", StringComparison.Ordinal) >= 0;
+    }
+
+    public Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(
+        AvailablePaymentMethodsQuery? query = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (query?.TransactionCurrency is not null && query.TransactionCurrency.Value != Currency.VND)
+        {
+            return Task.FromResult<IReadOnlyList<AvailablePaymentMethod>>(Array.Empty<AvailablePaymentMethod>());
+        }
+
+        if (!string.IsNullOrWhiteSpace(query?.CountryCode) &&
+            !string.Equals(query!.CountryCode, "VN", StringComparison.OrdinalIgnoreCase))
+        {
+            return Task.FromResult<IReadOnlyList<AvailablePaymentMethod>>(Array.Empty<AvailablePaymentMethod>());
+        }
+
+        IReadOnlyList<AvailablePaymentMethod> methods = new[]
+        {
+            new AvailablePaymentMethod
+            {
+                ProviderKey = ProviderKey,
+                MethodCode = "zalopayapp",
+                DisplayName = "ZaloPay E-Wallet / VietQR",
+                Category = PaymentMethodType.Wallet,
+                Flows = new[] { "redirect", "qrcode", "deeplink" },
+                SupportedCurrencies = new[] { Currency.VND },
+                SupportedCountries = new[] { "VN" }
+            },
+            new AvailablePaymentMethod
+            {
+                ProviderKey = ProviderKey,
+                MethodCode = "ATM",
+                DisplayName = "ZaloPay Domestic Bank / ATM",
+                Category = PaymentMethodType.BankTransfer,
+                Flows = new[] { "redirect" },
+                SupportedCurrencies = new[] { Currency.VND },
+                SupportedCountries = new[] { "VN" }
+            },
+            new AvailablePaymentMethod
+            {
+                ProviderKey = ProviderKey,
+                MethodCode = "CC",
+                DisplayName = "ZaloPay Visa / Mastercard / JCB",
+                Category = PaymentMethodType.Card,
+                Flows = new[] { "redirect" },
+                SupportedCurrencies = new[] { Currency.VND },
+                SupportedCountries = new[] { "VN" }
+            }
+        };
+
+        return Task.FromResult(methods);
     }
 
     public Task<WebhookEvent> VerifyAndParseWebhookAsync(

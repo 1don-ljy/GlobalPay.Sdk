@@ -72,3 +72,14 @@ public interface IWebhookPaymentProvider : IPaymentProvider
         WebhookRawContext context,
         CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// Capability interface for providers that support querying available payment methods
+/// (either dynamically from the remote gateway API such as Airwallex, or from configured channel capabilities).
+/// </summary>
+public interface IPaymentMethodQueryProvider : IPaymentProvider
+{
+    Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(
+        AvailablePaymentMethodsQuery? query = null,
+        CancellationToken cancellationToken = default);
+}

@@ -37,5 +37,7 @@ string mac = ZaloPayPaymentProvider.ComputeWebhookMac("key2_aot", innerZalo);
 string webhookJson = $"{{\"data\":\"{innerZalo.Replace("\"", "\\\"")}\",\"mac\":\"{mac}\",\"type\":1}}";
 
 var evt = await gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(webhookJson));
+var momoMethods = await gateway.GetAvailablePaymentMethodsAsync(PaymentProviders.Momo);
+var awxSpecific = gateway.GetProvider<IAirwallexPaymentProvider>(PaymentProviders.Airwallex);
 
-Console.WriteLine($"[AOT Smoke Test Passed] Registered={gateway.RegisteredKeys.Count}, Routed={matchedKey}, SniffedWebhookProvider={evt.ProviderKey}, Amount={evt.Amount}");
+Console.WriteLine($"[AOT Smoke Test Passed] Registered={gateway.RegisteredKeys.Count}, Routed={matchedKey}, MomoMethods={momoMethods.Count}, AirwallexProvider={awxSpecific.ProviderKey}, SniffedWebhookProvider={evt.ProviderKey}, Amount={evt.Amount}");

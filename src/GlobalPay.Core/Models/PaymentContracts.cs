@@ -186,3 +186,87 @@ public sealed record WebhookEvent
     public string? RecommendedAckBody { get; init; }
     public int RecommendedAckStatusCode { get; init; } = 200;
 }
+
+/// <summary>
+/// Query parameters for fetching available payment methods supported by a provider account.
+/// </summary>
+public sealed record AvailablePaymentMethodsQuery
+{
+    /// <summary>
+    /// Optional filter by transaction currency (e.g. Currency.VND, Currency.USD).
+    /// </summary>
+    public Currency? TransactionCurrency { get; init; }
+
+    /// <summary>
+    /// Optional 2-letter ISO-3166 country code (e.g. "VN", "US", "SG").
+    /// </summary>
+    public string? CountryCode { get; init; }
+
+    /// <summary>
+    /// Optional transaction mode (e.g. "oneoff" or "recurring"). Defaults to "oneoff".
+    /// </summary>
+    public string TransactionMode { get; init; } = "oneoff";
+
+    /// <summary>
+    /// Whether to return only active/enabled payment methods on the merchant account.
+    /// </summary>
+    public bool ActiveOnly { get; init; } = true;
+}
+
+/// <summary>
+/// Normalized representation of an available payment method returned by a payment provider.
+/// </summary>
+public sealed record AvailablePaymentMethod
+{
+    public required PaymentProviderKey ProviderKey { get; init; }
+
+    /// <summary>
+    /// Provider-native payment method code (e.g. "card", "momo", "zalopay", "applepay", "captureWallet").
+    /// </summary>
+    public required string MethodCode { get; init; }
+
+    /// <summary>
+    /// Human-readable display name (e.g. "MoMo E-Wallet", "Visa / Mastercard").
+    /// </summary>
+    public required string DisplayName { get; init; }
+
+    /// <summary>
+    /// Normalized high-level method category.
+    /// </summary>
+    public PaymentMethodType Category { get; init; } = PaymentMethodType.Any;
+
+    /// <summary>
+    /// Transaction mode ("oneoff" or "recurring").
+    /// </summary>
+    public string TransactionMode { get; init; } = "oneoff";
+
+    /// <summary>
+    /// Supported client interaction flows (e.g. "qrcode", "redirect", "mobile_sdk", "deeplink").
+    /// </summary>
+    public IReadOnlyCollection<string> Flows { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Currencies supported by this specific payment method.
+    /// </summary>
+    public IReadOnlyCollection<Currency> SupportedCurrencies { get; init; } = Array.Empty<Currency>();
+
+    /// <summary>
+    /// Countries supported by this specific payment method.
+    /// </summary>
+    public IReadOnlyCollection<string> SupportedCountries { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Whether this payment method requires or supports fetching a secondary bank list (e.g. Airwallex /pa/config/banks).
+    /// </summary>
+    public bool HasBankList { get; init; }
+
+    /// <summary>
+    /// Optional URL to the payment method's logo/icon.
+    /// </summary>
+    public string? LogoUrl { get; init; }
+
+    /// <summary>
+    /// Whether the payment method is currently active on the merchant account.
+    /// </summary>
+    public bool IsActive { get; init; } = true;
+}
