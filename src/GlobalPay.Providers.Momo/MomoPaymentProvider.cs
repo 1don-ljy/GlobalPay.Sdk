@@ -47,6 +47,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
+        request.Amount.EnsurePositive();
         if (request.Amount.Currency != Currency.VND)
         {
             throw new GlobalPayException(
@@ -72,7 +73,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         string orderInfo = string.IsNullOrWhiteSpace(request.Description)
             ? $"Payment for order {request.MerchantOrderId}"
             : request.Description;
-        long amount = request.Amount.ToMinorUnits();
+        long amount = ValidateAmount(request.Amount, requestType);
 
         string signature = ComputeCreateSignature(
             _options.AccessKey,
@@ -192,6 +193,9 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
+        request.RefundAmount.EnsurePositive();
+        if (request.RefundAmount.Currency != Currency.VND)
+            throw new GlobalPayException("Momo refunds require VND.", ProviderKey);
         if (string.IsNullOrWhiteSpace(request.ProviderTransactionId) ||
             !long.TryParse(request.ProviderTransactionId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long transId))
         {
@@ -201,7 +205,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         string requestId = string.IsNullOrWhiteSpace(request.IdempotencyKey)
             ? request.MerchantRefundId
             : request.IdempotencyKey!;
-        long amount = request.RefundAmount.ToMinorUnits();
+        long amount = ValidateAmount(request.RefundAmount, _options.DefaultRequestType);
         string description = request.Reason ?? string.Empty;
 
         string signature = ComputeRefundSignature(
@@ -247,6 +251,15 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             RawStatusCode = response.ResultCode.ToString(CultureInfo.InvariantCulture),
             StatusMessage = response.Message
         };
+    }
+
+    private static long ValidateAmount(Money value, string requestType)
+    {
+        long amount = value.ToMinorUnits();
+        long minimum = requestType is "payWithATM" or "payWithCC" ? 10_000 : 1_000;
+        if (amount < minimum || amount > 50_000_000)
+            throw new ArgumentOutOfRangeException(nameof(value), $"Expected {minimum} to 50000000 VND.");
+        return amount;
     }
 
     public bool CanHandleWebhook(WebhookRawContext context)
