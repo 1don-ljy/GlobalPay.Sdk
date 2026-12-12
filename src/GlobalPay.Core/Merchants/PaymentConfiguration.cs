@@ -81,13 +81,14 @@ public sealed record PaymentResolverOptions
     public int PageSize { get; init; } = 100;
     public int MaxCandidates { get; init; } = 1000;
     public int MaxConcurrentQueries { get; init; } = 4;
+    public int MaxAggregatedMethods { get; init; } = 10000;
 
     internal void Validate()
     {
         if (MetadataLifetime < TimeSpan.Zero || IdleLifetime <= TimeSpan.Zero ||
             LoadTimeout.TotalMilliseconds < 1 || LoadTimeout.TotalMilliseconds > int.MaxValue ||
             MaxEntries < 1 || MaxConcurrentLoads < 1 || PageSize < 1 || MaxCandidates < 1 ||
-            MaxConcurrentQueries < 1)
+            MaxConcurrentQueries < 1 || MaxAggregatedMethods < 1)
             throw new ArgumentOutOfRangeException(nameof(PaymentResolverOptions));
     }
 }

@@ -37,12 +37,18 @@ public sealed class PaymentGatewayBuilder : IPaymentRegistrationBuilder
         return this;
     }
 
+    public PaymentGatewayBuilder ConfigureResolver(PaymentResolverOptions options)
+    {
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+        return this;
+    }
+
     public PaymentGatewayBuilder UseConfigurationStore(IPaymentConfigurationStore store,
         PaymentResolverOptions? options = null)
     {
         if (_store != null) throw new InvalidOperationException("Only one configuration store is allowed.");
         _store = store ?? throw new ArgumentNullException(nameof(store));
-        _options = options ?? new PaymentResolverOptions();
+        if (options != null) ConfigureResolver(options);
         return this;
     }
 

@@ -34,7 +34,7 @@ public sealed partial class PaymentGateway
     {
         var registrations = await _resolver.ListAsync(scope, ct).ConfigureAwait(false);
         var results = new List<AvailablePaymentMethod>();
-        var errors = new Dictionary<PaymentProviderKey, GlobalPayException>();
+        var errors = new Dictionary<PaymentBinding, GlobalPayException>();
         // The strict operation preserves fail-fast semantics. Partial batches maintain directory order.
         int batch = partial ? _resolver.Options.MaxConcurrentQueries : 1;
         async Task<(IReadOnlyList<AvailablePaymentMethod> Methods, GlobalPayException? Error)> Read(PaymentBinding binding)
@@ -55,10 +55,22 @@ public sealed partial class PaymentGateway
             for (int j = 0; j < rows.Length; j++)
             {
                 var row = rows[j];
-                if (row.Error != null) errors.Add(registrations[i + j].Binding.ProviderKey, row.Error);
+                var binding = registrations[i + j].Binding;
+                if (row.Error != null) errors.Add(binding, row.Error);
+                else if (row.Methods.Count > _resolver.Options.MaxAggregatedMethods - results.Count)
+                {
+                    var overflow = new GlobalPayException("Narrow the checkout scope.", binding.ProviderKey, "PAYMENT_METHOD_LIMIT");
+                    if (!partial) throw overflow;
+                    errors.Add(binding, overflow);
+                }
                 else results.AddRange(row.Methods);
             }
         }
-        return new PaymentMethodReport(results.AsReadOnly(), new ReadOnlyDictionary<PaymentProviderKey, GlobalPayException>(errors));
+        return new PaymentMethodReport(results.AsReadOnly(),
+            new ReadOnlyDictionary<PaymentProviderKey, GlobalPayException>(
+                errors.ToDictionary(e => e.Key.ProviderKey, e => e.Value)))
+        {
+            BindingFailures = new ReadOnlyDictionary<PaymentBinding, GlobalPayException>(errors)
+        };
     }
 }

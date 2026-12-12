@@ -44,6 +44,21 @@ public sealed class BoundGatewayTests
         Assert.Single(handler.Requests);
     }
 
+    [Fact]
+    public async Task AggregationLimitsRejectSilentTruncationAndReportTheWholeFailedBinding()
+    {
+        var builder = new PaymentGatewayBuilder().ConfigureResolver(new PaymentResolverOptions { MaxAggregatedMethods = 2 });
+        builder.AddFixedProvider(Binding(), Momo);
+        var gateway = builder.Build();
+        var scope = new PaymentScope("a", true);
+        var failure = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.GetAllAvailablePaymentMethodsAsync(scope));
+        Assert.Equal("PAYMENT_METHOD_LIMIT", failure.ProviderErrorCode);
+        var partial = await gateway.GetPaymentMethodsReportAsync(scope);
+        Assert.False(partial.IsComplete);
+        Assert.Empty(partial.Methods);
+        Assert.Same(partial.Failures[Shop], partial.BindingFailures[Binding()]);
+    }
+
     private sealed class OtherRouter : IPaymentRouter
     {
         public PaymentProviderKey ResolveProviderKey(PaymentRouteCriteria criteria,

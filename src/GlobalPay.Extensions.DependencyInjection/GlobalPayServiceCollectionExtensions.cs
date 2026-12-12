@@ -17,6 +17,13 @@ public sealed class GlobalPayServiceBuilder : IPaymentRegistrationBuilder
 {
     public IServiceCollection Services { get; }
 
+    public GlobalPayServiceBuilder ConfigureResolver(PaymentResolverOptions options)
+    {
+        if (options == null) throw new ArgumentNullException(nameof(options));
+        Services.AddSingleton<ConfigureGateway>((_, builder) => builder.ConfigureResolver(options));
+        return this;
+    }
+
     /// <summary>Resolve an explicitly registered store in an independent scope for every external read.</summary>
     public GlobalPayServiceBuilder UseConfigurationStore<TStore>(PaymentResolverOptions? options = null)
         where TStore : class, IPaymentConfigurationStore
