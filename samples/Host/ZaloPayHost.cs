@@ -6,17 +6,28 @@ namespace GlobalPay.Samples;
 /// <summary>Single-site VND example. External I/O is always outside the transaction that reserves funds.</summary>
 public sealed class ZaloPayHost
 {
-    private readonly ZaloPayPaymentProvider _provider;
+    private readonly IPaymentGateway _gateway;
+    private readonly PaymentBinding _binding;
     private readonly string _database;
     private readonly string _scope;
 
-    public ZaloPayHost(IPaymentGateway gateway, PaymentProviderKey key, string databasePath)
+    public ZaloPayHost(IPaymentGateway gateway, PaymentBinding binding, string databasePath,
+        bool importVerifiedLegacyScope = false)
     {
-        _provider = gateway.GetProvider<ZaloPayPaymentProvider>(key);
-        _scope = $"{_provider.Descriptor.UseSandbox}/{key}";
+        _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
+        _binding = binding ?? throw new ArgumentNullException(nameof(binding));
+        if (binding.ChannelKey != PaymentProviders.ZaloPay || binding.AccountId != null)
+            throw new ArgumentException("Expected a ZaloPay registration.", nameof(binding));
+        var address = binding.Address;
+        _scope = FormattableString.Invariant($"v2/{address.UseSandbox}/{address.TenantId.Length}:{address.TenantId}/{binding.RegistrationId}");
         _database = new SqliteConnectionStringBuilder { DataSource = databasePath, Pooling = false }.ToString();
         using var db = Open();
         db.Execute("""
+            CREATE TABLE IF NOT EXISTS payment_bindings(
+                scope TEXT PRIMARY KEY, tenant TEXT, sandbox INTEGER, registration TEXT, provider_key TEXT,
+                channel TEXT, merchant_id TEXT, UNIQUE(tenant,sandbox,provider_key));
+            CREATE TABLE IF NOT EXISTS selected_revisions(
+                scope TEXT, attempt TEXT, revision INTEGER, PRIMARY KEY(scope,attempt));
             CREATE TABLE IF NOT EXISTS attempts(
                 scope TEXT, attempt TEXT, merchant TEXT, channel_order TEXT, amount INTEGER, currency TEXT,
                 state TEXT, settlement TEXT, PRIMARY KEY(scope,attempt), UNIQUE(scope,channel_order));
@@ -28,6 +39,25 @@ public sealed class ZaloPayHost
             CREATE TABLE IF NOT EXISTS fulfillment_outbox(
                 scope TEXT, merchant TEXT, attempt TEXT, PRIMARY KEY(scope,merchant));
             """);
+        db.Execute("INSERT OR IGNORE INTO payment_bindings VALUES($scope,$p0,$p1,$p2,$p3,$p4,$p5)",
+            address.TenantId, address.UseSandbox, binding.RegistrationId, binding.ProviderKey.Value,
+            binding.ChannelKey.Value, binding.MerchantId);
+        db.Required("""
+            SELECT 1 FROM payment_bindings WHERE scope=$scope AND tenant=$p0 AND sandbox=$p1
+            AND registration=$p2 AND provider_key=$p3 AND channel=$p4 AND merchant_id=$p5
+            """, address.TenantId, address.UseSandbox, binding.RegistrationId, binding.ProviderKey.Value,
+            binding.ChannelKey.Value, binding.MerchantId);
+
+        // A v1 partition did not record tenant or app ID. Only the host can confirm its unique owner.
+        var oldScope = $"{address.UseSandbox}/{binding.ProviderKey}";
+        if (db.Row("SELECT 1 FROM attempts WHERE scope=$p0 LIMIT 1", oldScope) != null)
+        {
+            if (!importVerifiedLegacyScope) throw new InvalidOperationException("Verify the legacy merchant mapping first.");
+            db.Execute("UPDATE attempts SET scope=$scope WHERE scope=$p0", oldScope);
+            db.Execute("UPDATE refunds SET scope=$scope WHERE scope=$p0", oldScope);
+            db.Execute("UPDATE observations SET scope=$scope WHERE scope=$p0", oldScope);
+            db.Execute("UPDATE fulfillment_outbox SET scope=$scope WHERE scope=$p0", oldScope);
+        }
         db.Commit();
     }
 
@@ -36,26 +66,37 @@ public sealed class ZaloPayHost
         if (string.IsNullOrWhiteSpace(order) || string.IsNullOrWhiteSpace(attempt))
             throw new ArgumentException("Both order and attempt are required.");
         long amount = Vnd(value);
-        string id;
+        bool AlreadyReserved(Session db)
+        {
+            var saved = db.Row("SELECT merchant,amount FROM attempts WHERE scope=$scope AND attempt=$p0", attempt);
+            if (saved == null) return false;
+            if ((string)saved[0] != order || (long)saved[1] != amount)
+                throw new InvalidOperationException("Attempt reused with different terms.");
+            return true;
+        }
         bool exists;
+        using (var db = Open()) exists = AlreadyReserved(db);
+        if (exists) return await QueryAsync(attempt);
+
+        var scope = new PaymentScope(_binding.Address.TenantId, _binding.Address.UseSandbox, new[] { _binding.ProviderKey });
+        var registration = await _gateway.GetRegistrationAsync(scope, _binding.ProviderKey);
+        if (registration.Binding != _binding) throw new InvalidOperationException("Merchant identity changed.");
+        if (!registration.Descriptor.Methods.Any(m => m.SupportsAmount(value)))
+            throw new ArgumentOutOfRangeException(nameof(value));
+        var id = await _gateway.GenerateZaloPayOrderIdAsync(_binding, attempt);
         using (var db = Open())
         {
-            var saved = db.Row("SELECT merchant,amount,channel_order FROM attempts WHERE scope=$scope AND attempt=$p0", attempt);
-            exists = saved != null;
-            if (saved != null && ((string)saved[0] != order || (long)saved[1] != amount))
-                throw new InvalidOperationException("Attempt reused with different terms.");
-            id = saved != null ? (string)saved[2] : _provider.GenerateOrderId(attempt);
+            // Another request may have reserved this attempt while configuration was being read.
+            exists = AlreadyReserved(db);
             if (!exists)
             {
-                if (!_provider.Descriptor.Methods.Any(m => m.SupportsAmount(value)))
-                    throw new ArgumentOutOfRangeException(nameof(value));
                 db.Execute("INSERT INTO attempts VALUES($scope,$p0,$p1,$p2,$p3,'VND','Pending',NULL)", attempt, order, id, amount);
+                db.Execute("INSERT INTO selected_revisions VALUES($scope,$p0,$p1)", attempt, registration.Revision);
             }
             db.Commit();
         }
-
         if (exists) return await QueryAsync(attempt);
-        var result = await _provider.CreatePaymentAsync(new CreatePaymentRequest
+        var result = await _gateway.CreatePaymentAsync(_binding, new CreatePaymentRequest
         {
             MerchantOrderId = order, PaymentAttemptId = attempt, ProviderOrderId = id, Amount = value
         });
@@ -69,7 +110,7 @@ public sealed class ZaloPayHost
         object[] row;
         using (var db = Open())
             row = db.Required("SELECT merchant,channel_order,amount FROM attempts WHERE scope=$scope AND attempt=$p0", attempt);
-        var result = await _provider.QueryPaymentAsync(new QueryPaymentRequest
+        var result = await _gateway.QueryPaymentAsync(_binding, new QueryPaymentRequest
         {
             MerchantOrderId = (string)row[0], ProviderOrderId = (string)row[1], ExpectedAmount = Money.Vnd((long)row[2])
         });
@@ -80,7 +121,9 @@ public sealed class ZaloPayHost
 
     public async Task<WebhookEvent> HandleAsync(WebhookRawContext input)
     {
-        var evt = await _provider.VerifyAndParseWebhookAsync(input);
+        var notification = await _gateway.VerifyNotificationAsync(_binding, input);
+        if (notification is not PaymentNotification payment) throw new NonPaymentWebhookException(notification);
+        var evt = payment.Payment;
         RecordPayment(evt.Identifiers!.ProviderOrderId!, evt.EventId, evt.PaymentStatus, evt.Amount,
             evt.Identifiers.ProviderTransactionId, evt.EventType, null);
         return evt;
@@ -119,16 +162,17 @@ public sealed class ZaloPayHost
     public async Task<RefundStatus> RefundAsync(string attempt, string refund, Money value)
     {
         long amount = Vnd(value);
-        RefundRequest request;
-        using (var db = Open())
+        RefundStatus? Existing(Session db)
         {
             var existing = db.Row("SELECT attempt,amount,state FROM refunds WHERE scope=$scope AND refund=$p0", refund);
-            if (existing != null)
-            {
-                if ((string)existing[0] != attempt || (long)existing[1] != amount)
-                    throw new InvalidOperationException("Refund ID reused with different terms.");
-                return Enum.Parse<RefundStatus>((string)existing[2]);
-            }
+            if (existing == null) return null;
+            if ((string)existing[0] != attempt || (long)existing[1] != amount)
+                throw new InvalidOperationException("Refund ID reused with different terms.");
+            return Enum.Parse<RefundStatus>((string)existing[2]);
+        }
+
+        object[] ReadPaid(Session db)
+        {
             var paid = db.Required("""
                 SELECT merchant,channel_order,settlement,amount FROM attempts
                 WHERE scope=$scope AND attempt=$p0 AND state='Succeeded' AND currency='VND'
@@ -138,23 +182,36 @@ public sealed class ZaloPayHost
                 WHERE scope=$scope AND attempt=$p0 AND state <> 'Failed'
                 """, attempt);
             if (amount > (long)paid[3] - (long)held[0]) throw new InvalidOperationException("Insufficient refundable balance.");
-            string id = _provider.GenerateRefundRequestId(refund);
-            db.Execute("INSERT INTO refunds VALUES($scope,$p0,$p1,$p2,$p3,'Pending',NULL)", refund, attempt, id, amount);
-            request = new RefundRequest
+            return paid;
+        }
+
+        object[] original;
+        using (var db = Open())
+        {
+            if (Existing(db) is { } existing) return existing;
+            original = ReadPaid(db);
+        }
+        string id = await _gateway.GenerateZaloPayRefundRequestIdAsync(_binding, refund);
+        var request = new RefundRequest
+        {
+            MerchantOrderId = (string)original[0], MerchantRefundId = refund, ProviderRefundRequestId = id, RefundAmount = value,
+            Payment = new PaymentIdentifiers
             {
-                MerchantOrderId = (string)paid[0], MerchantRefundId = refund, ProviderRefundRequestId = id, RefundAmount = value,
-                Payment = new PaymentIdentifiers
-                {
-                    ProviderKey = _provider.ProviderKey, MerchantOrderId = (string)paid[0], PaymentAttemptId = attempt,
-                    ProviderOrderId = (string)paid[1], ProviderTransactionId = (string)paid[2]
-                }
-            };
-            _provider.ValidateRefundRequest(request);
+                Binding = _binding, ProviderKey = _binding.ProviderKey, MerchantOrderId = (string)original[0],
+                PaymentAttemptId = attempt, ProviderOrderId = (string)original[1], ProviderTransactionId = (string)original[2]
+            }
+        };
+        await _gateway.ValidateZaloPayRefundAsync(_binding, request);
+        using (var db = Open())
+        {
+            if (Existing(db) is { } existing) return existing;
+            if (!ReadPaid(db).SequenceEqual(original)) throw new InvalidOperationException("Original payment changed.");
+            db.Execute("INSERT INTO refunds VALUES($scope,$p0,$p1,$p2,$p3,'Pending',NULL)", refund, attempt, id, amount);
             db.Commit();
         }
 
         // A timeout or malformed reply leaves the reservation pending. Never generate a new ID on retry.
-        var result = await _provider.RefundAsync(request);
+        var result = await _gateway.RefundAsync(_binding, request);
         return RecordRefund(result.Identifiers!, result.Status, result.RawStatusCode, result.RawSubStatusCode, null);
     }
 
@@ -163,9 +220,9 @@ public sealed class ZaloPayHost
         object[] row;
         using (var db = Open())
             row = db.Required("SELECT request,provider_refund FROM refunds WHERE scope=$scope AND refund=$p0", refund);
-        var result = await _provider.QueryRefundAsync(new QueryRefundRequest
+        var result = await _gateway.QueryRefundAsync(_binding, new QueryRefundRequest
         {
-            MerchantRefundId = refund, ProviderRefundRequestId = (string)row[0], ProviderRefundId = row[1] as string
+            Binding = _binding, MerchantRefundId = refund, ProviderRefundRequestId = (string)row[0], ProviderRefundId = row[1] as string
         });
         return RecordRefund(result.Identifiers, result.Status, result.RawStatusCode, result.RawSubStatusCode, result.ConfirmedAmount);
     }

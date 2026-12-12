@@ -33,7 +33,38 @@ public sealed class HostLifecycleTests : IDisposable
             .AddZaloPay(o => { o.AppId = 42; o.Key1 = "k1"; o.Key2 = "k2"; o.UtcNow = () => _now; o.MinimumRefundVnd = 1000; }).Build();
     }
 
-    private ZaloPayHost Restart() => new(_gateway, PaymentProviders.ZaloPay, _path);
+    private static readonly PaymentBinding Binding = new(new PaymentAddress(PaymentScope.DefaultTenant, true,
+        PaymentProviders.ZaloPay), "zalopay", PaymentProviders.ZaloPay, "42");
+
+    private ZaloPayHost Restart() => new(_gateway, Binding, _path);
+
+    [Fact]
+    public async Task MigrationRequiresAnExplicitIdentityAndReusesReservationsAndDeduplication()
+    {
+        var host = await Paid();
+        await host.RefundAsync("attempt", "r", Money.Vnd(10000));
+        using (var db = new SqliteConnection($"Data Source={_path};Pooling=False"))
+        {
+            db.Open();
+            using var command = db.CreateCommand();
+            command.CommandText = """
+                UPDATE attempts SET scope='True/zalopay';
+                UPDATE refunds SET scope='True/zalopay';
+                UPDATE observations SET scope='True/zalopay';
+                UPDATE fulfillment_outbox SET scope='True/zalopay';
+                DELETE FROM payment_bindings;
+                """;
+            command.ExecuteNonQuery();
+        }
+        Assert.Throws<InvalidOperationException>(() => Restart());
+        var migrated = new ZaloPayHost(_gateway, Binding, _path, importVerifiedLegacyScope: true);
+        Assert.Equal(RefundStatus.Pending, await migrated.RefundAsync("attempt", "r", Money.Vnd(10000)));
+        Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM observations WHERE event='777' AND scope LIKE 'v2/%'"));
+        Assert.Equal("42", Scalar("SELECT merchant_id FROM payment_bindings"));
+        var wrong = new PaymentBinding(Binding.Address, Binding.RegistrationId, Binding.ChannelKey, "99");
+        Assert.Throws<InvalidOperationException>(() => new ZaloPayHost(_gateway, wrong, _path));
+    }
 
     private async Task<ZaloPayHost> Paid()
     {
