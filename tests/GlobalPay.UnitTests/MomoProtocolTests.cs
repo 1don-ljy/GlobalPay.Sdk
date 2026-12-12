@@ -38,6 +38,37 @@ public sealed class MomoProtocolTests
     }
 
     [Fact]
+    public async Task MerchantOrderAttemptAndRequestStayDistinctOnTheWire()
+    {
+        var handler = new RecordedHttpMessageHandler((req, json, _) =>
+        {
+            using var doc = JsonDocument.Parse(json);
+            var body = doc.RootElement;
+            Assert.Equal("attempt-2", body.GetProperty("orderId").GetString());
+            string requestId = body.GetProperty("requestId").GetString()!;
+            if (req.RequestUri!.AbsolutePath.EndsWith("/create", StringComparison.Ordinal))
+            {
+                Assert.Equal("request-2", requestId);
+                return RecordedHttpMessageHandler.JsonResponse(
+                    """{"orderId":"attempt-2","requestId":"request-2","amount":50000,"resultCode":0,"payUrl":"https://pay"}""");
+            }
+            string expected = MomoPaymentProvider.ComputeQuerySignature("a", "s", "attempt-2", "p", requestId);
+            Assert.True(Security.CryptoHelper.FixedTimeEqualsAsciiCaseInsensitive(expected, body.GetProperty("signature").GetString()));
+            return RecordedHttpMessageHandler.JsonResponse(
+                $$"""{"orderId":"attempt-2","requestId":"{{requestId}}","amount":50000,"resultCode":0,"transId":999}""");
+        });
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        var create = await provider.CreatePaymentAsync(Order with { PaymentAttemptId = "attempt-2", ProviderRequestId = "request-2" });
+        Assert.Equal("o", create.Identifiers!.MerchantOrderId);
+        var paid = await provider.QueryPaymentAsync(new QueryPaymentRequest { MerchantOrderId = "o", Payment = create.Identifiers });
+        Assert.Equal("999", paid.Identifiers!.ProviderTransactionId);
+        Assert.Equal("request-2", paid.Identifiers.ProviderRequestId);
+        Assert.Equal("o", paid.Identifiers.MerchantOrderId);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
     public async Task NumericCreateIdCannotBecomeARefundTransactionInNewContract()
     {
         var handler = new RecordedHttpMessageHandler((req, json, _) =>

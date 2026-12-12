@@ -138,7 +138,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             ProviderTransactionId = requestId,
             Identifiers = new PaymentIdentifiers
             {
-                ProviderKey = ProviderKey, MerchantOrderId = orderId, PaymentAttemptId = request.PaymentAttemptId,
+                ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId, PaymentAttemptId = request.PaymentAttemptId,
                 ProviderOrderId = orderId, ProviderRequestId = requestId, PaymentMethodCode = requestType
             },
             Status = status,
@@ -169,7 +169,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         {
             PartnerCode = _options.PartnerCode,
             RequestId = requestId,
-            OrderId = request.MerchantOrderId,
+            OrderId = orderId,
             Lang = _options.Language,
             Signature = signature
         };
@@ -186,7 +186,8 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
 
         ValidateEcho(response.PartnerCode, response.OrderId, orderId, response.RequestId, requestId);
         var status = MapResultCodeToStatus(response.ResultCode);
-        string? transaction = response.TransId > 0 ? response.TransId.ToString(CultureInfo.InvariantCulture) : null;
+        string? transaction = response.TransId > 0
+            ? response.TransId.ToString(CultureInfo.InvariantCulture) : null;
         if ((status is PaymentStatus.Succeeded or PaymentStatus.Authorized &&
              (response.OrderId != orderId || transaction == null || response.Amount <= 0)) ||
             (transaction != null && request.Payment?.ProviderTransactionId is { } expectedId && expectedId != transaction) ||
