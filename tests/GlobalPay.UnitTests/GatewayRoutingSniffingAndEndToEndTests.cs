@@ -89,13 +89,13 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
             .Build();
 
         // A. Rule-based routing test: USD Card -> Airwallex; VND Wallet ("momo") -> MoMo; VND Wallet ("zalopay") -> ZaloPay
-        Assert.Equal(PaymentProviders.Airwallex, gateway.ResolveProviderKey(new PaymentRouteCriteria
+        Assert.Equal(PaymentProviders.Airwallex, await gateway.SelectKeyAsync(new PaymentRouteCriteria
         {
             Currency = Currency.USD,
             PaymentMethod = PaymentMethodType.Card
         }));
 
-        Assert.Equal(PaymentProviders.Momo, gateway.ResolveProviderKey(new PaymentRouteCriteria
+        Assert.Equal(PaymentProviders.Momo, await gateway.SelectKeyAsync(new PaymentRouteCriteria
         {
             Currency = Currency.VND,
             CountryCode = "VN",
@@ -103,7 +103,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
             WalletBrand = "momo"
         }));
 
-        Assert.Equal(PaymentProviders.ZaloPay, gateway.ResolveProviderKey(new PaymentRouteCriteria
+        Assert.Equal(PaymentProviders.ZaloPay, await gateway.SelectKeyAsync(new PaymentRouteCriteria
         {
             Currency = Currency.VND,
             CountryCode = "VN",
@@ -112,7 +112,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         }));
 
         // B. Explicit Airwallex CreatePayment + Refund (verifies OAuth2 token is fetched once and cached!)
-        var awxResult = await gateway.CreatePaymentAsync(PaymentProviders.Airwallex, new CreatePaymentRequest
+        var awxResult = await gateway.CreatePaymentAsync(await gateway.BindingAsync(PaymentProviders.Airwallex), new CreatePaymentRequest
         {
             MerchantOrderId = "ORD_AWX_1",
             Amount = Money.Usd(49.90m),
@@ -123,7 +123,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         Assert.Equal(PaymentStatus.RequiresAction, awxResult.Status);
         Assert.Equal("https://checkout.airwallex.com/pay/int_awx_999", awxResult.NextAction.RedirectUrl);
 
-        var awxRefund = await gateway.RefundAsync(PaymentProviders.Airwallex, new RefundRequest
+        var awxRefund = await gateway.RefundAsync(awxResult.Identifiers!.Binding!, new RefundRequest
         {
             MerchantOrderId = "ORD_AWX_1",
             MerchantRefundId = "RFD_AWX_1",
@@ -134,7 +134,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         Assert.Equal(1, airwallexLoginCalls); // Token was reused across CreatePayment and Refund!
 
         // C. Explicit MoMo CreatePayment
-        var momoResult = await gateway.CreatePaymentAsync(PaymentProviders.Momo, new CreatePaymentRequest
+        var momoResult = await gateway.CreatePaymentAsync(await gateway.BindingAsync(PaymentProviders.Momo), new CreatePaymentRequest
         {
             MerchantOrderId = "ORD_MOMO_1",
             IdempotencyKey = "REQ_MOMO_1",
@@ -146,7 +146,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         Assert.Equal("momo://app?action=pay", momoResult.NextAction.DeepLinkUrl);
 
         // D. Route-based ZaloPay CreatePayment
-        var zaloResult = await gateway.CreatePaymentByRouteAsync(
+        var zaloResult = await gateway.SubmitRoutedAsync(
             new PaymentRouteCriteria { Currency = Currency.VND, WalletBrand = "zalopay" },
             new CreatePaymentRequest
             {
@@ -158,7 +158,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
     }
 
     [Fact]
-    public async Task WebhookSniffing_And_Verification_AutomaticallyDetectsAllThreeProviders()
+    public async Task ExplicitEndpointsVerifyAllThreeChannels()
     {
         const string awxWebhookSecret = "whsec_awx_live_123";
         const string momoAccessKey = "klm05TvNBzhg7h7j";
@@ -190,7 +190,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         using var sp = services.BuildServiceProvider();
         var gateway = sp.GetRequiredService<IPaymentGateway>();
 
-        // 1. Sniff & verify Airwallex Webhook
+        // 1. Verify Airwallex Webhook
         const string awxBody = "{\"id\":\"evt_01\",\"name\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"id\":\"int_101\",\"merchant_order_id\":\"ORD_AWX_101\",\"amount\":120.50,\"currency\":\"USD\",\"status\":\"SUCCEEDED\"}}}";
         const string awxTimestamp = "1702290000000";
         string awxSig = AirwallexPaymentProvider.ComputeWebhookSignature(
@@ -198,7 +198,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
             awxTimestamp,
             System.Text.Encoding.UTF8.GetBytes(awxBody));
 
-        var awxEvt = await gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(
+        var awxEvt = await gateway.VerifyPaymentAsync(PaymentProviders.Airwallex, WebhookRawContext.FromUtf8(
             awxBody,
             new Dictionary<string, string>
             {
@@ -211,7 +211,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         Assert.Equal(PaymentStatus.Succeeded, awxEvt.PaymentStatus);
         Assert.Equal(Money.Usd(120.50m), awxEvt.Amount);
 
-        // 2. Sniff & verify MoMo IPN Webhook
+        // 2. Verify MoMo IPN Webhook
         string momoSig = MomoPaymentProvider.ComputeIpnSignature(
             accessKey: momoAccessKey,
             secretKey: momoSecretKey,
@@ -231,7 +231,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         string momoBody =
             $"{{\"partnerCode\":\"MOMOBKUN20180529\",\"orderId\":\"ORD_MOMO_202\",\"requestId\":\"REQ_202\",\"amount\":200000,\"orderInfo\":\"VIP Order\",\"orderType\":\"momo_wallet\",\"transId\":99887766,\"resultCode\":0,\"message\":\"Successful.\",\"payType\":\"qr\",\"responseTime\":1702290000000,\"extraData\":\"\",\"signature\":\"{momoSig}\"}}";
 
-        var momoEvt = await gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(momoBody));
+        var momoEvt = await gateway.VerifyPaymentAsync(PaymentProviders.Momo, WebhookRawContext.FromUtf8(momoBody));
         Assert.Equal(PaymentProviders.Momo, momoEvt.ProviderKey);
         Assert.Equal("ORD_MOMO_202", momoEvt.MerchantOrderId);
         Assert.Equal("99887766", momoEvt.ProviderTransactionId);
@@ -239,13 +239,13 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         Assert.Equal(Money.Vnd(200_000), momoEvt.Amount);
         Assert.Equal(204, momoEvt.RecommendedAckStatusCode);
 
-        // 3. Sniff & verify ZaloPay Callback Webhook
+        // 3. Verify ZaloPay Callback Webhook
         const string zaloInnerData = "{\"app_id\":2553,\"app_trans_id\":\"261211_ORD_ZP_303\",\"app_time\":1702290000000,\"app_user\":\"buyer1\",\"amount\":95000,\"embed_data\":\"{}\",\"item\":\"[]\",\"zp_trans_id\":261211000999,\"server_time\":1702290001000,\"channel\":38}";
         string zaloMac = ZaloPayPaymentProvider.ComputeWebhookMac(zaloKey2, zaloInnerData);
         string escapedInner = zaloInnerData.Replace("\"", "\\\"");
         string zaloBody = $"{{\"data\":\"{escapedInner}\",\"mac\":\"{zaloMac}\",\"type\":1}}";
 
-        var zaloEvt = await gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(zaloBody));
+        var zaloEvt = await gateway.VerifyPaymentAsync(PaymentProviders.ZaloPay, WebhookRawContext.FromUtf8(zaloBody));
         Assert.Equal(PaymentProviders.ZaloPay, zaloEvt.ProviderKey);
         Assert.Equal("261211_ORD_ZP_303", zaloEvt.MerchantOrderId);
         Assert.Equal("261211000999", zaloEvt.ProviderTransactionId);
@@ -255,11 +255,11 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         // 4. Tampered signature must throw WebhookSignatureException
         string tamperedBody = zaloBody.Replace("95000", "1000");
         await Assert.ThrowsAsync<WebhookSignatureException>(() =>
-            gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(tamperedBody)));
+            gateway.VerifyPaymentAsync(PaymentProviders.ZaloPay, WebhookRawContext.FromUtf8(tamperedBody)));
     }
 
     [Fact]
-    public async Task AvailablePaymentMethods_And_ProviderSpecificInterfaceDowncast_WorksSeamlessly()
+    public async Task AvailablePaymentMethodsAndBoundBankQueriesUseOneGateway()
     {
         var handler = new RecordedHttpMessageHandler((req, _, _) =>
         {
@@ -307,8 +307,9 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
             .Build();
 
         // 1. Unified capability query on Airwallex (dynamic HTTP call to /api/v1/pa/config/payment_method_types)
+        var binding = await gateway.BindingAsync(PaymentProviders.Airwallex);
         var awxMethods = await gateway.GetAvailablePaymentMethodsAsync(
-            PaymentProviders.Airwallex,
+            binding,
             new AvailablePaymentMethodsQuery
             {
                 TransactionCurrency = Currency.VND,
@@ -322,16 +323,14 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         Assert.True(awxMethods[1].HasBankList);
 
         // 2. Aggregated checkout methods across all registered providers (Airwallex + MoMo + ZaloPay) for VND/VN
-        var allVnMethods = await gateway.GetAllAvailablePaymentMethodsAsync(new AvailablePaymentMethodsQuery
+        var allVnMethods = await gateway.GetAllAvailablePaymentMethodsAsync(GatewayScenarios.Sandbox, new AvailablePaymentMethodsQuery
         {
             TransactionCurrency = Currency.VND,
             CountryCode = "VN"
         });
         Assert.Equal(8, allVnMethods.Count); // 2 Airwallex + 3 MoMo + 3 ZaloPay
 
-        // 3. Strongly-typed downcast to Airwallex-specific interface (IAirwallexPaymentProvider) for bank list query
-        var airwallexSpecific = gateway.GetProvider<IAirwallexPaymentProvider>(PaymentProviders.Airwallex);
-        var banks = await airwallexSpecific.GetAvailableBanksAsync("vn_bank_transfer", countryCode: "VN");
+        var banks = await gateway.GetAirwallexBanksAsync(binding, "vn_bank_transfer", countryCode: "VN");
 
         Assert.Equal(2, banks.Count);
         Assert.Equal("vietcombank", banks[0].BankName);

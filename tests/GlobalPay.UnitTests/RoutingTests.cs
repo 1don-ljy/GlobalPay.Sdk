@@ -13,21 +13,22 @@ public sealed class RoutingTests
     };
 
     [Fact]
-    public void MultipleMerchantsAndEnvironmentsRequireScopeAndTiesAreDeterministic()
+    public async Task MultipleMerchantsAndEnvironmentsRequireScopeAndTiesAreDeterministic()
     {
         var gw = new PaymentGatewayBuilder().AddMomo(Momo("x")).AddMomo(Momo("y")).Build();
-        Assert.Throws<GlobalPayException>(() => gw.ResolveProviderKey(new PaymentRouteCriteria()));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gw.SelectKeyAsync(new PaymentRouteCriteria()));
         var scoped = new PaymentRouteCriteria { ProviderKey = new PaymentProviderKey("y") };
-        Assert.Equal("y", gw.ResolveProviderKey(scoped).Value);
+        Assert.Equal("y", (await gw.SelectKeyAsync(scoped)).Value);
         var mixed = new PaymentGatewayBuilder().AddMomo(Momo("x")).AddMomo(Momo("y", false)).Build();
-        Assert.Equal("x", mixed.ResolveProviderKey(new PaymentRouteCriteria { UseSandbox = true }).Value);
-        Assert.Throws<GlobalPayException>(() => mixed.ResolveProviderKey(new PaymentRouteCriteria()));
+        Assert.Equal("x", (await mixed.SelectKeyAsync(new PaymentRouteCriteria { UseSandbox = true })).Value);
+        await Assert.ThrowsAsync<ArgumentException>(() => mixed.SelectKeyAsync(new PaymentRouteCriteria { UseSandbox = false }));
+        Assert.Equal("y", Assert.Single(await mixed.ListRegistrationsAsync(new PaymentScope(PaymentScope.DefaultTenant, false))).Binding.ProviderKey.Value);
         var tied = new PaymentGatewayBuilder().AddZaloPay(o =>
         {
             o.AppId = 1; o.Key1 = "k"; o.Key2 = "k"; o.Priority = 10;
         }).AddMomo(Momo("a")).Build();
-        Assert.Equal("a", tied.ResolveProviderKey(new PaymentRouteCriteria { Currency = Currency.VND }).Value);
-        Assert.Throws<GlobalPayException>(() => tied.ResolveProviderKey(new PaymentRouteCriteria { Currency = Currency.USD }));
+        Assert.Equal("a", (await tied.SelectKeyAsync(new PaymentRouteCriteria { Currency = Currency.VND })).Value);
+        await Assert.ThrowsAsync<GlobalPayException>(() => tied.SelectKeyAsync(new PaymentRouteCriteria { Currency = Currency.USD }));
     }
 
     [Fact]
@@ -41,9 +42,9 @@ public sealed class RoutingTests
         var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client)).AddMomo(options).Build();
         var route = new PaymentRouteCriteria { WalletBrand = "momo" };
         var request = new CreatePaymentRequest { MerchantOrderId = "o", Amount = Money.Vnd(50000) };
-        await gateway.CreatePaymentByRouteAsync(route, request);
+        await gateway.SubmitRoutedAsync(route, request);
         Assert.Contains("\"requestType\":\"captureWallet\"", handler.Requests.Single().Body);
-        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentByRouteAsync(route, request with { PaymentMethodCode = "payWithCC" }));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.SubmitRoutedAsync(route, request with { PaymentMethodCode = "payWithCC" }));
         Assert.Single(handler.Requests);
     }
 
@@ -56,12 +57,12 @@ public sealed class RoutingTests
         var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client)).AddMomo(Momo("shop")).Build();
         var route = new PaymentRouteCriteria { PaymentMethod = PaymentMethodType.QrCode };
         var request = new CreatePaymentRequest { MerchantOrderId = "o", Amount = Money.Vnd(50000) };
-        var result = await gateway.CreatePaymentByRouteAsync(route, request);
+        var result = await gateway.SubmitRoutedAsync(route, request);
         Assert.Equal(NextActionType.QrCode, result.NextAction.ActionType);
-        await Assert.ThrowsAsync<ArgumentException>(() => gateway.CreatePaymentByRouteAsync(route with { Currency = Currency.USD }, request));
-        await Assert.ThrowsAsync<ArgumentException>(() => gateway.CreatePaymentByRouteAsync(route, request with { PreferredMethod = PaymentMethodType.Card }));
-        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentByRouteAsync(route, request with { Amount = Money.Usd(50) }));
-        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentByRouteAsync(route, request with { ProviderOptions = new ZaloPayPaymentOptions() }));
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.SubmitRoutedAsync(route with { Currency = Currency.USD }, request));
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.SubmitRoutedAsync(route, request with { PreferredMethod = PaymentMethodType.Card }));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.SubmitRoutedAsync(route, request with { Amount = Money.Usd(50) }));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.SubmitRoutedAsync(route, request with { ProviderOptions = new ZaloPayPaymentOptions() }));
         Assert.Single(handler.Requests);
     }
 }

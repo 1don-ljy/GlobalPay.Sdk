@@ -42,29 +42,37 @@ static void Check(bool pass, string step)
 
 static async Task Exercise(IPaymentGateway gateway)
 {
-    Check(gateway.RegisteredKeys.Count == 3, "registration");
-    Check(gateway.ResolveProviderKey(new PaymentRouteCriteria { WalletBrand = "momo" }) == PaymentProviders.Momo, "routing");
-    Check((await gateway.GetPaymentMethodsReportAsync()).IsComplete, "methods");
-    var aw = gateway.GetProvider<IAirwallexPaymentProvider>(PaymentProviders.Airwallex);
-    Check((await aw.GetAvailableBanksAsync("bank")).Single().BankName == "test", "banks");
+    var scope = new PaymentScope(PaymentScope.DefaultTenant, true);
+    var registrations = await gateway.ListRegistrationsAsync(scope);
+    Check(registrations.Count == 3, "registration");
+    var selected = await gateway.ResolveBindingAsync(scope, new PaymentRouteCriteria { WalletBrand = "momo" },
+        new CreatePaymentRequest { MerchantOrderId = "o", Amount = Money.Vnd(50000) });
+    Check(selected.Binding.ProviderKey == PaymentProviders.Momo, "routing");
+    Check((await gateway.GetPaymentMethodsReportAsync(scope)).IsComplete, "methods");
+    var aw = (await gateway.GetRegistrationAsync(scope, PaymentProviders.Airwallex)).Binding;
+    var zalo = (await gateway.GetRegistrationAsync(scope, PaymentProviders.ZaloPay)).Binding;
+    Check((await gateway.GetAirwallexBanksAsync(aw, "bank")).Single().BankName == "test", "banks");
 
-    foreach (var key in gateway.RegisteredKeys)
+    foreach (var registration in registrations)
     {
+        var binding = registration.Binding;
+        var key = binding.ProviderKey;
         var value = key == PaymentProviders.Airwallex ? Money.Usd(50) : Money.Vnd(50000);
-        var order = await gateway.CreatePaymentAsync(key, new CreatePaymentRequest
+        var order = await gateway.CreatePaymentAsync(binding, new CreatePaymentRequest
         {
-            MerchantOrderId = "order", Amount = value, ReturnUrl = "https://merchant.example/return",
+            MerchantOrderId = "order", PaymentAttemptId = "order", Amount = value,
+            ProviderOrderId = key == PaymentProviders.ZaloPay ? await gateway.GenerateZaloPayOrderIdAsync(binding, "order") : null, ReturnUrl = "https://merchant.example/return",
             PreferredMethod = key == PaymentProviders.ZaloPay ? PaymentMethodType.Card : PaymentMethodType.Any
         });
         Check(order.Status == PaymentStatus.RequiresAction && order.NextAction.ActionType != NextActionType.None, "action");
-        var paid = await gateway.QueryPaymentAsync(key, new QueryPaymentRequest
+        var paid = await gateway.QueryPaymentAsync(binding, new QueryPaymentRequest
         {
             MerchantOrderId = "order", Payment = order.Identifiers, ExpectedAmount = value
         });
         Check(paid.Status == PaymentStatus.Succeeded && paid.Amount == value, "payment");
         string? saved = key == PaymentProviders.ZaloPay
-            ? gateway.GetProvider<ZaloPayPaymentProvider>(key).GenerateRefundRequestId("r") : null;
-        var refund = await gateway.RefundAsync(key, new RefundRequest
+            ? await gateway.GenerateZaloPayRefundRequestIdAsync(binding, "r") : null;
+        var refund = await gateway.RefundAsync(binding, new RefundRequest
         {
             Payment = paid.Identifiers, MerchantOrderId = "order", MerchantRefundId = "r",
             ProviderRefundRequestId = saved, RefundAmount = value
@@ -72,7 +80,7 @@ static async Task Exercise(IPaymentGateway gateway)
         if (saved != null)
         {
             Check(refund.Status == RefundStatus.Pending, "refund acceptance");
-            var status = await gateway.GetProvider<IRefundQueryProvider>(key).QueryRefundAsync(
+            var status = await gateway.QueryRefundAsync(binding,
                 new QueryRefundRequest { MerchantRefundId = "r", ProviderRefundRequestId = saved });
             Check(status.Status == RefundStatus.Succeeded && status.ConfirmedAmount == null, "refund query");
         }
@@ -84,24 +92,24 @@ static async Task Exercise(IPaymentGateway gateway)
         "transId":77,"resultCode":0,"message":"ok","payType":"qr","responseTime":123,"extraData":"",
         "signature":"398ecd21f290d12afbbbdee3bda60b6c166a3b04cd1dfd39adffb32538f739e5"}
         """;
-    var m = await gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(momo));
+    var m = ((PaymentNotification)await gateway.VerifyNotificationAsync(selected.Binding, WebhookRawContext.FromUtf8(momo))).Payment;
     Check(m.PaymentStatus == PaymentStatus.Succeeded && m.ProviderKey == PaymentProviders.Momo, "MoMo IPN");
 
     const string data = """{"app_id":42,"app_trans_id":"261212_o","amount":50000,"zp_trans_id":77}""";
     var mac = ZaloPayPaymentProvider.ComputeWebhookMac("k2", data);
     var envelope = $"{{\"data\":\"{data.Replace("\"", "\\\"")}\",\"mac\":\"{mac}\",\"type\":1}}";
-    var z = await gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(envelope));
+    var z = ((PaymentNotification)await gateway.VerifyNotificationAsync(zalo, WebhookRawContext.FromUtf8(envelope))).Payment;
     Check(z.ProviderKey == PaymentProviders.ZaloPay && z.Amount == Money.Vnd(50000), "ZaloPay callback");
 
     const string intent = """
         {"id":"e","name":"payment_intent.succeeded","accountId":"acct","data":{"object":{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50}}}
         """;
-    var payment = await gateway.DetectAndVerifyWebhookAsync(Signed(intent));
+    var payment = ((PaymentNotification)await gateway.VerifyNotificationAsync(aw, Signed(intent))).Payment;
     Check(payment.PaymentStatus == PaymentStatus.Succeeded && payment.Amount == Money.Usd(50), "Airwallex payment");
     const string settled = """
         {"id":"rf","name":"refund.settled","accountId":"acct","data":{"object":{"id":"r","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}}}
         """;
-    var notification = await gateway.GetProvider<IWebhookNotificationProvider>(PaymentProviders.Airwallex).VerifyNotificationAsync(Signed(settled));
+    var notification = await gateway.VerifyNotificationAsync(aw, Signed(settled));
     Check(notification is RefundNotification { RefundStatus: RefundStatus.Succeeded }, "Airwallex refund");
 }
 

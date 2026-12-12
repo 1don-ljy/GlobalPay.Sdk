@@ -19,17 +19,18 @@ public sealed class ZaloPayMethodsTests
         Assert.DoesNotContain(await initial.GetAvailablePaymentMethodsAsync(), x => x.Category == PaymentMethodType.Card);
         options.EnableInternationalCard = options.EnableDomesticCard = true;
         var gateway = new PaymentGatewayBuilder().UseHttpTransport(transport).AddZaloPay(options).Build();
-        var methods = await gateway.GetAllAvailablePaymentMethodsAsync();
+        var methods = await gateway.GetAllAvailablePaymentMethodsAsync(GatewayScenarios.Sandbox);
         Assert.Equal(5, methods.Count);
-        Assert.Empty(await gateway.GetAllAvailablePaymentMethodsAsync(new AvailablePaymentMethodsQuery { Amount = Money.Vnd(999) }));
+        Assert.Empty(await gateway.GetAllAvailablePaymentMethodsAsync(GatewayScenarios.Sandbox, new AvailablePaymentMethodsQuery { Amount = Money.Vnd(999) }));
+        var binding = await gateway.BindingAsync(PaymentProviders.ZaloPay);
         var request = new CreatePaymentRequest
         {
-            MerchantOrderId = "o", Amount = Money.Vnd(50000), ReturnUrl = "https://return?a=b&c=1",
+            MerchantOrderId = "o", ProviderOrderId = await gateway.GenerateZaloPayOrderIdAsync(binding, "attempt"), Amount = Money.Vnd(50000), ReturnUrl = "https://return?a=b&c=1",
             ProviderOptions = new ZaloPayPaymentOptions { EmbedDataJson = """{"custom":{"name":"abc"}}""" }
         };
         foreach (var m in methods)
         {
-            var result = await gateway.CreatePaymentByRouteAsync(
+            var result = await gateway.SubmitRoutedAsync(
                 new PaymentRouteCriteria { PaymentMethod = m.Category, PaymentMethodCode = m.MethodCode }, request);
             var fields = System.Web.HttpUtility.ParseQueryString(handler.Requests[^1].Body);
             string embed = fields["embed_data"]!;
@@ -50,7 +51,7 @@ public sealed class ZaloPayMethodsTests
             new ZaloPayPaymentOptions { EmbedDataJson = """{"preferred_payment_method":["vietqr"]}""" },
             new ZaloPayPaymentOptions { EmbedDataJson = """{"redirecturl":"https://other"}""" }
         })
-            await Assert.ThrowsAsync<ArgumentException>(() => gateway.CreatePaymentAsync(PaymentProviders.ZaloPay,
+            await Assert.ThrowsAsync<ArgumentException>(() => gateway.CreatePaymentAsync(binding,
                 request with { PreferredMethod = PaymentMethodType.Card, ProviderOptions = extra }));
         Assert.Equal(5, handler.Requests.Count);
     }

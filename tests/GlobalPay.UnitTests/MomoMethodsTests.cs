@@ -15,30 +15,31 @@ public sealed class MomoMethodsTests
         var options = new MomoOptions { PartnerCode = "p", AccessKey = "a", SecretKey = "s" };
         var builder = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client));
         var initial = builder.AddMomo(options).Build();
-        Assert.DoesNotContain(await initial.GetAllAvailablePaymentMethodsAsync(), m => m.Category == PaymentMethodType.Card);
+        Assert.DoesNotContain(await initial.GetAllAvailablePaymentMethodsAsync(GatewayScenarios.Sandbox), m => m.Category == PaymentMethodType.Card);
         options.EnableDomesticCard = options.EnableInternationalCard = options.EnablePayWithMethod = true;
         var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client)).AddMomo(options).Build();
-        var methods = await gateway.GetAllAvailablePaymentMethodsAsync();
+        var methods = await gateway.GetAllAvailablePaymentMethodsAsync(GatewayScenarios.Sandbox);
         Assert.Equal(6, methods.Count);
         var request = new CreatePaymentRequest { MerchantOrderId = "o", Amount = Money.Vnd(50000) };
         foreach (var method in methods)
         {
-            var result = await gateway.CreatePaymentByRouteAsync(new PaymentRouteCriteria
+            var result = await gateway.SubmitRoutedAsync(new PaymentRouteCriteria
             {
                 PaymentMethod = method.Category, PaymentMethodCode = method.MethodCode
             }, request);
             Assert.Contains($"\"requestType\":\"{method.MethodCode}\"", handler.Requests[^1].Body);
             Assert.Equal(method.MethodCode, result.Identifiers!.PaymentMethodCode);
         }
-        Assert.Throws<GlobalPayException>(() => gateway.ResolveProviderKey(new PaymentRouteCriteria
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.SelectKeyAsync(new PaymentRouteCriteria
         {
             PaymentMethod = PaymentMethodType.Card, PaymentMethodCode = "payWithATM", Amount = Money.Vnd(9999)
         }));
-        Assert.Throws<GlobalPayException>(() => gateway.ResolveProviderKey(new PaymentRouteCriteria
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.SelectKeyAsync(new PaymentRouteCriteria
         {
             PaymentMethod = PaymentMethodType.BankTransfer
         }));
-        await Assert.ThrowsAsync<ArgumentException>(() => gateway.CreatePaymentAsync(PaymentProviders.Momo, request with
+        var binding = await gateway.BindingAsync(PaymentProviders.Momo);
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.CreatePaymentAsync(binding, request with
         {
             PreferredMethod = PaymentMethodType.QrCode, ProviderOptions = new MomoPaymentOptions { RequestType = "payWithCC" }
         }));

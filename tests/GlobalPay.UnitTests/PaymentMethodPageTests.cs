@@ -29,12 +29,13 @@ public sealed class PaymentMethodPageTests
                     : """{"has_more":false,"items":[{"bank_name":"second"}]}""");
         });
         using var client = new HttpClient(handler);
-        var provider = Gateway(client).GetProvider<IAirwallexPaymentProvider>(PaymentProviders.Airwallex);
-        var methods = await provider.GetAvailablePaymentMethodsAsync(new AvailablePaymentMethodsQuery { TransactionMode = "" });
+        var gateway = Gateway(client);
+        var binding = await gateway.BindingAsync(PaymentProviders.Airwallex);
+        var methods = await gateway.GetAvailablePaymentMethodsAsync(binding, new AvailablePaymentMethodsQuery { TransactionMode = "" });
         Assert.Equal(new[] { "oneoff", "recurring" }, methods.Select(m => m.TransactionMode));
-        var banks = await provider.GetAvailableBanksAsync("bank", "VN");
+        var banks = await gateway.GetAirwallexBanksAsync(binding, "bank", "VN");
         Assert.Equal(new[] { "first", "second" }, banks.Select(b => b.BankName));
-        Assert.Empty(await provider.GetAvailableBanksAsync("empty"));
+        Assert.Empty(await gateway.GetAirwallexBanksAsync(binding, "empty"));
         Assert.Equal(6, handler.Requests.Count);
         Assert.Contains("page_num=1", handler.Requests[2].Uri.Query);
         Assert.Contains("page_num=1", handler.Requests[4].Uri.Query);
@@ -53,12 +54,12 @@ public sealed class PaymentMethodPageTests
             req.RequestUri!.AbsolutePath.EndsWith("/login", StringComparison.Ordinal) ? """{"token":"t"}""" : json));
         using var client = new HttpClient(handler);
         var gateway = Gateway(client, limit);
-        var report = await gateway.GetPaymentMethodsReportAsync();
+        var report = await gateway.GetPaymentMethodsReportAsync(GatewayScenarios.Sandbox);
         Assert.False(report.IsComplete);
         Assert.IsType<PaymentProtocolException>(report.Failures[PaymentProviders.Airwallex]);
         Assert.Equal(3, report.Methods.Count);
         Assert.All(report.Methods, m => Assert.Equal(PaymentProviders.Momo, m.ProviderKey));
         Assert.Equal(1 + pages, handler.Requests.Count);
-        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.GetAllAvailablePaymentMethodsAsync());
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.GetAllAvailablePaymentMethodsAsync(GatewayScenarios.Sandbox));
     }
 }

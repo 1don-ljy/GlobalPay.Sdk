@@ -22,14 +22,15 @@ public sealed class AirwallexMethodsTests
         var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
             .AddAirwallex(o => { o.ClientId = "c"; o.ApiKey = "k"; o.CheckoutMethodCodes = codes; }).Build();
         codes[1] = "changed";
-        var request = new CreatePaymentRequest { MerchantOrderId = "o", Amount = Money.Usd(10) };
-        await Assert.ThrowsAsync<ArgumentException>(() => gateway.CreatePaymentAsync(PaymentProviders.Airwallex,
+        var binding = await gateway.BindingAsync(PaymentProviders.Airwallex);
+        var request = new CreatePaymentRequest { MerchantOrderId = "o", PaymentAttemptId = "attempt", Amount = Money.Usd(10) };
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(binding,
             request with { PaymentMethodCode = "alipay", PreferredMethod = PaymentMethodType.Card }));
         Assert.Empty(handler.Requests);
-        var methods = await gateway.GetAllAvailablePaymentMethodsAsync();
+        var methods = await gateway.GetAllAvailablePaymentMethodsAsync(GatewayScenarios.Sandbox);
         Assert.Equal(2, methods.Count);
         Assert.All(methods, m => Assert.True(m.RequiresClientSelection));
-        var result = await gateway.CreatePaymentByRouteAsync(new PaymentRouteCriteria { WalletBrand = "alipay" }, request);
+        var result = await gateway.SubmitRoutedAsync(new PaymentRouteCriteria { WalletBrand = "alipay" }, request);
         Assert.Equal(PaymentStatus.RequiresAction, result.Status);
         Assert.Equal("alipay", result.NextAction.PaymentMethodCode);
         Assert.Equal("s", result.NextAction.ClientSecret);

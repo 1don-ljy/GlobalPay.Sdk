@@ -42,11 +42,11 @@ public sealed class MerchantRegistrationTests
         var gateway = builder.Build();
         second.PartnerCode = "changed";
         var ipn = MomoProtocolTests.Ipn(0);
-        await Assert.ThrowsAsync<WebhookSignatureException>(() => gateway.DetectAndVerifyWebhookAsync(ipn));
-        Assert.Equal(a, (await gateway.VerifyAndParseWebhookAsync(a, ipn)).ProviderKey);
-        Assert.Equal(b, (await gateway.VerifyAndParseWebhookAsync(b, MomoProtocolTests.Ipn(0, "q"))).ProviderKey);
-        await Assert.ThrowsAsync<WebhookSignatureException>(() => gateway.VerifyAndParseWebhookAsync(b, ipn));
-        Assert.Equal(2, gateway.RegisteredKeys.Count);
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.SelectKeyAsync(new PaymentRouteCriteria { ChannelKey = PaymentProviders.Momo }));
+        Assert.Equal(a, (await gateway.VerifyPaymentAsync(a, ipn)).ProviderKey);
+        Assert.Equal(b, (await gateway.VerifyPaymentAsync(b, MomoProtocolTests.Ipn(0, "q"))).ProviderKey);
+        await Assert.ThrowsAsync<WebhookSignatureException>(() => gateway.VerifyPaymentAsync(b, ipn));
+        Assert.Equal(2, (await gateway.ListRegistrationsAsync(GatewayScenarios.Sandbox)).Count);
     }
 
     [Fact]

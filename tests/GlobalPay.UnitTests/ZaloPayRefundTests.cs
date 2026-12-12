@@ -40,7 +40,7 @@ public sealed class ZaloPayRefundTests
         Assert.Equal("88", submit.ProviderRefundId);
         Assert.Equal(RefundStatus.Pending, submit.Status);
         var gateway = new PaymentGateway(new[] { provider });
-        var query = await gateway.GetProvider<IRefundQueryProvider>(provider.ProviderKey).QueryRefundAsync(
+        var query = await gateway.QueryRefundAsync(await gateway.BindingAsync(provider.ProviderKey),
             new QueryRefundRequest { MerchantRefundId = "r", ProviderRefundRequestId = id, ProviderRefundId = "88" });
         Assert.Equal(expected, query.Status);
         Assert.Equal(sub.ToString(), query.RawSubStatusCode);
