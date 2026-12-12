@@ -5,7 +5,6 @@
     <IsPackable>false</IsPackable>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
-    <DefineConstants Condition="'$(TestModernContract)' == 'true'">$(DefineConstants);MODERN_CONTRACT</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="GlobalPay.Core" Version="[$(TestPackageVersion)]" />
