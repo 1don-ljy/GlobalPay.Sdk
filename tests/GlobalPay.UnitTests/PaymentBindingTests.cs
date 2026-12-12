@@ -1,0 +1,44 @@
+using Xunit;
+
+namespace GlobalPay.UnitTests;
+
+public sealed class PaymentBindingTests
+{
+    [Fact]
+    public void ScopeIsImmutableRejectsForeignKeysAndSeparatesTenantAndEnvironment()
+    {
+        var keys = new[] { new PaymentProviderKey(" HK ") };
+        var scope = new PaymentScope("Store", false, keys);
+        keys[0] = new PaymentProviderKey("sg");
+        var address = scope.Address(new PaymentProviderKey("hk"));
+        Assert.True(scope.Allows(address));
+        Assert.False(scope.Allows(new PaymentAddress("store", false, address.ProviderKey)));
+        Assert.False(scope.Allows(new PaymentAddress("Store", true, address.ProviderKey)));
+        Assert.Equal("MERCHANT_NOT_FOUND", Assert.Throws<GlobalPayException>(() => scope.Address(keys[0])).ProviderErrorCode);
+        Assert.False(new PaymentScope("Store", false, Array.Empty<PaymentProviderKey>()).Allows(address));
+        Assert.Throws<ArgumentException>(() => new PaymentScope(" Store", false));
+        Assert.Throws<ArgumentException>(() => new PaymentAddress("Store", false, default));
+    }
+
+    [Fact]
+    public void MerchantIdentitySurvivesRotationButRejectsRetargeting()
+    {
+        var address = new PaymentAddress("tenant", true, new PaymentProviderKey("hk"));
+        var binding = new PaymentBinding(address, "r", PaymentProviders.Airwallex, "client", "account");
+        var descriptor = new PaymentProviderDescriptor
+        {
+            ProviderKey = address.ProviderKey, ChannelKey = binding.ChannelKey, UseSandbox = true, DisplayName = "HK"
+        };
+        var a = new PaymentRegistration(binding, 1, MerchantState.Active, descriptor);
+        var b = new PaymentRegistration(binding, 2, MerchantState.Draining, descriptor);
+        Assert.Equal(a.Binding, b.Binding);
+        Assert.NotEqual(binding, new PaymentBinding(address, "r", binding.ChannelKey, "client", "another"));
+        Assert.NotEqual(binding, new PaymentBinding(address, "r2", binding.ChannelKey, "client", "account"));
+        Assert.Throws<ArgumentException>(() => new PaymentRegistration(binding, 1, MerchantState.Active,
+            descriptor with { UseSandbox = false }));
+        Assert.Throws<ArgumentException>(() => new PaymentRegistration(binding, 1, MerchantState.Active,
+            descriptor with { ChannelKey = PaymentProviders.Momo }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PaymentRegistration(binding, 0, MerchantState.Active, descriptor));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PaymentRegistration(binding, 1, default, descriptor));
+    }
+}

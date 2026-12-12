@@ -1,0 +1,93 @@
+using GlobalPay.Http;
+
+namespace GlobalPay;
+
+/// <summary>Implementations read one authoritative revision per address. Null indicates absence or a changed revision.</summary>
+public interface IPaymentConfigurationStore
+{
+    Task<PaymentRegistration?> GetRevisionAsync(PaymentAddress address, CancellationToken cancellationToken);
+    Task<PaymentConfiguration?> LoadAsync(PaymentBinding binding, long expectedRevision, CancellationToken cancellationToken);
+}
+
+/// <summary>Optional, secret-free snapshot enumeration. Keep SnapshotId stable across pages of one read.</summary>
+public interface IPaymentRegistrationDirectory
+{
+    Task<PaymentRegistrationPage> GetPageAsync(PaymentScope scope, string? cursor, int pageSize,
+        CancellationToken cancellationToken);
+}
+
+public sealed class PaymentRegistrationPage
+{
+    public IReadOnlyList<PaymentRegistration> Items { get; }
+    public string SnapshotId { get; }
+    public string? NextCursor { get; }
+
+    public PaymentRegistrationPage(IEnumerable<PaymentRegistration> items, string snapshotId, string? nextCursor = null)
+    {
+        Items = Array.AsReadOnly((items ?? throw new ArgumentNullException(nameof(items))).ToArray());
+        SnapshotId = PaymentAddress.Identity(snapshotId, nameof(snapshotId));
+        NextCursor = nextCursor == null ? null : PaymentAddress.Identity(nextCursor, nameof(nextCursor));
+    }
+}
+
+/// <summary>Channel-specific immutable snapshot. Implementations must copy options and never print secrets.</summary>
+public abstract class PaymentConfiguration
+{
+    public PaymentBinding Binding { get; }
+    public long Revision { get; }
+
+    protected PaymentConfiguration(PaymentBinding binding, long revision)
+    {
+        Binding = binding ?? throw new ArgumentNullException(nameof(binding));
+        if (revision <= 0) throw new ArgumentOutOfRangeException(nameof(revision));
+        Revision = revision;
+    }
+
+    public sealed override string ToString() => "[PaymentConfiguration]";
+}
+
+public interface IPaymentProviderFactory
+{
+    PaymentProviderKey ChannelKey { get; }
+    IPaymentProvider Create(PaymentConfiguration configuration, IPaymentHttpTransport transport);
+}
+
+/// <summary>Identity advertised by a provider instance for verification at registration and after rotation.</summary>
+public interface IPaymentMerchantIdentity
+{
+    string MerchantId { get; }
+    string? AccountId { get; }
+}
+
+public interface IPaymentAccountOptions : IProviderPaymentOptions
+{
+    string? AccountId { get; }
+}
+
+/// <summary>Consume committed configuration change notifications on every node, including revocations.</summary>
+public interface IMerchantCacheInvalidator
+{
+    void Invalidate(PaymentAddress address, long minimumRevision);
+}
+
+public sealed record PaymentResolverOptions
+{
+    /// <summary>Default zero rechecks metadata on every operation. A positive interval explicitly allows stale reads.</summary>
+    public TimeSpan MetadataLifetime { get; init; } = TimeSpan.Zero;
+    public TimeSpan IdleLifetime { get; init; } = TimeSpan.FromMinutes(15);
+    public TimeSpan LoadTimeout { get; init; } = TimeSpan.FromSeconds(10);
+    public int MaxEntries { get; init; } = 1024;
+    public int MaxConcurrentLoads { get; init; } = 16;
+    public int PageSize { get; init; } = 100;
+    public int MaxCandidates { get; init; } = 1000;
+    public int MaxConcurrentQueries { get; init; } = 4;
+
+    internal void Validate()
+    {
+        if (MetadataLifetime < TimeSpan.Zero || IdleLifetime <= TimeSpan.Zero ||
+            LoadTimeout.TotalMilliseconds < 1 || LoadTimeout.TotalMilliseconds > int.MaxValue ||
+            MaxEntries < 1 || MaxConcurrentLoads < 1 || PageSize < 1 || MaxCandidates < 1 ||
+            MaxConcurrentQueries < 1)
+            throw new ArgumentOutOfRangeException(nameof(PaymentResolverOptions));
+    }
+}
