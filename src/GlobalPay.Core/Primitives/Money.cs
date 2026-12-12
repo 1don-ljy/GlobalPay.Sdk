@@ -13,13 +13,18 @@ public readonly struct Currency : IEquatable<Currency>
 
     public Currency(string code, int? decimalDigits = null)
     {
-        if (string.IsNullOrWhiteSpace(code) || code.Trim().Length != 3)
+        if (string.IsNullOrWhiteSpace(code) || code.Trim().Length != 3 ||
+            code.Trim().Any(c => c is not (>= 'A' and <= 'Z' or >= 'a' and <= 'z')))
         {
             throw new ArgumentException("Currency code must be a 3-letter ISO-4217 code.", nameof(code));
         }
 
         Code = code.Trim().ToUpperInvariant();
-        DecimalDigits = decimalDigits ?? ResolveDefaultDecimalDigits(Code);
+        int? standard = BuiltInDigits(Code);
+        if (decimalDigits is < 0 or > 28 || (standard.HasValue && decimalDigits.HasValue && standard != decimalDigits))
+            throw new ArgumentOutOfRangeException(nameof(decimalDigits), $"Invalid precision for {Code}.");
+
+        DecimalDigits = standard ?? decimalDigits ?? 2;
     }
 
     public static readonly Currency USD = new("USD", 2);
@@ -33,20 +38,21 @@ public readonly struct Currency : IEquatable<Currency>
     public static readonly Currency JPY = new("JPY", 0);
     public static readonly Currency KRW = new("KRW", 0);
 
-    private static int ResolveDefaultDecimalDigits(string code) => code switch
+    private static int? BuiltInDigits(string code) => code switch
     {
         "VND" or "JPY" or "KRW" or "CLP" or "PYG" or "ISK" or "UGX" or "VUV" or "XAF" or "XOF" => 0,
         "BHD" or "JOD" or "KWD" or "OMR" or "TND" => 3,
-        _ => 2
+        "USD" or "EUR" or "GBP" or "HKD" or "SGD" or "CNY" or "AUD" => 2,
+        _ => null
     };
 
     public bool Equals(Currency other) =>
-        string.Equals(Code, other.Code, StringComparison.OrdinalIgnoreCase);
+        DecimalDigits == other.DecimalDigits && string.Equals(Code, other.Code, StringComparison.OrdinalIgnoreCase);
 
     public override bool Equals(object? obj) => obj is Currency other && Equals(other);
 
     public override int GetHashCode() =>
-        Code is null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(Code);
+        Code is null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(Code) ^ DecimalDigits;
 
     public override string ToString() => Code ?? string.Empty;
 
@@ -79,6 +85,21 @@ public readonly struct Money : IEquatable<Money>
     public static Money FromMajor(decimal majorAmount, string currencyCode) =>
         new(majorAmount, new Currency(currencyCode));
 
+    /// <summary>Reject fractional minor units. The legacy constructor continues to round ties away from zero.</summary>
+    public static Money FromMajorExact(decimal amount, Currency currency)
+    {
+        var value = new Money(amount, currency);
+        if (value.Amount != amount)
+            throw new ArgumentException("Amount contains fractional minor units.", nameof(amount));
+        return value;
+    }
+
+    public void EnsurePositive()
+    {
+        if (string.IsNullOrEmpty(Currency.Code) || Amount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(Amount), "A positive amount with a valid currency is required.");
+    }
+
     public static Money FromMinor(long minorUnits, Currency currency)
     {
         decimal divisor = GetScaleFactor(currency.DecimalDigits);
@@ -97,8 +118,9 @@ public readonly struct Money : IEquatable<Money>
     /// </summary>
     public long ToMinorUnits()
     {
-        decimal factor = GetScaleFactor(Currency.DecimalDigits);
-        return (long)Math.Round(Amount * factor, 0, MidpointRounding.AwayFromZero);
+        if (string.IsNullOrEmpty(Currency.Code))
+            throw new InvalidOperationException("Currency must be specified.");
+        return checked((long)(Amount * GetScaleFactor(Currency.DecimalDigits)));
     }
 
     /// <summary>
@@ -107,14 +129,12 @@ public readonly struct Money : IEquatable<Money>
     public string ToMajorString() =>
         Amount.ToString($"F{Currency.DecimalDigits}", CultureInfo.InvariantCulture);
 
-    private static decimal GetScaleFactor(int digits) => digits switch
+    private static decimal GetScaleFactor(int digits)
     {
-        0 => 1m,
-        1 => 10m,
-        2 => 100m,
-        3 => 1000m,
-        _ => (decimal)Math.Pow(10, digits)
-    };
+        decimal factor = 1m;
+        for (int i = 0; i < digits; i++) factor *= 10m;
+        return factor;
+    }
 
     public bool Equals(Money other) => Amount == other.Amount && Currency.Equals(other.Currency);
     public override bool Equals(object? obj) => obj is Money other && Equals(other);
