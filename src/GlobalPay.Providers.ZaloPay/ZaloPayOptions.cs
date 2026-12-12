@@ -40,6 +40,8 @@ public sealed class ZaloPayOptions
     /// </summary>
     public string DefaultCallbackUrl { get; set; } = string.Empty;
 
+    public Func<DateTimeOffset> UtcNow { get; set; } = () => DateTimeOffset.UtcNow;
+
     public bool UseSandbox { get; set; } = true;
     public string? CustomBaseUrl { get; set; }
     public int Priority { get; set; } = 20;
@@ -51,6 +53,7 @@ public sealed class ZaloPayOptions
 
     public void Validate()
     {
+        if (UtcNow is null) throw new ArgumentNullException(nameof(UtcNow));
         if (AppId <= 0)
             throw new ArgumentException("ZaloPay AppId must be a positive integer.", nameof(AppId));
         if (string.IsNullOrWhiteSpace(Key1))

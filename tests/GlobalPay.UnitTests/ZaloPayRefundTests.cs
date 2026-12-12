@@ -1,0 +1,109 @@
+using GlobalPay.Http;
+using GlobalPay.Providers.ZaloPay;
+using GlobalPay.Security;
+using Xunit;
+
+namespace GlobalPay.UnitTests;
+
+public sealed class ZaloPayRefundTests
+{
+    private DateTimeOffset _now = new(2026, 12, 12, 16, 59, 0, TimeSpan.Zero);
+
+    private ZaloPayPaymentProvider Create(HttpClient client) => new(new DefaultPaymentHttpTransport(client),
+        new ZaloPayOptions { AppId = 42, Key1 = "k1", Key2 = "k2", UtcNow = () => _now });
+
+    private static readonly RefundRequest Refund = new()
+    {
+        MerchantOrderId = "o", MerchantRefundId = "r", ProviderTransactionId = "99", RefundAmount = Money.Vnd(50000)
+    };
+
+    [Theory]
+    [InlineData(1, 1, RefundStatus.Succeeded)]
+    [InlineData(2, -14, RefundStatus.Failed)]
+    [InlineData(2, -32, RefundStatus.Failed)]
+    [InlineData(3, -1, RefundStatus.Pending)]
+    [InlineData(2, -16, RefundStatus.Pending)]
+    [InlineData(2, -101, RefundStatus.Pending)]
+    [InlineData(2, -500, RefundStatus.Pending)]
+    public async Task OnlyQueryConfirmsAnAcceptedRefund(int code, int sub, RefundStatus expected)
+    {
+        var handler = new RecordedHttpMessageHandler((req, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            req.RequestUri!.AbsolutePath == "/v2/refund" ? """{"return_code":1,"refund_id":88}""" :
+                $$"""{"return_code":{{code}},"sub_return_code":{{sub}}}"""));
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        string id = provider.GenerateRefundRequestId("r");
+        var submit = await provider.RefundAsync(Refund with { ProviderRefundRequestId = id });
+        Assert.Equal("261212_42_r", submit.MerchantRefundId);
+        Assert.Equal("r", submit.Identifiers!.MerchantRefundId);
+        Assert.Equal(id, submit.Identifiers.ProviderRefundRequestId);
+        Assert.Equal("88", submit.ProviderRefundId);
+        Assert.Equal(RefundStatus.Pending, submit.Status);
+        var gateway = new PaymentGateway(new[] { provider });
+        var query = await gateway.GetProvider<IRefundQueryProvider>(provider.ProviderKey).QueryRefundAsync(
+            new QueryRefundRequest { MerchantRefundId = "r", ProviderRefundRequestId = id, ProviderRefundId = "88" });
+        Assert.Equal(expected, query.Status);
+        Assert.Equal(sub.ToString(), query.RawSubStatusCode);
+        Assert.Null(query.ConfirmedAmount);
+        Assert.Equal("88", query.Identifiers.ProviderRefundId);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Contains("amount=50000", handler.Requests[0].Body);
+        Assert.Contains("zp_trans_id=99", handler.Requests[0].Body);
+        Assert.Equal("/v2/query_refund", handler.Requests[1].Uri.AbsolutePath);
+        Assert.Contains("mac=" + CryptoHelper.ComputeHmacSha256Hex("k1", $"42|{id}|{_now.ToUnixTimeMilliseconds()}"), handler.Requests[1].Body);
+    }
+
+    [Fact]
+    public async Task TimeoutThenRestartAfterVietnamMidnightUsesOnlyPersistedId()
+    {
+        var handler = new RecordedHttpMessageHandler((req, _, _) => req.RequestUri!.AbsolutePath == "/v2/refund"
+            ? throw new TaskCanceledException() : RecordedHttpMessageHandler.JsonResponse("""{"return_code":1}"""));
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        string saved = provider.GenerateRefundRequestId("r");
+        var request = Refund with { ProviderRefundRequestId = saved, RefundAmount = Money.Vnd(10000) };
+        var timeout = await Assert.ThrowsAsync<PaymentApiException>(() => provider.RefundAsync(request));
+        Assert.Equal("TIMEOUT", timeout.ProviderErrorCode);
+        _now = _now.AddMinutes(2);
+        var restarted = Create(client);
+        await Assert.ThrowsAsync<ArgumentException>(() => restarted.RefundAsync(request));
+        var result = await restarted.QueryRefundAsync(new QueryRefundRequest { MerchantRefundId = "r", ProviderRefundRequestId = saved });
+        Assert.Equal(RefundStatus.Succeeded, result.Status);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Contains("amount=10000", handler.Requests[0].Body);
+        Assert.All(handler.Requests, r => Assert.Contains("m_refund_id=261212_42_r", r.Body));
+    }
+
+    [Theory]
+    [InlineData("261212_43_r")]
+    [InlineData("261332_42_r")]
+    [InlineData("261213_42_r")]
+    [InlineData("261212_42_")]
+    [InlineData("garbage")]
+    public async Task RejectsUnusableIdsBeforeHttp(string id)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.RefundAsync(Refund with { ProviderRefundRequestId = id }));
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.QueryRefundAsync(new QueryRefundRequest
+        {
+            MerchantRefundId = "r", ProviderRefundRequestId = id
+        }));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"return_code\":1,\"m_refund_id\":\"other\"}")]
+    public async Task NoSyntheticRefundForInvalidResponse(string json)
+    {
+        using var client = new HttpClient(new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(json)));
+        var provider = Create(client);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.RefundAsync(Refund));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.QueryRefundAsync(new QueryRefundRequest
+        {
+            MerchantRefundId = "r", ProviderRefundRequestId = provider.GenerateRefundRequestId("r")
+        }));
+    }
+}

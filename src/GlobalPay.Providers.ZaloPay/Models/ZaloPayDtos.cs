@@ -8,16 +8,18 @@ internal sealed class ZaloPayEmbedDataDto
     public string? RedirectUrl { get; set; }
 }
 
-internal sealed class ZaloPayCreateResponse
+internal sealed class ZaloPayCreateResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
-    [JsonPropertyName("return_code")]
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ReturnCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    [JsonRequired, JsonPropertyName("return_code")]
     public int ReturnCode { get; set; }
 
     [JsonPropertyName("return_message")]
     public string ReturnMessage { get; set; } = string.Empty;
 
     [JsonPropertyName("sub_return_code")]
-    public int SubReturnCode { get; set; }
+    public int? SubReturnCode { get; set; }
 
     [JsonPropertyName("sub_return_message")]
     public string? SubReturnMessage { get; set; }
@@ -35,16 +37,18 @@ internal sealed class ZaloPayCreateResponse
     public string? QrCode { get; set; }
 }
 
-internal sealed class ZaloPayQueryResponse
+internal sealed class ZaloPayQueryResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
-    [JsonPropertyName("return_code")]
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ReturnCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    [JsonRequired, JsonPropertyName("return_code")]
     public int ReturnCode { get; set; }
 
     [JsonPropertyName("return_message")]
     public string ReturnMessage { get; set; } = string.Empty;
 
     [JsonPropertyName("sub_return_code")]
-    public int SubReturnCode { get; set; }
+    public int? SubReturnCode { get; set; }
 
     [JsonPropertyName("sub_return_message")]
     public string? SubReturnMessage { get; set; }
@@ -59,22 +63,30 @@ internal sealed class ZaloPayQueryResponse
     public long ZpTransId { get; set; }
 }
 
-internal sealed class ZaloPayRefundResponse
+internal sealed class ZaloPayRefundResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
-    [JsonPropertyName("return_code")]
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ReturnCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    [JsonRequired, JsonPropertyName("return_code")]
     public int ReturnCode { get; set; }
 
     [JsonPropertyName("return_message")]
     public string ReturnMessage { get; set; } = string.Empty;
 
     [JsonPropertyName("sub_return_code")]
-    public int SubReturnCode { get; set; }
+    public int? SubReturnCode { get; set; }
 
     [JsonPropertyName("sub_return_message")]
     public string? SubReturnMessage { get; set; }
 
     [JsonPropertyName("refund_id")]
-    public long RefundId { get; set; }
+    public long? RefundId { get; set; }
+
+    [JsonPropertyName("m_refund_id")]
+    public string? MerchantRefundId { get; set; }
+
+    [JsonPropertyName("amount")]
+    public long? Amount { get; set; }
 }
 
 internal sealed class ZaloPayCallbackEnvelope

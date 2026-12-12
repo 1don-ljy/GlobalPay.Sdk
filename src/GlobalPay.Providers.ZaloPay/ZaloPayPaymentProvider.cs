@@ -11,7 +11,7 @@ namespace GlobalPay.Providers.ZaloPay;
 /// Supports CreateOrder (/v2/create), Query (/v2/query), Refund (/v2/refund),
 /// and Dual-Key (Key1 request MAC + Key2 callback MAC) HMAC-SHA256 verification.
 /// </summary>
-public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider
+public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly ZaloPayOptions _options;
@@ -204,22 +204,23 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhoo
         request.RefundAmount.EnsurePositive();
         if (request.RefundAmount.Currency != Currency.VND)
             throw new GlobalPayException("ZaloPay refunds require VND.", ProviderKey);
-        if (string.IsNullOrWhiteSpace(request.ProviderTransactionId))
-        {
-            throw new ArgumentException("ZaloPay RefundAsync requires ProviderTransactionId (zp_trans_id).", nameof(request));
-        }
+        request.ValidateFor(ProviderKey);
+        string? transaction = request.Payment == null ? request.ProviderTransactionId : request.Payment.ProviderTransactionId;
+        if (!long.TryParse(transaction, NumberStyles.None, CultureInfo.InvariantCulture, out long original) || original <= 0)
+            throw new ArgumentException("ZaloPay refunds require the confirmed zp_trans_id.", nameof(request));
 
-        long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long timestamp = _options.UtcNow().ToUnixTimeMilliseconds();
         long amount = request.RefundAmount.ToMinorUnits();
         string description = string.IsNullOrWhiteSpace(request.Reason)
             ? $"Refund for {request.MerchantOrderId}"
             : request.Reason!;
-        string mRefundId = FormatRefundId(_options.AppId, request.MerchantRefundId, timestamp);
+        string mRefundId = request.ProviderRefundRequestId ?? FormatRefundId(request.MerchantRefundId, timestamp);
+        ValidateRefundId(mRefundId, timestamp, submitting: true);
 
         string mac = ComputeRefundMac(
             _options.Key1,
             _options.AppId,
-            request.ProviderTransactionId!,
+            transaction!,
             amount,
             description,
             timestamp);
@@ -228,7 +229,7 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhoo
         {
             ["app_id"] = _options.AppId.ToString(CultureInfo.InvariantCulture),
             ["m_refund_id"] = mRefundId,
-            ["zp_trans_id"] = request.ProviderTransactionId!,
+            ["zp_trans_id"] = transaction!,
             ["amount"] = amount.ToString(CultureInfo.InvariantCulture),
             ["timestamp"] = timestamp.ToString(CultureInfo.InvariantCulture),
             ["description"] = description,
@@ -243,24 +244,95 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhoo
             ZaloPayJsonContext.Default.ZaloPayRefundResponse,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        RefundStatus status = response.ReturnCode switch
-        {
-            1 => RefundStatus.Succeeded,
-            2 => RefundStatus.Failed,
-            _ => RefundStatus.Pending
-        };
+        ValidateRefundResponse(response, mRefundId);
+        if (response.Amount is { } echoed && echoed != amount)
+            throw new PaymentProtocolException("ZaloPay refund amount mismatch.", ProviderKey);
 
+        // Acceptance is not settlement. Ambiguous or duplicate submissions must be reconciled by the original ID.
+        var status = response.ReturnCode == 2 && response.SubReturnCode is -13 or -32 or -401 or -402
+            ? RefundStatus.Failed : RefundStatus.Pending;
+        string? refundId = RefundId(response);
         return new RefundResult
         {
+            Identifiers = new RefundIdentifiers
+            {
+                ProviderKey = ProviderKey, Payment = request.Payment, MerchantRefundId = request.MerchantRefundId,
+                ProviderRefundRequestId = mRefundId, ProviderRefundId = refundId
+            },
+            RawSubStatusCode = response.SubReturnCode?.ToString(CultureInfo.InvariantCulture),
             ProviderKey = ProviderKey,
             MerchantOrderId = request.MerchantOrderId,
             MerchantRefundId = mRefundId,
-            ProviderRefundId = response.RefundId.ToString(CultureInfo.InvariantCulture),
+            ProviderRefundId = refundId ?? string.Empty,
             RefundAmount = Money.Vnd(amount),
             Status = status,
             RawStatusCode = response.ReturnCode.ToString(CultureInfo.InvariantCulture),
             StatusMessage = response.ReturnMessage
         };
+    }
+
+    /// <summary>Persist this ID before submitting. Reuse it unchanged for reconciliation, including after midnight.</summary>
+    public string GenerateRefundRequestId(string merchantRefundId)
+    {
+        var timestamp = _options.UtcNow().ToUnixTimeMilliseconds();
+        var id = FormatRefundId(merchantRefundId, timestamp);
+        ValidateRefundId(id, timestamp, submitting: true);
+        return id;
+    }
+
+    public async Task<RefundQueryResult> QueryRefundAsync(QueryRefundRequest request, CancellationToken cancellationToken = default)
+    {
+        if (request is null) throw new ArgumentNullException(nameof(request));
+        if (string.IsNullOrWhiteSpace(request.MerchantRefundId)) throw new ArgumentException("A merchant refund ID is required.");
+        long timestamp = _options.UtcNow().ToUnixTimeMilliseconds();
+        string id = request.ProviderRefundRequestId;
+        ValidateRefundId(id, timestamp, submitting: false);
+        string app = _options.AppId.ToString(CultureInfo.InvariantCulture);
+        string time = timestamp.ToString(CultureInfo.InvariantCulture);
+        var form = new Dictionary<string, string>
+        {
+            ["app_id"] = app,
+            ["m_refund_id"] = id,
+            ["timestamp"] = time,
+            ["mac"] = CryptoHelper.ComputeHmacSha256Hex(_options.Key1, $"{app}|{id}|{time}")
+        };
+        var response = await _transport.SendFormUrlEncodedAsync(ProviderKey,
+            new Uri($"{_options.GetEffectiveBaseUrl()}/v2/query_refund"), form,
+            ZaloPayJsonContext.Default.ZaloPayRefundResponse, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        ValidateRefundResponse(response, id);
+        string? refundId = RefundId(response);
+        if (refundId != null && request.ProviderRefundId != null && request.ProviderRefundId != refundId)
+            throw new PaymentProtocolException("ZaloPay returned a different refund transaction.", ProviderKey);
+        // -1 and -16 are in progress. -101, rate limits, service and request errors do not prove a failed refund.
+        var status = (response.ReturnCode, response.SubReturnCode) switch
+        {
+            (1, null or 0 or 1) => RefundStatus.Succeeded,
+            (2, -2 or -13 or -14 or -32) => RefundStatus.Failed,
+            _ => RefundStatus.Pending
+        };
+        return new RefundQueryResult
+        {
+            Identifiers = new RefundIdentifiers
+            {
+                ProviderKey = ProviderKey, MerchantRefundId = request.MerchantRefundId, ProviderRefundRequestId = id,
+                ProviderRefundId = refundId ?? request.ProviderRefundId
+            },
+            ConfirmedAmount = response.Amount is > 0 ? Money.Vnd(response.Amount.Value) : null,
+            Status = status,
+            RawStatusCode = response.ReturnCode.ToString(CultureInfo.InvariantCulture),
+            RawSubStatusCode = response.SubReturnCode?.ToString(CultureInfo.InvariantCulture),
+            StatusMessage = response.SubReturnMessage ?? response.ReturnMessage
+        };
+    }
+
+    private static string? RefundId(ZaloPayRefundResponse response) =>
+        response.RefundId is > 0 ? response.RefundId.Value.ToString(CultureInfo.InvariantCulture) : null;
+
+    private void ValidateRefundResponse(ZaloPayRefundResponse response, string id)
+    {
+        if (response.ReturnCode is < 1 or > 3 || (response.MerchantRefundId != null && response.MerchantRefundId != id))
+            throw new PaymentProtocolException("Invalid ZaloPay refund status or m_refund_id.", ProviderKey);
     }
 
     public bool CanHandleWebhook(WebhookRawContext context)
@@ -452,16 +524,30 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IWebhoo
         return $"{prefix}_{merchantOrderId}";
     }
 
-    private static string FormatRefundId(int appId, string merchantRefundId, long unixTimeMs)
-    {
-        if (merchantRefundId.Length > 7 && merchantRefundId[6] == '_')
-        {
-            return merchantRefundId;
-        }
+    private static DateTime VietnamDate(long timestamp) =>
+        DateTimeOffset.FromUnixTimeMilliseconds(timestamp).ToOffset(TimeSpan.FromHours(7)).Date;
 
-        DateTimeOffset vnTime = DateTimeOffset.FromUnixTimeMilliseconds(unixTimeMs).ToOffset(TimeSpan.FromHours(7));
-        string prefix = vnTime.ToString("yyMMdd", CultureInfo.InvariantCulture);
-        return $"{prefix}_{appId.ToString(CultureInfo.InvariantCulture)}_{merchantRefundId}";
+    private static bool HasDatePrefix(string id) =>
+        id.Length > 7 && id[6] == '_' && id.Take(6).All(c => c >= '0' && c <= '9');
+
+    private string FormatRefundId(string merchantRefundId, long timestamp)
+    {
+        if (string.IsNullOrWhiteSpace(merchantRefundId)) throw new ArgumentException("A refund ID is required.");
+        if (HasDatePrefix(merchantRefundId)) return merchantRefundId;
+        return VietnamDate(timestamp).ToString("yyMMdd", CultureInfo.InvariantCulture) + "_" +
+            _options.AppId.ToString(CultureInfo.InvariantCulture) + "_" + merchantRefundId;
+    }
+
+    private void ValidateRefundId(string id, long timestamp, bool submitting)
+    {
+        var today = VietnamDate(timestamp);
+        string app = _options.AppId.ToString(CultureInfo.InvariantCulture) + "_";
+        if (string.IsNullOrWhiteSpace(id) || id.Length > 45 || !HasDatePrefix(id) ||
+            !DateTime.TryParseExact("20" + id.Substring(0, 6), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ||
+            date > today || (submitting && date != today) ||
+            !id.Substring(7).StartsWith(app, StringComparison.Ordinal) || id.Length <= 7 + app.Length ||
+            id.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c == '|'))
+            throw new ArgumentException("Invalid ZaloPay refund ID, application or Vietnam date.", nameof(id));
     }
 }
 
