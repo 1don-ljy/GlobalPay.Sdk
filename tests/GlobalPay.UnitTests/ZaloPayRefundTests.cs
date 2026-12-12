@@ -50,6 +50,8 @@ public sealed class ZaloPayRefundTests
         Assert.Contains("amount=50000", handler.Requests[0].Body);
         Assert.Contains("zp_trans_id=99", handler.Requests[0].Body);
         Assert.Equal("/v2/query_refund", handler.Requests[1].Uri.AbsolutePath);
+        // Independently checked using Node.js HMAC-SHA256 and the fixed UTC+7 fixture.
+        Assert.Contains("mac=1545ed0afcc9ad37059a7c97de0acbc92e87a732705eed864c8994daa7a04088", handler.Requests[1].Body);
         Assert.Contains("mac=" + CryptoHelper.ComputeHmacSha256Hex("k1", $"42|{id}|{_now.ToUnixTimeMilliseconds()}"), handler.Requests[1].Body);
     }
 
