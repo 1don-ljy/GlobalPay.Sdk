@@ -1,43 +1,146 @@
+using System.Net;
+using System.Text;
 using GlobalPay;
+using GlobalPay.DependencyInjection;
+using GlobalPay.Http;
 using GlobalPay.Providers.Airwallex;
 using GlobalPay.Providers.Momo;
 using GlobalPay.Providers.ZaloPay;
+using Microsoft.Extensions.DependencyInjection;
 
-// Verify full Trimming & Native AOT compatibility across all three providers, router, and webhook sniffer
-var gateway = new PaymentGatewayBuilder()
-    .AddAirwallex(o =>
-    {
-        o.ClientId = "aot_client";
-        o.ApiKey = "aot_key";
-        o.WebhookSecret = "aot_secret";
-    })
-    .AddMomo(o =>
-    {
-        o.PartnerCode = "MOMO_AOT";
-        o.AccessKey = "aot_access";
-        o.SecretKey = "aot_secret";
-    })
-    .AddZaloPay(o =>
-    {
-        o.AppId = 2553;
-        o.Key1 = "key1_aot";
-        o.Key2 = "key2_aot";
-    })
-    .Build();
-
-var matchedKey = gateway.ResolveProviderKey(new PaymentRouteCriteria
+try
 {
-    Currency = Currency.VND,
-    CountryCode = "VN",
-    WalletBrand = "momo"
-});
+    using var client = new HttpClient(new RecordedChannel());
+    var builder = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client));
+    Configure(builder);
+    await Exercise(builder.Build());
 
-const string innerZalo = "{\"app_id\":2553,\"app_trans_id\":\"261211_AOT\",\"app_time\":1700000000000,\"app_user\":\"u\",\"amount\":50000,\"zp_trans_id\":12345,\"server_time\":1700000001000}";
-string mac = ZaloPayPaymentProvider.ComputeWebhookMac("key2_aot", innerZalo);
-string webhookJson = $"{{\"data\":\"{innerZalo.Replace("\"", "\\\"")}\",\"mac\":\"{mac}\",\"type\":1}}";
+    var services = new ServiceCollection();
+    Configure(services.AddGlobalPay());
+    services.AddHttpClient(GlobalPayServiceCollectionExtensions.HttpClientName)
+        .ConfigurePrimaryHttpMessageHandler(() => new RecordedChannel());
+    using var sp = services.BuildServiceProvider();
+    await Exercise(sp.GetRequiredService<IPaymentGateway>());
+    Console.WriteLine("PASS standalone + DI, all three channels, payments, queries, refunds, signatures, configuration pages");
+    return 0;
+}
+catch (Exception error)
+{
+    Console.Error.WriteLine(error);
+    return 1;
+}
 
-var evt = await gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(webhookJson));
-var momoMethods = await gateway.GetAvailablePaymentMethodsAsync(PaymentProviders.Momo);
-var awxSpecific = gateway.GetProvider<IAirwallexPaymentProvider>(PaymentProviders.Airwallex);
+static void Configure(IPaymentGatewayBuilder builder) => builder
+    .AddAirwallex(o => { o.ClientId = "client"; o.ApiKey = "key"; o.WebhookSecret = "secret"; o.OnBehalfOfAccountId = "acct"; })
+    .AddMomo(o => { o.PartnerCode = "p"; o.AccessKey = "a"; o.SecretKey = "s"; })
+    .AddZaloPay(o => { o.AppId = 42; o.Key1 = "k1"; o.Key2 = "k2"; o.EnableInternationalCard = true; });
 
-Console.WriteLine($"[AOT Smoke Test Passed] Registered={gateway.RegisteredKeys.Count}, Routed={matchedKey}, MomoMethods={momoMethods.Count}, AirwallexProvider={awxSpecific.ProviderKey}, SniffedWebhookProvider={evt.ProviderKey}, Amount={evt.Amount}");
+static void Check(bool pass, string step)
+{
+    if (!pass) throw new InvalidOperationException($"Smoke assertion failed at {step}");
+}
+
+static async Task Exercise(IPaymentGateway gateway)
+{
+    Check(gateway.RegisteredKeys.Count == 3, "registration");
+    Check(gateway.ResolveProviderKey(new PaymentRouteCriteria { WalletBrand = "momo" }) == PaymentProviders.Momo, "routing");
+    Check((await gateway.GetPaymentMethodsReportAsync()).IsComplete, "methods");
+    var aw = gateway.GetProvider<IAirwallexPaymentProvider>(PaymentProviders.Airwallex);
+    Check((await aw.GetAvailableBanksAsync("bank")).Single().BankName == "test", "banks");
+
+    foreach (var key in gateway.RegisteredKeys)
+    {
+        var value = key == PaymentProviders.Airwallex ? Money.Usd(50) : Money.Vnd(50000);
+        var order = await gateway.CreatePaymentAsync(key, new CreatePaymentRequest
+        {
+            MerchantOrderId = "order", Amount = value, ReturnUrl = "https://merchant.example/return",
+            PreferredMethod = key == PaymentProviders.ZaloPay ? PaymentMethodType.Card : PaymentMethodType.Any
+        });
+        Check(order.Status == PaymentStatus.RequiresAction && order.NextAction.ActionType != NextActionType.None, "action");
+        var paid = await gateway.QueryPaymentAsync(key, new QueryPaymentRequest
+        {
+            MerchantOrderId = "order", Payment = order.Identifiers, ExpectedAmount = value
+        });
+        Check(paid.Status == PaymentStatus.Succeeded && paid.Amount == value, "payment");
+        string? saved = key == PaymentProviders.ZaloPay
+            ? gateway.GetProvider<ZaloPayPaymentProvider>(key).GenerateRefundRequestId("r") : null;
+        var refund = await gateway.RefundAsync(key, new RefundRequest
+        {
+            Payment = paid.Identifiers, MerchantOrderId = "order", MerchantRefundId = "r",
+            ProviderRefundRequestId = saved, RefundAmount = value
+        });
+        if (saved != null)
+        {
+            Check(refund.Status == RefundStatus.Pending, "refund acceptance");
+            var status = await gateway.GetProvider<IRefundQueryProvider>(key).QueryRefundAsync(
+                new QueryRefundRequest { MerchantRefundId = "r", ProviderRefundRequestId = saved });
+            Check(status.Status == RefundStatus.Succeeded && status.ConfirmedAmount == null, "refund query");
+        }
+        else Check(refund.Status == RefundStatus.Succeeded, "refund");
+    }
+
+    const string momo = """
+        {"partnerCode":"p","orderId":"o","requestId":"id","amount":50000,"orderInfo":"info","orderType":"wallet",
+        "transId":77,"resultCode":0,"message":"ok","payType":"qr","responseTime":123,"extraData":"",
+        "signature":"398ecd21f290d12afbbbdee3bda60b6c166a3b04cd1dfd39adffb32538f739e5"}
+        """;
+    var m = await gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(momo));
+    Check(m.PaymentStatus == PaymentStatus.Succeeded && m.ProviderKey == PaymentProviders.Momo, "MoMo IPN");
+
+    const string data = """{"app_id":42,"app_trans_id":"261212_o","amount":50000,"zp_trans_id":77}""";
+    var mac = ZaloPayPaymentProvider.ComputeWebhookMac("k2", data);
+    var envelope = $"{{\"data\":\"{data.Replace("\"", "\\\"")}\",\"mac\":\"{mac}\",\"type\":1}}";
+    var z = await gateway.DetectAndVerifyWebhookAsync(WebhookRawContext.FromUtf8(envelope));
+    Check(z.ProviderKey == PaymentProviders.ZaloPay && z.Amount == Money.Vnd(50000), "ZaloPay callback");
+
+    const string intent = """
+        {"id":"e","name":"payment_intent.succeeded","accountId":"acct","data":{"object":{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50}}}
+        """;
+    var payment = await gateway.DetectAndVerifyWebhookAsync(Signed(intent));
+    Check(payment.PaymentStatus == PaymentStatus.Succeeded && payment.Amount == Money.Usd(50), "Airwallex payment");
+    const string settled = """
+        {"id":"rf","name":"refund.settled","accountId":"acct","data":{"object":{"id":"r","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}}}
+        """;
+    var notification = await gateway.GetProvider<IWebhookNotificationProvider>(PaymentProviders.Airwallex).VerifyNotificationAsync(Signed(settled));
+    Check(notification is RefundNotification { RefundStatus: RefundStatus.Succeeded }, "Airwallex refund");
+}
+
+static WebhookRawContext Signed(string json)
+{
+    const string time = "1702290000000";
+    return WebhookRawContext.FromUtf8(json, new Dictionary<string, string>
+    {
+        ["x-timestamp"] = time,
+        ["x-signature"] = AirwallexPaymentProvider.ComputeWebhookSignature("secret", time, Encoding.UTF8.GetBytes(json))
+    });
+}
+
+internal sealed class RecordedChannel : HttpMessageHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        var body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(token);
+        var path = request.RequestUri!.AbsolutePath;
+        if (path.StartsWith("/api/v1/pa/", StringComparison.Ordinal) && request.Headers.GetValues("x-on-behalf-of").Single() != "acct")
+            throw new InvalidOperationException("Missing account binding.");
+
+        string json = path switch
+        {
+            "/api/v1/authentication/login" => """{"token":"bearer"}""",
+            "/api/v1/pa/config/payment_method_types" => """{"has_more":false,"items":[{"name":"card"}]}""",
+            "/api/v1/pa/config/banks" => """{"has_more":false,"items":[{"bank_name":"test"}]}""",
+            "/api/v1/pa/payment_intents/create" => """{"id":"pi","merchant_order_id":"order","status":"REQUIRES_PAYMENT_METHOD","client_secret":"sdk","currency":"USD","amount":50}""",
+            "/api/v1/pa/payment_intents/pi" => """{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50}""",
+            "/api/v1/pa/refunds/create" => """{"id":"rf","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}""",
+            "/v2/gateway/api/create" => """{"resultCode":0,"orderId":"order","requestId":"order","amount":50000,"payUrl":"https://pay"}""",
+            "/v2/gateway/api/query" => """{"resultCode":0,"orderId":"order","transId":77,"amount":50000}""",
+            "/v2/gateway/api/refund" => """{"resultCode":0,"orderId":"r","requestId":"r","transId":88,"amount":50000}""",
+            "/v2/create" when body.Contains("international_card") => """{"return_code":1,"order_url":"https://pay","zp_trans_token":"token"}""",
+            "/v2/query" => """{"return_code":1,"zp_trans_id":777,"amount":50000}""",
+            "/v2/refund" => """{"return_code":1,"refund_id":888}""",
+            "/v2/query_refund" => """{"return_code":1}""",
+            _ => throw new InvalidOperationException($"Unexpected channel request {path}")
+        };
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+    }
+}
