@@ -72,7 +72,9 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         if (request is null) throw new ArgumentNullException(nameof(request));
         request.Amount.EnsurePositive();
 
-        string requestId = request.ResolveRequestId() ?? Guid.NewGuid().ToString("D");
+        string requestId = request.ResolveRequestId() ?? (request.Binding == null
+            ? Guid.NewGuid().ToString("D")
+            : throw new ArgumentException("Reserve an Airwallex request ID before gateway submission.", nameof(request)));
         if (request.ProviderOrderId != null) throw new ArgumentException("Airwallex assigns the intent ID.");
         string? selection = ResolveCheckoutMethod(request);
         string? account = ResolveAccount(request.ProviderOptions, null);

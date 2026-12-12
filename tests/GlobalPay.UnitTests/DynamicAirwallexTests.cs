@@ -44,6 +44,19 @@ public sealed class DynamicAirwallexTests
     };
 
     [Fact]
+    public async Task GatewayRequiresAStableRequestIdBeforeCallingAirwallex()
+    {
+        var binding = Binding("hk");
+        var handler = Handler();
+        using var http = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(http))
+            .AddAirwallex(binding, Options(binding, 1)).Build();
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            gateway.CreatePaymentAsync(binding, Order with { ProviderRequestId = null }));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async Task MixedGatewayUsesOneFactoryAndIsolatesAuthenticationAcrossMerchantsAndRotations()
     {
         var hk = Binding("hk");

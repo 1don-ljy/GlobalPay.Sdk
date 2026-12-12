@@ -115,6 +115,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         var awxResult = await gateway.CreatePaymentAsync(await gateway.BindingAsync(PaymentProviders.Airwallex), new CreatePaymentRequest
         {
             MerchantOrderId = "ORD_AWX_1",
+            ProviderRequestId = "e0fc8fd3-764a-49ce-ac3f-3a6fced4a1c0",
             Amount = Money.Usd(49.90m),
             Description = "Global SaaS Pro Plan"
         });
