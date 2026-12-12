@@ -137,6 +137,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         var momoResult = await gateway.CreatePaymentAsync(PaymentProviders.Momo, new CreatePaymentRequest
         {
             MerchantOrderId = "ORD_MOMO_1",
+            IdempotencyKey = "REQ_MOMO_1",
             Amount = Money.Vnd(150_000),
             PreferredMethod = PaymentMethodType.QrCode
         });

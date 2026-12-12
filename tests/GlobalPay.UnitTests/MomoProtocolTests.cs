@@ -1,0 +1,123 @@
+using System.Text.Json;
+using GlobalPay.Http;
+using GlobalPay.Providers.Momo;
+using Xunit;
+
+namespace GlobalPay.UnitTests;
+
+public sealed class MomoProtocolTests
+{
+    private static MomoPaymentProvider Create(HttpClient client) => new(new DefaultPaymentHttpTransport(client),
+        new MomoOptions { PartnerCode = "p", AccessKey = "a", SecretKey = "s" });
+    private static readonly CreatePaymentRequest Order = new() { MerchantOrderId = "o", Amount = Money.Vnd(50000) };
+    private static readonly RefundRequest Refund = new()
+    {
+        MerchantOrderId = "o", MerchantRefundId = "r", ProviderTransactionId = "777", RefundAmount = Money.Vnd(50000)
+    };
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"message\":\"ok\"}")]
+    [InlineData("{\"resultCode\":\"0\"}")]
+    [InlineData("{\"resultCode\":null}")]
+    [InlineData("{\"resultCode\":0}")]
+    [InlineData("{\"resultCode\":0,\"orderId\":\"o\",\"requestId\":\"o\",\"amount\":50000}")]
+    [InlineData("{\"resultCode\":0,\"orderId\":\"x\",\"requestId\":\"bad\",\"amount\":50000,\"transId\":5,\"payUrl\":\"url\"}")]
+    [InlineData("{\"resultCode\":0,\"orderId\":\"o\",\"amount\":50001,\"transId\":5}")]
+    [InlineData("{\"resultCode\":0,\"orderId\":\"r\",\"requestId\":\"r\",\"amount\":50001,\"transId\":5}")]
+    public async Task MissingOrMismatchedSuccessIsNeverConfirmed(string json)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(json));
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.CreatePaymentAsync(Order));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.QueryPaymentAsync(
+            new QueryPaymentRequest { MerchantOrderId = "o", ExpectedAmount = Order.Amount }));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.RefundAsync(Refund));
+        Assert.Equal(3, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task NumericCreateIdCannotBecomeARefundTransactionInNewContract()
+    {
+        var handler = new RecordedHttpMessageHandler((req, json, _) =>
+        {
+            using var doc = JsonDocument.Parse(json);
+            var body = doc.RootElement;
+            string id = body.GetProperty("requestId").GetString()!;
+            string order = body.GetProperty("orderId").GetString()!;
+            long amount = body.TryGetProperty("amount", out var v) ? v.GetInt64() : 50000;
+            if (order == "r") Assert.Equal(777, body.GetProperty("transId").GetInt64());
+            else Assert.Equal("o", order);
+            string extra = req.RequestUri!.AbsolutePath.EndsWith("/create", StringComparison.Ordinal)
+                ? "\"payUrl\":\"https://pay.example\"" : "\"transId\":777";
+            return RecordedHttpMessageHandler.JsonResponse(
+                $$"""{"partnerCode":"p","orderId":"{{order}}","requestId":"{{id}}","amount":{{amount}},"resultCode":0,{{extra}}}""");
+        });
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        var created = await provider.CreatePaymentAsync(Order with { IdempotencyKey = "123" });
+        Assert.Equal(PaymentStatus.RequiresAction, created.Status);
+        Assert.Equal("123", created.ProviderTransactionId);
+        Assert.Null(created.Identifiers!.ProviderTransactionId);
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.RefundAsync(Refund with
+        {
+            Payment = created.Identifiers, ProviderTransactionId = created.ProviderTransactionId
+        }));
+        var paid = await provider.QueryPaymentAsync(new QueryPaymentRequest
+        {
+            MerchantOrderId = "o", Payment = created.Identifiers, ExpectedAmount = Order.Amount
+        });
+        Assert.Equal(PaymentStatus.Succeeded, paid.Status);
+        Assert.Equal("777", paid.Identifiers!.ProviderTransactionId);
+        var partial = await provider.RefundAsync(Refund with { Payment = paid.Identifiers, RefundAmount = Money.Vnd(10000) });
+        Assert.Equal(RefundStatus.Succeeded, partial.Status);
+        Assert.Equal(Money.Vnd(10000), partial.RefundAmount);
+        Assert.Equal(RefundStatus.Succeeded, (await provider.RefundAsync(Refund)).Status);
+        Assert.Equal(4, handler.Requests.Count);
+        Assert.Contains("\"amount\":50000", handler.Requests[0].Body);
+        Assert.Contains("\"amount\":10000", handler.Requests[2].Body);
+        Assert.Contains("\"amount\":50000", handler.Requests[3].Body);
+    }
+
+    [Theory]
+    [InlineData(1001, PaymentStatus.Failed, RefundStatus.Failed)]
+    [InlineData(7002, PaymentStatus.Pending, RefundStatus.Pending)]
+    [InlineData(9000, PaymentStatus.Authorized, RefundStatus.Pending)]
+    public async Task ExplicitBusinessResultsArePreserved(int code, PaymentStatus payment, RefundStatus refund)
+    {
+        using var client = new HttpClient(new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            code == 9000 ? """{"resultCode":9000,"orderId":"o","amount":50000,"transId":777}""" : $$"""{"resultCode":{{code}}}""")));
+        var provider = Create(client);
+        var result = await provider.QueryPaymentAsync(new QueryPaymentRequest { MerchantOrderId = "o" });
+        Assert.Equal(payment, result.Status);
+        Assert.Equal(code.ToString(), result.RawStatusCode);
+        if (code != 9000) Assert.Equal(refund, (await provider.RefundAsync(Refund)).Status);
+    }
+
+    internal static WebhookRawContext Ipn(int code, string partner = "p")
+    {
+        string sig = MomoPaymentProvider.ComputeIpnSignature("a", "s", 50000, "", "ok", "o", "info", "wallet", partner, "qr", "id", 123, code, 77);
+        return WebhookRawContext.FromUtf8($$"""
+            {"partnerCode":"{{partner}}","orderId":"o","requestId":"id","amount":50000,"orderInfo":"info","orderType":"wallet",
+            "transId":77,"resultCode":{{code}},"message":"ok","payType":"qr","responseTime":123,"extraData":"","signature":"{{sig}}"}
+            """);
+    }
+
+    [Fact]
+    public async Task SignedStatusChangesAreDistinctAndBoundToPartner()
+    {
+        using var client = new HttpClient();
+        var provider = Create(client);
+        var ids = new HashSet<string>();
+        foreach (int code in new[] { 1000, 7000, 9000, 0 })
+        {
+            var evt = await provider.VerifyAndParseWebhookAsync(Ipn(code));
+            Assert.True(ids.Add(evt.EventId));
+            Assert.Equal("momo.payment." + evt.PaymentStatus.ToString().ToLowerInvariant(), evt.EventType);
+        }
+        await Assert.ThrowsAsync<WebhookSignatureException>(() => provider.VerifyAndParseWebhookAsync(Ipn(0, "other")));
+        await Assert.ThrowsAsync<WebhookSignatureException>(() => provider.VerifyAndParseWebhookAsync(
+            WebhookRawContext.FromUtf8(Ipn(0).GetBodyAsUtf8String().Replace("\"resultCode\":0,", ""))));
+    }
+}

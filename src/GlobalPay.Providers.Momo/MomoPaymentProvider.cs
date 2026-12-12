@@ -56,9 +56,9 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         }
 
         var momoExt = request.ProviderOptions as MomoPaymentOptions;
-        string requestId = string.IsNullOrWhiteSpace(request.IdempotencyKey)
-            ? request.MerchantOrderId
-            : request.IdempotencyKey!;
+        string orderId = request.ProviderOrderId ?? request.PaymentAttemptId ?? request.MerchantOrderId;
+        string requestId = request.ResolveRequestId() ?? orderId;
+        if (string.IsNullOrWhiteSpace(orderId)) throw new ArgumentException("MoMo orderId is required.");
 
         string redirectUrl = !string.IsNullOrWhiteSpace(request.ReturnUrl)
             ? request.ReturnUrl!
@@ -81,7 +81,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             amount,
             extraData,
             ipnUrl,
-            request.MerchantOrderId,
+            orderId,
             orderInfo,
             _options.PartnerCode,
             redirectUrl,
@@ -93,7 +93,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             PartnerCode = _options.PartnerCode,
             RequestId = requestId,
             Amount = amount,
-            OrderId = request.MerchantOrderId,
+            OrderId = orderId,
             OrderInfo = orderInfo,
             RedirectUrl = redirectUrl,
             IpnUrl = ipnUrl,
@@ -114,27 +114,38 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             MomoJsonContext.Default.MomoCreatePaymentResponse,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        PaymentStatus status = response.ResultCode == 0
-            ? PaymentStatus.RequiresAction
-            : PaymentStatus.Failed;
+        ValidateEcho(response.PartnerCode, response.OrderId, orderId, response.RequestId, requestId);
+        var status = response.ResultCode == 0 ? PaymentStatus.RequiresAction : MapResultCodeToStatus(response.ResultCode);
+        var nextAction = PaymentNextAction.None;
+        if (response.ResultCode == 0)
+        {
+            if (response.OrderId != orderId || response.RequestId != requestId || response.Amount != amount)
+                throw new PaymentProtocolException("MoMo create response does not match the request.", ProviderKey);
 
-        var nextAction = response.ResultCode == 0
-            ? new PaymentNextAction
+            bool qr = request.PreferredMethod == PaymentMethodType.QrCode;
+            bool canRedirect = !string.IsNullOrWhiteSpace(response.PayUrl);
+            bool canOpenApp = !string.IsNullOrWhiteSpace(response.Deeplink);
+            if (qr ? string.IsNullOrWhiteSpace(response.QrCodeUrl) :
+                !canRedirect && (!canOpenApp || request.PreferredMethod is PaymentMethodType.Card or PaymentMethodType.RedirectGateway))
+                throw new PaymentProtocolException("MoMo create response has no usable payment action.", ProviderKey);
+
+            nextAction = new PaymentNextAction
             {
-                ActionType = request.PreferredMethod == PaymentMethodType.QrCode && !string.IsNullOrWhiteSpace(response.QrCodeUrl)
-                    ? NextActionType.QrCode
-                    : NextActionType.RedirectUrl,
-                RedirectUrl = response.PayUrl,
-                QrCodeContent = response.QrCodeUrl,
-                DeepLinkUrl = response.Deeplink
-            }
-            : PaymentNextAction.None;
+                ActionType = qr ? NextActionType.QrCode : canRedirect ? NextActionType.RedirectUrl : NextActionType.DeepLink,
+                RedirectUrl = response.PayUrl, QrCodeContent = response.QrCodeUrl, DeepLinkUrl = response.Deeplink
+            };
+        }
 
         return new PaymentResult
         {
             ProviderKey = ProviderKey,
-            MerchantOrderId = string.IsNullOrWhiteSpace(response.OrderId) ? request.MerchantOrderId : response.OrderId,
-            ProviderTransactionId = response.RequestId,
+            MerchantOrderId = orderId,
+            ProviderTransactionId = requestId,
+            Identifiers = new PaymentIdentifiers
+            {
+                ProviderKey = ProviderKey, MerchantOrderId = orderId, PaymentAttemptId = request.PaymentAttemptId,
+                ProviderOrderId = orderId, ProviderRequestId = requestId
+            },
             Status = status,
             Amount = Money.Vnd(amount),
             NextAction = nextAction,
@@ -149,11 +160,13 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
 
+        string orderId = request.ResolveOrderId(ProviderKey) ?? request.MerchantOrderId;
+        if (string.IsNullOrWhiteSpace(orderId)) throw new ArgumentException("MoMo orderId is required.");
         string requestId = Guid.NewGuid().ToString("N");
         string signature = ComputeQuerySignature(
             _options.AccessKey,
             _options.SecretKey,
-            request.MerchantOrderId,
+            orderId,
             _options.PartnerCode,
             requestId);
 
@@ -176,12 +189,27 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             MomoJsonContext.Default.MomoQueryResponse,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
+        ValidateEcho(response.PartnerCode, response.OrderId, orderId, response.RequestId, requestId);
+        var status = MapResultCodeToStatus(response.ResultCode);
+        string? transaction = response.TransId > 0 ? response.TransId.ToString(CultureInfo.InvariantCulture) : null;
+        if ((status is PaymentStatus.Succeeded or PaymentStatus.Authorized &&
+             (response.OrderId != orderId || transaction == null || response.Amount <= 0)) ||
+            (transaction != null && request.Payment?.ProviderTransactionId is { } expectedId && expectedId != transaction) ||
+            (response.Amount > 0 && request.ExpectedAmount is { } expected && Money.Vnd(response.Amount) != expected))
+            throw new PaymentProtocolException("MoMo query returned an incomplete or mismatched transaction.", ProviderKey);
+
         return new PaymentResult
         {
             ProviderKey = ProviderKey,
-            MerchantOrderId = response.OrderId,
+            MerchantOrderId = orderId,
             ProviderTransactionId = response.TransId.ToString(CultureInfo.InvariantCulture),
-            Status = MapResultCodeToStatus(response.ResultCode),
+            Identifiers = new PaymentIdentifiers
+            {
+                ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId, PaymentAttemptId = request.Payment?.PaymentAttemptId,
+                ProviderOrderId = orderId, ProviderRequestId = request.Payment?.ProviderRequestId,
+                ProviderTransactionId = status == PaymentStatus.Succeeded ? transaction : null
+            },
+            Status = status,
             Amount = Money.Vnd(response.Amount),
             RawStatusCode = response.ResultCode.ToString(CultureInfo.InvariantCulture),
             StatusMessage = response.Message
@@ -196,15 +224,15 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         request.RefundAmount.EnsurePositive();
         if (request.RefundAmount.Currency != Currency.VND)
             throw new GlobalPayException("Momo refunds require VND.", ProviderKey);
-        if (string.IsNullOrWhiteSpace(request.ProviderTransactionId) ||
-            !long.TryParse(request.ProviderTransactionId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long transId))
+        request.ValidateFor(ProviderKey);
+        string? original = request.Payment == null ? request.ProviderTransactionId : request.Payment.ProviderTransactionId;
+        if (request.MerchantRefundId == (request.Payment?.ProviderOrderId ?? request.MerchantOrderId) ||
+            !long.TryParse(original, NumberStyles.None, CultureInfo.InvariantCulture, out long transId) || transId <= 0)
         {
             throw new ArgumentException("MoMo RefundAsync requires a numeric ProviderTransactionId (transId).", nameof(request));
         }
 
-        string requestId = string.IsNullOrWhiteSpace(request.IdempotencyKey)
-            ? request.MerchantRefundId
-            : request.IdempotencyKey!;
+        string requestId = request.ProviderRefundRequestId ?? request.IdempotencyKey ?? request.MerchantRefundId;
         long amount = ValidateAmount(request.RefundAmount, _options.DefaultRequestType);
         string description = request.Reason ?? string.Empty;
 
@@ -240,17 +268,41 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             MomoJsonContext.Default.MomoRefundResponse,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
+        ValidateEcho(response.PartnerCode, response.OrderId, request.MerchantRefundId, response.RequestId, requestId);
+        if (response.ResultCode == 0 && (response.OrderId != request.MerchantRefundId || response.RequestId != requestId ||
+            response.TransId <= 0 || response.Amount != amount))
+            throw new PaymentProtocolException("MoMo refund does not match the request or has no transaction.", ProviderKey);
+
         return new RefundResult
         {
+            Identifiers = new RefundIdentifiers
+            {
+                ProviderKey = ProviderKey, Payment = request.Payment, MerchantRefundId = request.MerchantRefundId,
+                ProviderRefundRequestId = requestId,
+                ProviderRefundId = response.TransId > 0 ? response.TransId.ToString(CultureInfo.InvariantCulture) : null
+            },
             ProviderKey = ProviderKey,
             MerchantOrderId = request.MerchantOrderId,
             MerchantRefundId = request.MerchantRefundId,
             ProviderRefundId = response.TransId.ToString(CultureInfo.InvariantCulture),
-            RefundAmount = Money.Vnd(response.Amount),
-            Status = response.ResultCode == 0 ? RefundStatus.Succeeded : RefundStatus.Failed,
+            RefundAmount = request.RefundAmount,
+            Status = response.ResultCode switch
+            {
+                0 => RefundStatus.Succeeded,
+                1000 or 7000 or 7002 or 9000 => RefundStatus.Pending,
+                _ => RefundStatus.Failed
+            },
             RawStatusCode = response.ResultCode.ToString(CultureInfo.InvariantCulture),
             StatusMessage = response.Message
         };
+    }
+
+    private void ValidateEcho(string partner, string order, string expectedOrder, string request, string expectedRequest)
+    {
+        if ((!string.IsNullOrEmpty(partner) && partner != _options.PartnerCode) ||
+            (!string.IsNullOrEmpty(order) && order != expectedOrder) ||
+            (!string.IsNullOrEmpty(request) && request != expectedRequest))
+            throw new PaymentProtocolException("MoMo returned a different partner, order or request ID.", ProviderKey);
     }
 
     private static long ValidateAmount(Money value, string requestType)
@@ -333,8 +385,10 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
     {
         if (context is null) throw new ArgumentNullException(nameof(context));
 
-        string json = context.GetBodyAsUtf8String();
-        MomoIpnPayload? ipn = JsonSerializer.Deserialize(json, MomoJsonContext.Default.MomoIpnPayload);
+        cancellationToken.ThrowIfCancellationRequested();
+        MomoIpnPayload? ipn;
+        try { ipn = JsonSerializer.Deserialize(context.RawBody.Span, MomoJsonContext.Default.MomoIpnPayload); }
+        catch (JsonException) { throw new WebhookSignatureException("Invalid or incomplete MoMo IPN.", ProviderKey); }
         if (ipn is null || string.IsNullOrWhiteSpace(ipn.Signature))
         {
             throw new WebhookSignatureException("Invalid MoMo IPN JSON payload or missing signature.", ProviderKey);
@@ -361,14 +415,28 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             throw new WebhookSignatureException("MoMo IPN HMAC-SHA256 signature verification failed.", ProviderKey);
         }
 
+        if (ipn.PartnerCode != _options.PartnerCode)
+            throw new WebhookSignatureException("MoMo partner mismatch.", ProviderKey);
+        var status = MapResultCodeToStatus(ipn.ResultCode);
+        if (string.IsNullOrWhiteSpace(ipn.OrderId) || string.IsNullOrWhiteSpace(ipn.RequestId) ||
+            ipn.Amount <= 0 || ipn.ResponseTime <= 0 ||
+            (status is PaymentStatus.Succeeded or PaymentStatus.Authorized && ipn.TransId <= 0))
+            throw new PaymentProtocolException("MoMo IPN has no verifiable order or transaction.", ProviderKey);
+
         return Task.FromResult(new WebhookEvent
         {
             ProviderKey = ProviderKey,
-            EventId = ipn.RequestId,
-            EventType = ipn.ResultCode == 0 ? "momo.payment.succeeded" : "momo.payment.failed",
+            EventId = ipn.RequestId + ":" + ipn.ResultCode.ToString(CultureInfo.InvariantCulture),
+            EventType = "momo.payment." + status.ToString().ToLowerInvariant(),
+            RawStatusCode = ipn.ResultCode.ToString(CultureInfo.InvariantCulture),
+            Identifiers = new PaymentIdentifiers
+            {
+                ProviderKey = ProviderKey, ProviderOrderId = ipn.OrderId, ProviderRequestId = ipn.RequestId,
+                ProviderTransactionId = status == PaymentStatus.Succeeded ? ipn.TransId.ToString(CultureInfo.InvariantCulture) : null
+            },
             MerchantOrderId = ipn.OrderId,
             ProviderTransactionId = ipn.TransId.ToString(CultureInfo.InvariantCulture),
-            PaymentStatus = MapResultCodeToStatus(ipn.ResultCode),
+            PaymentStatus = status,
             Amount = Money.Vnd(ipn.Amount),
             RawMessage = ipn.Message,
             RecommendedAckBody = string.Empty,
@@ -473,7 +541,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         0 => PaymentStatus.Succeeded,
         9000 => PaymentStatus.Authorized,
         1000 or 7000 or 7002 => PaymentStatus.Pending,
-        1006 => PaymentStatus.Cancelled,
+        1003 or 1006 => PaymentStatus.Cancelled,
         1005 => PaymentStatus.Expired,
         _ => PaymentStatus.Failed
     };

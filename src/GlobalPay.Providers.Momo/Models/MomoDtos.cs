@@ -41,8 +41,10 @@ internal sealed class MomoCreatePaymentRequest
     public string Signature { get; set; } = string.Empty;
 }
 
-internal sealed class MomoCreatePaymentResponse
+internal sealed class MomoCreatePaymentResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ResultCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
     [JsonPropertyName("partnerCode")]
     public string PartnerCode { get; set; } = string.Empty;
 
@@ -61,7 +63,7 @@ internal sealed class MomoCreatePaymentResponse
     [JsonPropertyName("message")]
     public string Message { get; set; } = string.Empty;
 
-    [JsonPropertyName("resultCode")]
+    [JsonRequired, JsonPropertyName("resultCode")]
     public int ResultCode { get; set; }
 
     [JsonPropertyName("payUrl")]
@@ -92,8 +94,10 @@ internal sealed class MomoQueryRequest
     public string Signature { get; set; } = string.Empty;
 }
 
-internal sealed class MomoQueryResponse
+internal sealed class MomoQueryResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ResultCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
     [JsonPropertyName("partnerCode")]
     public string PartnerCode { get; set; } = string.Empty;
 
@@ -115,7 +119,7 @@ internal sealed class MomoQueryResponse
     [JsonPropertyName("payType")]
     public string? PayType { get; set; }
 
-    [JsonPropertyName("resultCode")]
+    [JsonRequired, JsonPropertyName("resultCode")]
     public int ResultCode { get; set; }
 
     [JsonPropertyName("message")]
@@ -152,8 +156,10 @@ internal sealed class MomoRefundRequest
     public string Signature { get; set; } = string.Empty;
 }
 
-internal sealed class MomoRefundResponse
+internal sealed class MomoRefundResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ResultCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
     [JsonPropertyName("partnerCode")]
     public string PartnerCode { get; set; } = string.Empty;
 
@@ -169,7 +175,7 @@ internal sealed class MomoRefundResponse
     [JsonPropertyName("transId")]
     public long TransId { get; set; }
 
-    [JsonPropertyName("resultCode")]
+    [JsonRequired, JsonPropertyName("resultCode")]
     public int ResultCode { get; set; }
 
     [JsonPropertyName("message")]
@@ -181,43 +187,43 @@ internal sealed class MomoRefundResponse
 
 internal sealed class MomoIpnPayload
 {
-    [JsonPropertyName("partnerCode")]
+    [JsonRequired, JsonPropertyName("partnerCode")]
     public string PartnerCode { get; set; } = string.Empty;
 
-    [JsonPropertyName("orderId")]
+    [JsonRequired, JsonPropertyName("orderId")]
     public string OrderId { get; set; } = string.Empty;
 
-    [JsonPropertyName("requestId")]
+    [JsonRequired, JsonPropertyName("requestId")]
     public string RequestId { get; set; } = string.Empty;
 
-    [JsonPropertyName("amount")]
+    [JsonRequired, JsonPropertyName("amount")]
     public long Amount { get; set; }
 
-    [JsonPropertyName("orderInfo")]
+    [JsonRequired, JsonPropertyName("orderInfo")]
     public string OrderInfo { get; set; } = string.Empty;
 
-    [JsonPropertyName("orderType")]
+    [JsonRequired, JsonPropertyName("orderType")]
     public string OrderType { get; set; } = string.Empty;
 
-    [JsonPropertyName("transId")]
+    [JsonRequired, JsonPropertyName("transId")]
     public long TransId { get; set; }
 
-    [JsonPropertyName("resultCode")]
+    [JsonRequired, JsonPropertyName("resultCode")]
     public int ResultCode { get; set; }
 
-    [JsonPropertyName("message")]
+    [JsonRequired, JsonPropertyName("message")]
     public string Message { get; set; } = string.Empty;
 
-    [JsonPropertyName("payType")]
+    [JsonRequired, JsonPropertyName("payType")]
     public string PayType { get; set; } = string.Empty;
 
-    [JsonPropertyName("responseTime")]
+    [JsonRequired, JsonPropertyName("responseTime")]
     public long ResponseTime { get; set; }
 
-    [JsonPropertyName("extraData")]
+    [JsonRequired, JsonPropertyName("extraData")]
     public string ExtraData { get; set; } = string.Empty;
 
-    [JsonPropertyName("signature")]
+    [JsonRequired, JsonPropertyName("signature")]
     public string Signature { get; set; } = string.Empty;
 }
 
