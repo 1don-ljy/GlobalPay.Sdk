@@ -9,6 +9,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../../samples/Host/*.cs" Link="Host/%(Filename)%(Extension)" />
+    <PackageReference Include="Microsoft.Data.Sqlite" PrivateAssets="all" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio">
