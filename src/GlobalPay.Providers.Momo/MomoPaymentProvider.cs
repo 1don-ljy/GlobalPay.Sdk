@@ -34,12 +34,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             Priority = _options.Priority,
             SupportedCountries = new[] { "VN" },
             SupportedCurrencies = new[] { Currency.VND },
-            SupportedMethods = new[]
-            {
-                PaymentMethodType.Wallet,
-                PaymentMethodType.QrCode,
-                PaymentMethodType.RedirectGateway
-            },
+            Methods = BuildMethods(),
             SupportedWalletBrands = new[] { "momo" }
         };
     }
@@ -57,7 +52,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
                 ProviderKey);
         }
 
-        var momoExt = request.ProviderOptions as MomoPaymentOptions;
+        var momoExt = GetOptions(request.ProviderOptions);
         string orderId = request.ProviderOrderId ?? request.PaymentAttemptId ?? request.MerchantOrderId;
         string requestId = request.ResolveRequestId() ?? orderId;
         if (string.IsNullOrWhiteSpace(orderId)) throw new ArgumentException("MoMo orderId is required.");
@@ -68,9 +63,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         string ipnUrl = !string.IsNullOrWhiteSpace(request.NotifyUrl)
             ? request.NotifyUrl!
             : _options.DefaultIpnUrl;
-        string requestType = !string.IsNullOrWhiteSpace(momoExt?.RequestType)
-            ? momoExt!.RequestType!
-            : _options.DefaultRequestType;
+        string requestType = SelectRequestType(request, momoExt);
         string extraData = momoExt?.ExtraData ?? string.Empty;
         string orderInfo = string.IsNullOrWhiteSpace(request.Description)
             ? $"Payment for order {request.MerchantOrderId}"
@@ -146,7 +139,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             Identifiers = new PaymentIdentifiers
             {
                 ProviderKey = ProviderKey, MerchantOrderId = orderId, PaymentAttemptId = request.PaymentAttemptId,
-                ProviderOrderId = orderId, ProviderRequestId = requestId
+                ProviderOrderId = orderId, ProviderRequestId = requestId, PaymentMethodCode = requestType
             },
             Status = status,
             Amount = Money.Vnd(amount),
@@ -209,6 +202,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             {
                 ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId, PaymentAttemptId = request.Payment?.PaymentAttemptId,
                 ProviderOrderId = orderId, ProviderRequestId = request.Payment?.ProviderRequestId,
+                PaymentMethodCode = request.Payment?.PaymentMethodCode,
                 ProviderTransactionId = status == PaymentStatus.Succeeded ? transaction : null
             },
             Status = status,
@@ -235,7 +229,11 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         }
 
         string requestId = request.ProviderRefundRequestId ?? request.IdempotencyKey ?? request.MerchantRefundId;
-        long amount = ValidateAmount(request.RefundAmount, _options.DefaultRequestType);
+        var requested = GetOptions(request.ProviderOptions)?.RequestType;
+        if (requested != null && request.Payment?.PaymentMethodCode is { } saved && saved != requested)
+            throw new ArgumentException("Refund product differs from the original payment.");
+        var product = request.Payment?.PaymentMethodCode ?? requested ?? _options.DefaultRequestType;
+        long amount = ValidateAmount(request.RefundAmount, product);
         string description = request.Reason ?? string.Empty;
 
         string signature = ComputeRefundSignature(
@@ -307,10 +305,26 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             throw new PaymentProtocolException("MoMo returned a different partner, order or request ID.", ProviderKey);
     }
 
+    private static MomoPaymentOptions? GetOptions(IProviderPaymentOptions? options) =>
+        options == null ? null : options as MomoPaymentOptions ?? throw new ArgumentException("Expected MoMo options.");
+
+    private string SelectRequestType(CreatePaymentRequest request, MomoPaymentOptions? options)
+    {
+        if (options?.RequestType != null && request.PaymentMethodCode != null && options.RequestType != request.PaymentMethodCode)
+            throw new ArgumentException("Conflicting MoMo products.");
+        string? code = options?.RequestType ?? request.PaymentMethodCode;
+        if (code == null && request.PreferredMethod == PaymentMethodType.Any) code = _options.DefaultRequestType;
+        var methods = Descriptor.Methods.Where(m =>
+            (code == null || m.MethodCode == code) && m.SupportsAmount(request.Amount) &&
+            (request.PreferredMethod == PaymentMethodType.Any || m.Category == request.PreferredMethod));
+        var selected = methods.OrderByDescending(m => m.MethodCode == _options.DefaultRequestType).FirstOrDefault();
+        return selected?.MethodCode ?? throw new ArgumentException("MoMo product is disabled, conflicting or outside its limits.");
+    }
+
     private static long ValidateAmount(Money value, string requestType)
     {
         long amount = value.ToMinorUnits();
-        long minimum = requestType is "payWithATM" or "payWithCC" ? 10_000 : 1_000;
+        long minimum = requestType == "payWithATM" ? 10_000 : 1_000;
         if (amount < minimum || amount > 50_000_000)
             throw new ArgumentOutOfRangeException(nameof(value), $"Expected {minimum} to 50000000 VND.");
         return amount;
@@ -333,52 +347,32 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         AvailablePaymentMethodsQuery? query = null,
         CancellationToken cancellationToken = default)
     {
-        if (query?.TransactionCurrency is not null && query.TransactionCurrency.Value != Currency.VND)
-        {
-            return Task.FromResult<IReadOnlyList<AvailablePaymentMethod>>(Array.Empty<AvailablePaymentMethod>());
-        }
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(Descriptor.FilterMethods(query));
+    }
 
-        if (!string.IsNullOrWhiteSpace(query?.CountryCode) &&
-            !string.Equals(query!.CountryCode, "VN", StringComparison.OrdinalIgnoreCase))
-        {
-            return Task.FromResult<IReadOnlyList<AvailablePaymentMethod>>(Array.Empty<AvailablePaymentMethod>());
-        }
+    private IReadOnlyList<AvailablePaymentMethod> BuildMethods()
+    {
+        var methods = new List<AvailablePaymentMethod>();
+        void Add(string code, string title, PaymentMethodType type, params string[] flows) =>
+            methods.Add(new AvailablePaymentMethod
+            {
+                ProviderKey = ProviderKey, MethodCode = code, DisplayName = title, Category = type,
+                Flows = Array.AsReadOnly(flows), SupportedCurrencies = Array.AsReadOnly(new[] { Currency.VND }),
+                SupportedCountries = Array.AsReadOnly(new[] { "VN" }),
+                MinimumAmount = code == "payWithATM" ? 10_000 : 1_000, MaximumAmount = 50_000_000
+            });
 
-        IReadOnlyList<AvailablePaymentMethod> methods = new[]
-        {
-            new AvailablePaymentMethod
-            {
-                ProviderKey = ProviderKey,
-                MethodCode = "captureWallet",
-                DisplayName = "MoMo E-Wallet / VietQR",
-                Category = PaymentMethodType.Wallet,
-                Flows = new[] { "redirect", "qrcode", "deeplink" },
-                SupportedCurrencies = new[] { Currency.VND },
-                SupportedCountries = new[] { "VN" }
-            },
-            new AvailablePaymentMethod
-            {
-                ProviderKey = ProviderKey,
-                MethodCode = "payWithATM",
-                DisplayName = "MoMo Domestic ATM / NAPAS Card",
-                Category = PaymentMethodType.BankTransfer,
-                Flows = new[] { "redirect" },
-                SupportedCurrencies = new[] { Currency.VND },
-                SupportedCountries = new[] { "VN" }
-            },
-            new AvailablePaymentMethod
-            {
-                ProviderKey = ProviderKey,
-                MethodCode = "payWithCC",
-                DisplayName = "MoMo International Credit Card",
-                Category = PaymentMethodType.Card,
-                Flows = new[] { "redirect" },
-                SupportedCurrencies = new[] { Currency.VND },
-                SupportedCountries = new[] { "VN" }
-            }
-        };
-
-        return Task.FromResult(methods);
+        Add("captureWallet", "MoMo Wallet", PaymentMethodType.Wallet, "redirect", "deeplink");
+        Add("captureWallet", "MoMo QR", PaymentMethodType.QrCode, "qrcode");
+        Add("captureWallet", "MoMo Web", PaymentMethodType.RedirectGateway, "redirect");
+        if (_options.EnablePayWithMethod || _options.DefaultRequestType == "payWithMethod")
+            Add("payWithMethod", "MoMo Checkout", PaymentMethodType.RedirectGateway, "redirect");
+        if (_options.EnableInternationalCard || _options.DefaultRequestType == "payWithCC")
+            Add("payWithCC", "International Card", PaymentMethodType.Card, "redirect");
+        if (_options.EnableDomesticCard || _options.DefaultRequestType == "payWithATM")
+            Add("payWithATM", "Domestic ATM / NAPAS Card", PaymentMethodType.Card, "redirect");
+        return methods;
     }
 
     public Task<WebhookEvent> VerifyAndParseWebhookAsync(

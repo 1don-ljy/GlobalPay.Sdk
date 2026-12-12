@@ -16,6 +16,19 @@ public sealed record PaymentProviderDescriptor
         init => _methods = Array.AsReadOnly(value.ToArray());
     }
 
+    public IReadOnlyList<AvailablePaymentMethod> FilterMethods(AvailablePaymentMethodsQuery? query)
+    {
+        if (query == null) return Methods;
+        if ((query.UseSandbox.HasValue && query.UseSandbox != UseSandbox) ||
+            (query.Amount.HasValue && query.TransactionCurrency.HasValue && query.Amount.Value.Currency != query.TransactionCurrency))
+            return Array.Empty<AvailablePaymentMethod>();
+        return Methods.Where(m => (!query.ActiveOnly || m.IsActive) && m.SupportsAmount(query.Amount) &&
+            (string.IsNullOrWhiteSpace(query.TransactionMode) || m.TransactionMode == query.TransactionMode) &&
+            (!query.TransactionCurrency.HasValue || m.SupportedCurrencies.Contains(query.TransactionCurrency.Value)) &&
+            (string.IsNullOrWhiteSpace(query.CountryCode) || m.SupportedCountries.Contains(query.CountryCode!, StringComparer.OrdinalIgnoreCase)))
+            .ToArray();
+    }
+
     public required string DisplayName { get; init; }
     public int Priority { get; init; } = 100;
     private IReadOnlyCollection<string> _supportedCountries = Array.Empty<string>();

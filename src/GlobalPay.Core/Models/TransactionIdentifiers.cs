@@ -10,6 +10,7 @@ public sealed record PaymentIdentifiers
     public string? ProviderRequestId { get; init; }
     public string? ProviderTransactionId { get; init; }
     public string? AccountId { get; init; }
+    public string? PaymentMethodCode { get; init; }
 
     public void ValidateFor(PaymentProviderKey providerKey, string merchantOrderId)
     {

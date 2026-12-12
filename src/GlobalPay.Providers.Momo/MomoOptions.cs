@@ -45,6 +45,10 @@ public sealed class MomoOptions
     /// </summary>
     public string DefaultIpnUrl { get; set; } = string.Empty;
 
+    public bool EnableDomesticCard { get; set; }
+    public bool EnableInternationalCard { get; set; }
+    public bool EnablePayWithMethod { get; set; }
+
     public bool UseSandbox { get; set; } = true;
     public string? CustomBaseUrl { get; set; }
     public int Priority { get; set; } = 10;
@@ -58,6 +62,8 @@ public sealed class MomoOptions
 
     public void Validate()
     {
+        if (DefaultRequestType is not ("captureWallet" or "payWithMethod" or "payWithATM" or "payWithCC"))
+            throw new ArgumentException("Unsupported default MoMo product.", nameof(DefaultRequestType));
         if (string.IsNullOrWhiteSpace(PartnerCode))
             throw new ArgumentException("MoMo PartnerCode is required.", nameof(PartnerCode));
         if (string.IsNullOrWhiteSpace(AccessKey))
