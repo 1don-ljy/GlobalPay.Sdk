@@ -159,7 +159,7 @@ internal sealed class AirwallexWebhookDataWrapper
 
 internal sealed class AirwallexPaymentMethodTypesPageResponse
 {
-    [JsonPropertyName("has_more")]
+    [JsonRequired, JsonPropertyName("has_more")]
     public bool HasMore { get; set; }
 
     [JsonPropertyName("items")]
@@ -198,6 +198,9 @@ internal sealed class AirwallexMethodResourcesDto
     [JsonPropertyName("has_schema")]
     public bool HasSchema { get; set; }
 
+    [JsonPropertyName("logo_url")]
+    public string? LogoUrl { get; set; }
+
     [JsonPropertyName("logos")]
     public AirwallexMethodLogosDto? Logos { get; set; }
 }
@@ -213,7 +216,7 @@ internal sealed class AirwallexMethodLogosDto
 
 internal sealed class AirwallexBanksPageResponse
 {
-    [JsonPropertyName("has_more")]
+    [JsonRequired, JsonPropertyName("has_more")]
     public bool HasMore { get; set; }
 
     [JsonPropertyName("items")]

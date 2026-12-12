@@ -53,6 +53,7 @@ public sealed class AirwallexOptions
     /// Routing priority when multiple providers match a route criteria (lower value = higher priority).
     /// </summary>
     public int Priority { get; set; } = 100;
+    public int MaxConfigurationPages { get; set; } = 100;
 
     public string GetEffectiveBaseUrl() =>
         !string.IsNullOrWhiteSpace(CustomBaseUrl)
@@ -63,6 +64,7 @@ public sealed class AirwallexOptions
 
     public void Validate()
     {
+        if (MaxConfigurationPages <= 0) throw new ArgumentOutOfRangeException(nameof(MaxConfigurationPages));
         if (UtcNow is null) throw new ArgumentNullException(nameof(UtcNow));
         if (EnableWebhooks == true && !CanVerify)
             throw new ArgumentException("Enabled webhooks require a subscription secret.", nameof(WebhookSecret));

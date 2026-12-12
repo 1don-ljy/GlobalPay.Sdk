@@ -174,6 +174,14 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         CancellationToken cancellationToken = default)
     {
         query ??= new AvailablePaymentMethodsQuery();
+        if (query.UseSandbox.HasValue && query.UseSandbox != _options.UseSandbox) return Array.Empty<AvailablePaymentMethod>();
+        if (query.Amount is { } amount)
+        {
+            amount.EnsurePositive();
+            if (query.TransactionCurrency.HasValue && query.TransactionCurrency != amount.Currency)
+                throw new ArgumentException("Inconsistent transaction currency.");
+            query = query with { TransactionCurrency = amount.Currency };
+        }
 
         var sb = new StringBuilder("/api/v1/pa/config/payment_method_types?__resources=true");
         if (query.ActiveOnly)
@@ -193,21 +201,13 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             sb.Append("&country_code=").Append(Uri.EscapeDataString(query.CountryCode!));
         }
 
-        var response = await SendAuthenticatedAsync<AirwallexCreateIntentRequest, AirwallexPaymentMethodTypesPageResponse>(
-            HttpMethod.Get,
-            sb.ToString(),
-            requestBody: null,
-            requestTypeInfo: null,
-            AirwallexJsonContext.Default.AirwallexPaymentMethodTypesPageResponse,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        var items = await ReadPagesAsync<AirwallexPaymentMethodTypesPageResponse, AirwallexPaymentMethodTypeItemDto>(
+            sb.ToString(), AirwallexJsonContext.Default.AirwallexPaymentMethodTypesPageResponse,
+            p => (p.HasMore, p.Items), item => (item.Name, item.TransactionMode ?? "oneoff"), cancellationToken)
+            .ConfigureAwait(false);
 
-        if (response.Items is null || response.Items.Count == 0)
-        {
-            return Array.Empty<AvailablePaymentMethod>();
-        }
-
-        var list = new List<AvailablePaymentMethod>(response.Items.Count);
-        foreach (var item in response.Items)
+        var list = new List<AvailablePaymentMethod>(items.Count);
+        foreach (var item in items)
         {
             if (query.ActiveOnly && !item.Active)
             {
@@ -237,7 +237,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
                 SupportedCurrencies = currencies,
                 SupportedCountries = item.CountryCodes is not null ? item.CountryCodes.ToArray() : Array.Empty<string>(),
                 HasBankList = item.Resources?.HasSchema ?? false,
-                LogoUrl = item.Resources?.Logos?.Svg ?? item.Resources?.Logos?.Png,
+                LogoUrl = item.Resources?.Logos?.Svg ?? item.Resources?.Logos?.Png ?? item.Resources?.LogoUrl,
                 IsActive = item.Active
             });
         }
@@ -263,31 +263,51 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             sb.Append("&country_code=").Append(Uri.EscapeDataString(countryCode!));
         }
 
-        var response = await SendAuthenticatedAsync<AirwallexCreateIntentRequest, AirwallexBanksPageResponse>(
-            HttpMethod.Get,
-            sb.ToString(),
-            requestBody: null,
-            requestTypeInfo: null,
-            AirwallexJsonContext.Default.AirwallexBanksPageResponse,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        var items = await ReadPagesAsync<AirwallexBanksPageResponse, AirwallexBankItemDto>(
+            sb.ToString(), AirwallexJsonContext.Default.AirwallexBanksPageResponse,
+            p => (p.HasMore, p.Items), item => (item.BankName, ""), cancellationToken).ConfigureAwait(false);
 
-        if (response.Items is null || response.Items.Count == 0)
-        {
-            return Array.Empty<AirwallexBankInfo>();
-        }
-
-        var banks = new List<AirwallexBankInfo>(response.Items.Count);
-        foreach (var item in response.Items)
+        var banks = new List<AirwallexBankInfo>(items.Count);
+        foreach (var item in items)
         {
             banks.Add(new AirwallexBankInfo
             {
                 BankName = item.BankName,
                 DisplayName = string.IsNullOrWhiteSpace(item.DisplayName) ? item.BankName : item.DisplayName!,
-                LogoUrl = item.Resources?.Logos?.Svg ?? item.Resources?.Logos?.Png
+                LogoUrl = item.Resources?.Logos?.Svg ?? item.Resources?.Logos?.Png ?? item.Resources?.LogoUrl
             });
         }
 
         return banks;
+    }
+
+    private async Task<List<TItem>> ReadPagesAsync<TPage, TItem>(string path, JsonTypeInfo<TPage> type,
+        Func<TPage, (bool More, List<TItem>? Items)> read, Func<TItem, (string Name, string Mode)> key,
+        CancellationToken cancellationToken)
+    {
+        var result = new List<TItem>();
+        var seen = new HashSet<(string, string)>();
+        for (int page = 0; page < _options.MaxConfigurationPages; page++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string url = path + "&page_size=100&page_num=" + page.ToString(CultureInfo.InvariantCulture);
+            var response = await SendAuthenticatedAsync<AirwallexCreateIntentRequest, TPage>(
+                HttpMethod.Get, url, null, null, type, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var (more, items) = read(response);
+            if (items == null || (more && items.Count == 0))
+                throw new PaymentProtocolException("Missing or non-advancing Airwallex configuration page.", ProviderKey);
+            int before = result.Count;
+            foreach (var item in items)
+            {
+                if (item == null || string.IsNullOrWhiteSpace(key(item).Name))
+                    throw new PaymentProtocolException("Invalid Airwallex configuration item.", ProviderKey);
+                if (seen.Add(key(item))) result.Add(item);
+            }
+            if (items.Count != 0 && before == result.Count)
+                throw new PaymentProtocolException("Repeated Airwallex configuration page.", ProviderKey);
+            if (!more) return result;
+        }
+        throw new PaymentProtocolException("Airwallex configuration page limit reached with results outstanding.", ProviderKey);
     }
 
     public async Task<TResponse> SendAuthenticatedAsync<TRequest, TResponse>(
