@@ -44,7 +44,7 @@ public sealed partial class AirwallexPaymentProvider
                 throw new PaymentProtocolException("Missing Airwallex event identity.", ProviderKey);
             string? account = envelope.SubscriptionAccountId ?? envelope.AccountId;
             if ((envelope.AccountId != null && envelope.AccountId != account) ||
-                (_options.WebhookAccountId is { } bound && bound != account))
+                ((_options.WebhookAccountId ?? _options.OnBehalfOfAccountId) is { } bound && bound != account))
                 throw new WebhookSignatureException("Airwallex account mismatch.", ProviderKey);
             return Task.FromResult(ParseNotification(envelope, account));
         }

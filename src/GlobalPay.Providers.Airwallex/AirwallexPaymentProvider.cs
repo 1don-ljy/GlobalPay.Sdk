@@ -21,8 +21,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     private readonly AirwallexOptions _options;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
 
-    private string? _cachedBearerToken;
-    private DateTimeOffset _tokenExpiresAt = DateTimeOffset.MinValue;
+    private sealed record BearerToken(string Value, DateTimeOffset RefreshAt);
+    private volatile BearerToken? _token;
 
     public PaymentProviderKey ProviderKey => _options.ProviderKey;
     public PaymentProviderDescriptor Descriptor { get; }
@@ -63,11 +63,9 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         if (request is null) throw new ArgumentNullException(nameof(request));
         request.Amount.EnsurePositive();
 
-        string token = await GetValidBearerTokenAsync(cancellationToken).ConfigureAwait(false);
-        string requestId = string.IsNullOrWhiteSpace(request.IdempotencyKey)
-            ? Guid.NewGuid().ToString("N")
-            : request.IdempotencyKey!;
-
+        string requestId = request.ResolveRequestId() ?? Guid.NewGuid().ToString("D");
+        if (request.ProviderOrderId != null) throw new ArgumentException("Airwallex assigns the intent ID.");
+        string? account = ResolveAccount(request.ProviderOptions, null);
         var awxOptions = request.ProviderOptions as AirwallexPaymentOptions;
 
         var payload = new AirwallexCreateIntentRequest
@@ -82,20 +80,16 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             Metadata = CopyMetadata(request.Metadata)
         };
 
-        var headers = BuildAuthHeaders(token, awxOptions?.OnBehalfOfAccountId);
-        var uri = new Uri($"{_options.GetEffectiveBaseUrl()}/api/v1/pa/payment_intents/create");
-
-        var response = await _transport.SendJsonAsync(
-            ProviderKey,
-            HttpMethod.Post,
-            uri,
-            payload,
-            AirwallexJsonContext.Default.AirwallexCreateIntentRequest,
-            AirwallexJsonContext.Default.AirwallexPaymentIntentResponse,
-            headers,
-            cancellationToken).ConfigureAwait(false);
-
-        return MapToPaymentResult(response);
+        var response = await SendAuthenticatedAsync(HttpMethod.Post, "/api/v1/pa/payment_intents/create",
+            payload, AirwallexJsonContext.Default.AirwallexCreateIntentRequest,
+            AirwallexJsonContext.Default.AirwallexPaymentIntentResponse, account, cancellationToken).ConfigureAwait(false);
+        if (response.RequestId != null && response.RequestId != requestId)
+            throw new PaymentProtocolException("Airwallex request ID mismatch.", ProviderKey);
+        return MapToPaymentResult(response, request.MerchantOrderId, request.Amount, new PaymentIdentifiers
+        {
+            ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId, PaymentAttemptId = request.PaymentAttemptId,
+            ProviderOrderId = response.Id, ProviderRequestId = requestId, AccountId = account
+        });
     }
 
     public async Task<PaymentResult> QueryPaymentAsync(
@@ -103,26 +97,21 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
-        if (string.IsNullOrWhiteSpace(request.ProviderTransactionId))
+        string? id = request.ResolveOrderId(ProviderKey) ?? request.ProviderTransactionId;
+        if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(request.MerchantOrderId))
+            throw new ArgumentException("Airwallex queries require the original order and PaymentIntent ID.");
+        string? account = ResolveAccount(request.ProviderOptions, request.Payment);
+
+        var response = await SendAuthenticatedAsync<AirwallexCreateIntentRequest, AirwallexPaymentIntentResponse>(
+            HttpMethod.Get, "/api/v1/pa/payment_intents/" + Uri.EscapeDataString(id!), null, null,
+            AirwallexJsonContext.Default.AirwallexPaymentIntentResponse, account, cancellationToken).ConfigureAwait(false);
+        if (response.Id != id || (request.Payment?.ProviderRequestId is { } original && response.RequestId != null && response.RequestId != original))
+            throw new PaymentProtocolException("Airwallex returned a different payment intent.", ProviderKey);
+        return MapToPaymentResult(response, request.MerchantOrderId, request.ExpectedAmount, new PaymentIdentifiers
         {
-            throw new ArgumentException("Airwallex QueryPaymentAsync requires ProviderTransactionId (PaymentIntent ID).", nameof(request));
-        }
-
-        string token = await GetValidBearerTokenAsync(cancellationToken).ConfigureAwait(false);
-        var headers = BuildAuthHeaders(token, null);
-        var uri = new Uri($"{_options.GetEffectiveBaseUrl()}/api/v1/pa/payment_intents/{Uri.EscapeDataString(request.ProviderTransactionId!)}");
-
-        var response = await _transport.SendJsonAsync<AirwallexCreateIntentRequest, AirwallexPaymentIntentResponse>(
-            ProviderKey,
-            HttpMethod.Get,
-            uri,
-            requestBody: null,
-            requestTypeInfo: null,
-            AirwallexJsonContext.Default.AirwallexPaymentIntentResponse,
-            headers,
-            cancellationToken).ConfigureAwait(false);
-
-        return MapToPaymentResult(response, fallbackMerchantOrderId: request.MerchantOrderId);
+            ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId, PaymentAttemptId = request.Payment?.PaymentAttemptId,
+            ProviderOrderId = id, ProviderRequestId = request.Payment?.ProviderRequestId ?? response.RequestId, AccountId = account
+        });
     }
 
     public async Task<RefundResult> RefundAsync(
@@ -131,20 +120,16 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
         request.RefundAmount.EnsurePositive();
-        if (string.IsNullOrWhiteSpace(request.ProviderTransactionId))
-        {
-            throw new ArgumentException("Airwallex RefundAsync requires ProviderTransactionId (PaymentIntent ID).", nameof(request));
-        }
-
-        string token = await GetValidBearerTokenAsync(cancellationToken).ConfigureAwait(false);
-        string requestId = string.IsNullOrWhiteSpace(request.IdempotencyKey)
-            ? request.MerchantRefundId
-            : request.IdempotencyKey!;
+        request.ValidateFor(ProviderKey);
+        string? intent = request.Payment == null ? request.ProviderTransactionId : request.Payment.ProviderOrderId;
+        if (string.IsNullOrWhiteSpace(intent)) throw new ArgumentException("Airwallex refunds require the PaymentIntent ID.");
+        string? account = ResolveAccount(request.ProviderOptions, request.Payment);
+        string requestId = request.ProviderRefundRequestId ?? request.IdempotencyKey ?? request.MerchantRefundId;
 
         var payload = new AirwallexCreateRefundRequest
         {
             RequestId = requestId,
-            PaymentIntentId = request.ProviderTransactionId!,
+            PaymentIntentId = intent!,
             Amount = request.RefundAmount.Amount,
             Reason = request.Reason,
             Metadata = new Dictionary<string, string>
@@ -154,26 +139,29 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             }
         };
 
-        var headers = BuildAuthHeaders(token, null);
-        var uri = new Uri($"{_options.GetEffectiveBaseUrl()}/api/v1/pa/refunds/create");
-
-        var response = await _transport.SendJsonAsync(
-            ProviderKey,
-            HttpMethod.Post,
-            uri,
-            payload,
-            AirwallexJsonContext.Default.AirwallexCreateRefundRequest,
-            AirwallexJsonContext.Default.AirwallexRefundResponse,
-            headers,
-            cancellationToken).ConfigureAwait(false);
-
+        var response = await SendAuthenticatedAsync(HttpMethod.Post, "/api/v1/pa/refunds/create", payload,
+            AirwallexJsonContext.Default.AirwallexCreateRefundRequest, AirwallexJsonContext.Default.AirwallexRefundResponse,
+            account, cancellationToken).ConfigureAwait(false);
+        var amount = ParseMoney(response.Amount, response.Currency);
+        if (string.IsNullOrWhiteSpace(response.Id) || string.IsNullOrWhiteSpace(response.Status) ||
+            response.PaymentIntentId != intent || amount != request.RefundAmount ||
+            (response.RequestId != null && response.RequestId != requestId))
+            throw new PaymentProtocolException("Airwallex refund does not match the request.", ProviderKey);
         return new RefundResult
         {
+            Identifiers = new RefundIdentifiers
+            {
+                ProviderKey = ProviderKey, MerchantRefundId = request.MerchantRefundId, ProviderRefundRequestId = requestId,
+                ProviderRefundId = response.Id, Payment = request.Payment ?? new PaymentIdentifiers
+                {
+                    ProviderKey = ProviderKey, ProviderOrderId = intent, MerchantOrderId = request.MerchantOrderId, AccountId = account
+                }
+            },
             ProviderKey = ProviderKey,
             MerchantOrderId = request.MerchantOrderId,
             MerchantRefundId = request.MerchantRefundId,
             ProviderRefundId = response.Id,
-            RefundAmount = new Money(response.Amount, new Currency(response.Currency)),
+            RefundAmount = amount,
             Status = MapRefundStatus(response.Status),
             RawStatusCode = response.Status
         };
@@ -314,6 +302,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             throw new ArgumentException("relativePathAndQuery cannot be null or whitespace.", nameof(relativePathAndQuery));
         }
 
+        onBehalfOfAccountId = ValidateAccount(onBehalfOfAccountId);
         string token = await GetValidBearerTokenAsync(cancellationToken).ConfigureAwait(false);
         var headers = BuildAuthHeaders(token, onBehalfOfAccountId);
         string path = relativePathAndQuery.StartsWith("/", StringComparison.Ordinal)
@@ -330,6 +319,25 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             responseTypeInfo,
             headers,
             cancellationToken).ConfigureAwait(false);
+    }
+
+    private string? ResolveAccount(IProviderPaymentOptions? options, PaymentIdentifiers? payment)
+    {
+        if (options != null && options is not AirwallexPaymentOptions)
+            throw new ArgumentException("Airwallex requires AirwallexPaymentOptions.");
+        string? requested = (options as AirwallexPaymentOptions)?.OnBehalfOfAccountId;
+        string? account = ValidateAccount(requested ?? payment?.AccountId);
+        if (payment != null && payment.AccountId != account)
+            throw new ArgumentException("Cannot switch accounts on an existing payment.");
+        return account;
+    }
+
+    private string? ValidateAccount(string? account)
+    {
+        if (account != null && (string.IsNullOrWhiteSpace(account) || account.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)) ||
+            (_options.OnBehalfOfAccountId != null && _options.OnBehalfOfAccountId != account)))
+            throw new ArgumentException("Invalid or conflicting connected account.");
+        return _options.OnBehalfOfAccountId ?? account;
     }
 
     private static PaymentMethodType InferMethodCategory(string methodName, List<string>? flows)
@@ -352,18 +360,14 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
 
     private async Task<string> GetValidBearerTokenAsync(CancellationToken cancellationToken)
     {
-        if (!string.IsNullOrEmpty(_cachedBearerToken) && DateTimeOffset.UtcNow < _tokenExpiresAt)
-        {
-            return _cachedBearerToken!;
-        }
+        var cached = _token;
+        if (cached != null && _options.UtcNow() < cached.RefreshAt) return cached.Value;
 
         await _tokenLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!string.IsNullOrEmpty(_cachedBearerToken) && DateTimeOffset.UtcNow < _tokenExpiresAt)
-            {
-                return _cachedBearerToken!;
-            }
+            cached = _token;
+            if (cached != null && _options.UtcNow() < cached.RefreshAt) return cached.Value;
 
             var authHeaders = new Dictionary<string, string>
             {
@@ -384,22 +388,14 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
 
             if (string.IsNullOrWhiteSpace(authResp.Token))
             {
-                throw new PaymentApiException("Airwallex authentication returned an empty bearer token.", ProviderKey, 200);
+                throw new PaymentProtocolException("Airwallex authentication returned an empty bearer token.", ProviderKey);
             }
 
-            _cachedBearerToken = authResp.Token;
-            if (!string.IsNullOrWhiteSpace(authResp.ExpiresAt) &&
-                DateTimeOffset.TryParse(authResp.ExpiresAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsedExpiry))
-            {
-                // Refresh 60 seconds before actual expiry
-                _tokenExpiresAt = parsedExpiry.AddSeconds(-60);
-            }
-            else
-            {
-                _tokenExpiresAt = DateTimeOffset.UtcNow.AddMinutes(20);
-            }
-
-            return _cachedBearerToken;
+            var refreshAt = DateTimeOffset.TryParse(authResp.ExpiresAt, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal, out var parsedExpiry)
+                ? parsedExpiry.AddSeconds(-60) : _options.UtcNow().AddMinutes(20);
+            _token = new BearerToken(authResp.Token, refreshAt);
+            return authResp.Token;
         }
         finally
         {
@@ -437,9 +433,13 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         return copy;
     }
 
-    private PaymentResult MapToPaymentResult(AirwallexPaymentIntentResponse response, string? fallbackMerchantOrderId = null)
+    private PaymentResult MapToPaymentResult(AirwallexPaymentIntentResponse response, string order,
+        Money? expected, PaymentIdentifiers identifiers)
     {
-        var currency = new Currency(string.IsNullOrWhiteSpace(response.Currency) ? "USD" : response.Currency);
+        var amount = ParseMoney(response.Amount, response.Currency);
+        if (string.IsNullOrWhiteSpace(response.Id) || response.MerchantOrderId != order || string.IsNullOrWhiteSpace(response.Status) ||
+            (expected.HasValue && amount != expected.Value))
+            throw new PaymentProtocolException("Airwallex payment does not match the order.", ProviderKey);
         PaymentNextAction nextAction;
 
         if (response.NextAction is not null && !string.IsNullOrWhiteSpace(response.NextAction.Url))
@@ -464,12 +464,11 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         return new PaymentResult
         {
             ProviderKey = ProviderKey,
-            MerchantOrderId = string.IsNullOrWhiteSpace(response.MerchantOrderId)
-                ? (fallbackMerchantOrderId ?? string.Empty)
-                : response.MerchantOrderId,
+            MerchantOrderId = order,
+            Identifiers = identifiers,
             ProviderTransactionId = response.Id,
             Status = MapPaymentStatus(response.Status),
-            Amount = new Money(response.Amount, currency),
+            Amount = amount,
             NextAction = nextAction,
             RawStatusCode = response.Status
         };

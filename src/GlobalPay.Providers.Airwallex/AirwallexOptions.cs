@@ -31,6 +31,8 @@ public sealed class AirwallexOptions
 
     /// <summary>Null preserves legacy opt-in via a nonempty WebhookSecret.</summary>
     public bool? EnableWebhooks { get; set; }
+    /// <summary>Configured connected account for all authorized requests, including payment configuration.</summary>
+    public string? OnBehalfOfAccountId { get; set; }
     public string? WebhookAccountId { get; set; }
     public TimeSpan? WebhookTimestampTolerance { get; set; }
     public Func<DateTimeOffset> UtcNow { get; set; } = () => DateTimeOffset.UtcNow;
@@ -66,6 +68,9 @@ public sealed class AirwallexOptions
             throw new ArgumentException("Enabled webhooks require a subscription secret.", nameof(WebhookSecret));
         if (WebhookTimestampTolerance <= TimeSpan.Zero || (EnableWebhooks == true && !WebhookTimestampTolerance.HasValue))
             throw new ArgumentException("Choose a positive webhook timestamp tolerance for this subscription.", nameof(WebhookTimestampTolerance));
+        if (OnBehalfOfAccountId != null && (string.IsNullOrWhiteSpace(OnBehalfOfAccountId) ||
+            OnBehalfOfAccountId.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))))
+            throw new ArgumentException("Invalid connected account.", nameof(OnBehalfOfAccountId));
         if (WebhookAccountId != null && string.IsNullOrWhiteSpace(WebhookAccountId))
             throw new ArgumentException("Webhook account cannot be blank.", nameof(WebhookAccountId));
         if (string.IsNullOrWhiteSpace(ClientId))

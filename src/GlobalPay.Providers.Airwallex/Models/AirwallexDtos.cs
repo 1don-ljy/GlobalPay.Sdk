@@ -51,8 +51,10 @@ internal sealed class AirwallexNextActionDto
     public string? QrCode { get; set; }
 }
 
-internal sealed class AirwallexPaymentIntentResponse
+internal sealed class AirwallexPaymentIntentResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => Status;
+
     [JsonPropertyName("id")]
     public string Id { get; set; } = string.Empty;
 
@@ -99,8 +101,10 @@ internal sealed class AirwallexCreateRefundRequest
     public Dictionary<string, string>? Metadata { get; set; }
 }
 
-internal sealed class AirwallexRefundResponse
+internal sealed class AirwallexRefundResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => Status;
+
     [JsonPropertyName("metadata")]
     public Dictionary<string, string>? Metadata { get; set; }
 
