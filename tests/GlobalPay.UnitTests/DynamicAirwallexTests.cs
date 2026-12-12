@@ -13,7 +13,7 @@ public sealed class DynamicAirwallexTests
 
     private static AirwallexOptions Options(PaymentBinding b, long version) => new()
     {
-        ProviderKey = b.ProviderKey, ClientId = b.MerchantId, ApiKey = b.MerchantId + version,
+        ProviderKey = b.ProviderKey, UseSandbox = b.Address.UseSandbox, ClientId = b.MerchantId, ApiKey = b.MerchantId + version,
         OnBehalfOfAccountId = b.AccountId, WebhookAccountId = b.AccountId,
         WebhookSecret = "secret-" + version, WebhookTimestampTolerance = TimeSpan.FromMinutes(3)
     };
@@ -105,6 +105,45 @@ public sealed class DynamicAirwallexTests
             ProviderOptions = new AirwallexPaymentOptions { OnBehalfOfAccountId = "other" }
         }));
         Assert.Equal(count, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task SameAddressKeyAndRegistrationIdCannotMixTenantOrEnvironmentCredentials()
+    {
+        var store = new TestMerchantStore();
+        var key = new PaymentProviderKey(" Shop ");
+        var handler = Handler();
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddAirwallex().UseConfigurationStore(store).Build();
+        var merchants = (from tenant in new[] { "a", "b" } from sandbox in new[] { true, false }
+                         let id = tenant + (sandbox ? "-demo" : "-live")
+                         select new PaymentBinding(new PaymentAddress(tenant, sandbox, key), "shared-id",
+                             PaymentProviders.Airwallex, "client-" + id, "acct-" + id)).ToArray();
+        foreach (var merchant in merchants) Update(store, merchant, 1);
+        PaymentIdentifiers? first = null;
+        foreach (var merchant in merchants.Concat(Enumerable.Reverse(merchants)))
+        {
+            var scope = new PaymentScope(merchant.Address.TenantId, merchant.Address.UseSandbox, new[] { key });
+            var choice = await gateway.ResolveBindingAsync(scope, new PaymentRouteCriteria { ProviderKey = key }, Order);
+            Assert.Equal(merchant, choice.Binding);
+            if (first != null && first.Binding != merchant)
+            {
+                int before = handler.Requests.Count;
+                await Assert.ThrowsAsync<GlobalPayException>(() => gateway.QueryPaymentAsync(merchant,
+                    new QueryPaymentRequest { Payment = first, MerchantOrderId = Order.MerchantOrderId }));
+                Assert.Equal(before, handler.Requests.Count);
+            }
+            var receipt = await gateway.CreatePaymentAsync(merchant, choice.Request);
+            first ??= receipt.Identifiers!;
+            Assert.Equal(merchant, receipt.Identifiers!.Binding);
+            var sent = handler.Requests[^1];
+            Assert.Equal(merchant.Address.UseSandbox ? "api-demo.airwallex.com" : "api.airwallex.com", sent.Uri.Host);
+            Assert.Equal("Bearer " + merchant.MerchantId + "1", sent.Headers["Authorization"]);
+            Assert.Equal(merchant.AccountId, sent.Headers["x-on-behalf-of"]);
+        }
+        Assert.Equal(4, store.Loads);
+        Assert.Equal(4, handler.Requests.Count(r => r.Headers.ContainsKey("x-api-key")));
     }
 
     [Fact]
