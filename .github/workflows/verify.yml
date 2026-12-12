@@ -24,8 +24,10 @@ jobs:
         run: dotnet test tests/GlobalPay.UnitTests/GlobalPay.UnitTests.csproj -c Release --logger trx --results-directory artifacts/results
       - name: Compile README examples
         run: ./eng/Verify-Readme.ps1
-      - name: Compare packages and run legacy and current consumers
+      - name: Check reviewed 1.x to 2.0 changes and same-major binary compatibility
         run: ./eng/Verify-Packages.ps1
+      - name: Pack release SDK
+        run: dotnet pack GlobalPay.sln -c Release -o artifacts/sdk
       - name: Run framework-dependent smoke test
         run: dotnet run --project tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj -c Release
       - name: Publish trimmed executable
@@ -36,6 +38,11 @@ jobs:
         run: dotnet publish tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj -c Release -r win-x64 --self-contained true -p:SmokePublishMode=NativeAot -o artifacts/smoke/aot
       - name: Run native executable
         run: ./artifacts/smoke/aot/GlobalPay.AotSmokeTest.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: globalpay-sdk
+          path: artifacts/sdk/*.nupkg
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:

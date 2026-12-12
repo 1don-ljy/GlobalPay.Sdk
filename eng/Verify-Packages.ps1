@@ -1,5 +1,9 @@
-# Run from a Windows checkout with the .NET SDK and .NET Framework runtime.
-param([string]$Baseline = "6fd5c4f")
+# Run on Windows with full Git history and both the .NET SDK and .NET Framework runtime.
+param(
+    [string]$Baseline = "6fd5c4f",
+    [string]$V1Baseline = "b209635",
+    [string]$V2Baseline = "4c7b4c2"
+)
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path -Parent $PSScriptRoot
@@ -7,54 +11,123 @@ $run = [Guid]::NewGuid().ToString("N")
 $work = Join-Path $root "artifacts/packages/$run"
 $feed = Join-Path $work "feed"
 $tools = Join-Path $root "artifacts/verify/tools"
-$consumer = Join-Path $root "tests/GlobalPay.PackageConsumer"
-$previous = "1.0.0-baseline.$run"
-$current = "1.0.0-candidate.$run"
+$projects = Get-ChildItem "$root/src/*/*.csproj"
+if ($projects.Count -ne 5) { throw "Expected five SDK packages" }
+$legacy = "1.0.0-legacy.$run"
+$v1 = "1.0.0-stable.$run"
+$v2 = "2.0.0-baseline.$run"
+$current = "2.0.0-candidate.$run"
 New-Item -ItemType Directory -Path $feed -Force | Out-Null
 
-function Build-Consumer([string]$folder, [string]$version, [bool]$modern) {
+function Build-PackageSnapshot([string]$name, [string]$commit, [string]$version) {
+    $paths = @("src", "Directory.Build.props", "Directory.Packages.props")
+    if ($name -ne "legacy") { $paths += "tests/GlobalPay.PackageConsumer" }
+    git -C $root archive --format=zip -o "$work/$name.zip" $commit -- @paths
+    Expand-Archive -LiteralPath "$work/$name.zip" -DestinationPath "$work/$name"
+    foreach ($project in $projects) {
+        $id = $project.BaseName
+        dotnet pack "$work/$name/src/$id/$id.csproj" -c Release "-p:PackageVersion=$version" -o $feed
+    }
+}
+
+function Test-PackageContents([string]$id, [string]$version) {
+    $archive = [System.IO.Compression.ZipFile]::OpenRead("$feed/$id.$version.nupkg")
+    try {
+        foreach ($tfm in "net462", "netstandard2.0", "net8.0") {
+            if (!$archive.GetEntry("lib/$tfm/$id.dll")) { throw "Missing $tfm in $id" }
+        }
+        if (!$archive.GetEntry("PACKAGE.md")) { throw "Missing package README in $id" }
+        $reader = [System.IO.StreamReader]::new($archive.GetEntry("$id.nuspec").Open())
+        try { $metadata = ([xml]$reader.ReadToEnd()).package.metadata } finally { $reader.Dispose() }
+        if ($metadata.version -cne $version) { throw "Unexpected version for $id" }
+        foreach ($group in $metadata.dependencies.group) {
+            $sdk = @($group.dependency | Where-Object { $_.id -like 'GlobalPay.*' })
+            if ($id -eq 'GlobalPay.Core') {
+                if ($sdk.Count) { throw "Unexpected SDK dependency in Core" }
+            } elseif ($sdk.Count -ne 1 -or $sdk[0].id -cne 'GlobalPay.Core' -or $sdk[0].version -cne $version) {
+                throw "Expected $id to depend on GlobalPay.Core $version"
+            }
+        }
+    } finally { $archive.Dispose() }
+}
+
+function Test-MajorChanges {
+    # Every reviewed diagnostic must occur exactly once in Core for each target. No wildcard suppressions.
+    $expected = foreach ($tfm in "net462", "netstandard2.0", "net8.0") {
+        foreach ($entry in Get-Content -LiteralPath "$PSScriptRoot/ApiChanges-2.0.txt") {
+            "lib/$tfm/GlobalPay.Core.dll $entry"
+        }
+    }
+    $report = "$work/v1-to-v2.xml"
+    & "$tools/apicompat.exe" package "$feed/GlobalPay.Core.$current.nupkg" `
+        --baseline-package "$feed/GlobalPay.Core.$v1.nupkg" --generate-suppression-file --suppression-output-file $report
+    $actual = foreach ($issue in ([xml](Get-Content -LiteralPath $report -Raw)).Suppressions.Suppression) {
+        if ($issue.IsBaselineSuppression -ne "true" -or $issue.Left -cne $issue.Right) {
+            throw "Unexpected diagnostic in $report"
+        }
+        "$($issue.Left) $($issue.DiagnosticId) $($issue.Target)"
+    }
+    $difference = Compare-Object $expected $actual -CaseSensitive
+    if ($difference) {
+        $difference | Format-List | Out-String | Write-Output
+        throw "Review every added or removed 1.x to 2.0 diagnostic before updating the manifest."
+    }
+    Write-Output "PASS $($actual.Count) reviewed Core diagnostics across three targets"
+}
+
+function Build-Consumer([string]$folder, [string]$source, [string]$version, [bool]$modern = $true) {
     $path = Join-Path $work $folder
+    $consumer = Join-Path $source "tests/GlobalPay.PackageConsumer"
     New-Item -ItemType Directory -Force -Path $path | Out-Null
     Copy-Item -LiteralPath "$consumer/GlobalPay.PackageConsumer.csproj","$consumer/Program.cs" -Destination $path
     dotnet build "$path/GlobalPay.PackageConsumer.csproj" -c Release "-p:RestoreAdditionalProjectSources=$feed" `
         "-p:TestPackageVersion=$version" "-p:TestModernContract=$modern"
+    Test-Consumer $folder
 }
 
 function Test-Consumer([string]$folder) {
     $bin = Join-Path $work "$folder/bin/Release"
+    Write-Output "Running $folder"
     & "$bin/net462/GlobalPay.PackageConsumer.exe"
     if ($LASTEXITCODE) { throw "Framework consumer failed" }
     dotnet "$bin/net8.0/GlobalPay.PackageConsumer.dll"
 }
 
-git -C $root archive --format=zip "-o" "$work/previous.zip" $Baseline -- src Directory.Build.props Directory.Packages.props
-Expand-Archive -LiteralPath "$work/previous.zip" -DestinationPath "$work/previous"
-$projects = Get-ChildItem "$root/src/*/*.csproj"
-if ($projects.Count -ne 5) { throw "Expected five SDK packages" }
-foreach ($project in $projects) {
-    $id = $project.BaseName
-    dotnet pack "$work/previous/src/$id/$id.csproj" -c Release "-p:PackageVersion=$previous" -o $feed
+function Test-AssemblyReplacement([string]$old, [string]$new) {
+    foreach ($tfm in "net462","net8.0") {
+        foreach ($project in $projects) {
+            $dll = $project.BaseName + ".dll"
+            Copy-Item -LiteralPath "$work/$new/bin/Release/$tfm/$dll" -Destination "$work/$old/bin/Release/$tfm/$dll" -Force
+        }
+    }
+    Test-Consumer $old
+    Write-Output "PASS $old binary running with $new assemblies"
 }
+
+Build-PackageSnapshot "legacy" $Baseline $legacy
+Build-PackageSnapshot "v1" $V1Baseline $v1
+Build-PackageSnapshot "v2" $V2Baseline $v2
 dotnet pack "$root/GlobalPay.sln" -c Release "-p:PackageVersion=$current" -o $feed
 if (!(Test-Path "$tools/apicompat.exe")) {
     dotnet tool install Microsoft.DotNet.ApiCompat.Tool --version 11.0.101 --tool-path $tools
 }
 foreach ($project in $projects) {
     $id = $project.BaseName
-    & "$tools/apicompat.exe" package "$feed/$id.$current.nupkg" --baseline-package "$feed/$id.$previous.nupkg"
-    if ($LASTEXITCODE) { throw "API compatibility failed for $id" }
-}
-
-Build-Consumer "legacy" $previous $false
-Test-Consumer "legacy"
-Build-Consumer "current" $current $true
-Test-Consumer "current"
-# Run the unmodified pre-upgrade executable against the new assemblies without recompiling it.
-foreach ($tfm in "net462","net8.0") {
-    foreach ($project in $projects) {
-        $dll = $project.BaseName + ".dll"
-        Copy-Item -LiteralPath "$work/current/bin/Release/$tfm/$dll" -Destination "$work/legacy/bin/Release/$tfm/$dll" -Force
+    Test-PackageContents $id $current
+    & "$tools/apicompat.exe" package "$feed/$id.$v1.nupkg" --baseline-package "$feed/$id.$legacy.nupkg"
+    & "$tools/apicompat.exe" package "$feed/$id.$current.nupkg" --baseline-package "$feed/$id.$v2.nupkg"
+    if ($id -eq "GlobalPay.Core") {
+        Test-MajorChanges
+    } else {
+        & "$tools/apicompat.exe" package "$feed/$id.$current.nupkg" --baseline-package "$feed/$id.$v1.nupkg"
     }
 }
-Test-Consumer "legacy"
-Write-Output "PASS package and API compatibility against $Baseline in $work"
+
+# Keep both historical consumers immutable. Only replace binaries within the same major.
+Build-Consumer "app-legacy" "$work/v1" $legacy $false
+Build-Consumer "app-v1" "$work/v1" $v1
+Test-AssemblyReplacement "app-legacy" "app-v1"
+Build-Consumer "app-v2" "$work/v2" $v2
+Build-Consumer "app-current" $root $current
+Test-AssemblyReplacement "app-v2" "app-current"
+Write-Output "PASS 1.x ($Baseline to $V1Baseline), migration and 2.x ($V2Baseline to candidate) in $work"
