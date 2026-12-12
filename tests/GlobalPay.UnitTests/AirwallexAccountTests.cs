@@ -60,6 +60,21 @@ public sealed class AirwallexAccountTests
     }
 
     [Fact]
+    public async Task OriginalScaleIsRetainedForCustomCurrencyResponses()
+    {
+        var handler = new RecordedHttpMessageHandler((req, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            req.RequestUri!.AbsolutePath.EndsWith("/login", StringComparison.Ordinal) ? """{"token":"abc"}""" :
+                """{"id":"pi","merchant_order_id":"o","amount":1.23456,"currency":"ABC","status":"SUCCEEDED"}"""));
+        using var client = new HttpClient(handler);
+        var provider = new AirwallexPaymentProvider(new DefaultPaymentHttpTransport(client),
+            new AirwallexOptions { ClientId = "c", ApiKey = "k" });
+        var original = Money.FromMajorExact(1.23456m, new Currency("ABC", 5));
+        var result = await provider.CreatePaymentAsync(new CreatePaymentRequest { MerchantOrderId = "o", Amount = original });
+        Assert.Equal(original, result.Amount);
+        Assert.Equal(123456L, result.Amount.ToMinorUnits());
+    }
+
+    [Fact]
     public async Task ConflictRejectedBeforeAuthenticationAndMismatchedResponseCannotConfirm()
     {
         var handler = new RecordedHttpMessageHandler((req, _, _) => RecordedHttpMessageHandler.JsonResponse(

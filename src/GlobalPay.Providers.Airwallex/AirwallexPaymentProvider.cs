@@ -144,7 +144,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         var response = await SendAuthenticatedAsync(HttpMethod.Post, "/api/v1/pa/refunds/create", payload,
             AirwallexJsonContext.Default.AirwallexCreateRefundRequest, AirwallexJsonContext.Default.AirwallexRefundResponse,
             account, cancellationToken).ConfigureAwait(false);
-        var amount = ParseMoney(response.Amount, response.Currency);
+        var amount = ParseMoney(response.Amount, response.Currency, request.RefundAmount.Currency);
         if (string.IsNullOrWhiteSpace(response.Id) || string.IsNullOrWhiteSpace(response.Status) ||
             response.PaymentIntentId != intent || amount != request.RefundAmount ||
             (response.RequestId != null && response.RequestId != requestId))
@@ -220,9 +220,10 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             {
                 foreach (var code in item.TransactionCurrencies)
                 {
-                    if (!string.IsNullOrWhiteSpace(code) && code.Trim().Length == 3)
+                    try { currencies.Add(new Currency(code)); }
+                    catch (ArgumentException ex)
                     {
-                        currencies.Add(new Currency(code));
+                        throw new PaymentProtocolException("Invalid Airwallex configuration currency.", ProviderKey, ex);
                     }
                 }
             }
@@ -480,7 +481,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     private PaymentResult MapToPaymentResult(AirwallexPaymentIntentResponse response, string order,
         Money? expected, PaymentIdentifiers identifiers)
     {
-        var amount = ParseMoney(response.Amount, response.Currency);
+        var amount = ParseMoney(response.Amount, response.Currency, expected?.Currency);
         if (string.IsNullOrWhiteSpace(response.Id) || response.MerchantOrderId != order || string.IsNullOrWhiteSpace(response.Status) ||
             (expected.HasValue && amount != expected.Value))
             throw new PaymentProtocolException("Airwallex payment does not match the order.", ProviderKey);

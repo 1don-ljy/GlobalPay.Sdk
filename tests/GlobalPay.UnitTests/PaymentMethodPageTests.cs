@@ -45,6 +45,7 @@ public sealed class PaymentMethodPageTests
     [InlineData("{\"has_more\":true,\"items\":[{\"name\":\"card\"}]}", 4, 2)]
     [InlineData("{\"has_more\":true,\"items\":[{\"name\":\"card\"}]}", 1, 1)]
     [InlineData("{\"has_more\":true,\"items\":[]}", 3, 1)]
+    [InlineData("{\"has_more\":false,\"items\":[{\"name\":\"card\",\"transaction_currencies\":[\"A1C\"]}]}", 3, 1)]
     [InlineData("{}", 3, 1)]
     public async Task PartialResultIsExplicitAndOriginalAggregateFailsClosed(string json, int limit, int pages)
     {

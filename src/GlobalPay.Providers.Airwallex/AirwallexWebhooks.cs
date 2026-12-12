@@ -101,11 +101,13 @@ public sealed partial class AirwallexPaymentProvider
         });
     }
 
-    private Money ParseMoney(decimal amount, string currency)
+    private Money ParseMoney(decimal amount, string currency, Currency? originalCurrency = null)
     {
         try
         {
-            var value = Money.FromMajorExact(amount, new Currency(currency));
+            var parsed = new Currency(currency);
+            if (originalCurrency is { } original && original.Code == parsed.Code) parsed = original;
+            var value = Money.FromMajorExact(amount, parsed);
             value.EnsurePositive();
             return value;
         }
