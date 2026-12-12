@@ -14,7 +14,7 @@ public sealed class HostLifecycleTests : IDisposable
     private readonly IPaymentGateway _gateway;
     private bool _timeout;
     private int _refundCode = -101;
-    private DateTimeOffset _now = DateTimeOffset.UtcNow;
+    private DateTimeOffset _now = new(2026, 12, 12, 16, 59, 0, TimeSpan.Zero);
 
     public HostLifecycleTests()
     {
@@ -30,7 +30,7 @@ public sealed class HostLifecycleTests : IDisposable
         }));
         _client = new HttpClient(_handler);
         _gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(_client))
-            .AddZaloPay(o => { o.AppId = 42; o.Key1 = "k1"; o.Key2 = "k2"; o.UtcNow = () => _now; }).Build();
+            .AddZaloPay(o => { o.AppId = 42; o.Key1 = "k1"; o.Key2 = "k2"; o.UtcNow = () => _now; o.MinimumRefundVnd = 1000; }).Build();
     }
 
     private ZaloPayHost Restart() => new(_gateway, PaymentProviders.ZaloPay, _path);
@@ -65,7 +65,7 @@ public sealed class HostLifecycleTests : IDisposable
         _timeout = true;
         await Assert.ThrowsAsync<PaymentApiException>(() => host.RefundAsync("attempt", "r", Money.Vnd(40000)));
         var saved = (string)Scalar("SELECT request FROM refunds");
-        _now = _now.AddDays(1);
+        _now = _now.AddMinutes(2);
         var restarted = Restart();
         Assert.Equal(RefundStatus.Pending, await restarted.RefundAsync("attempt", "r", Money.Vnd(40000)));
         Assert.Equal(RefundStatus.Pending, await restarted.ReconcileAsync("r"));
@@ -80,6 +80,16 @@ public sealed class HostLifecycleTests : IDisposable
         Assert.Equal(RefundStatus.Succeeded, await restarted.ReconcileAsync("r2"));
         await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.RefundAsync("attempt", "r3", Money.Vnd(1)));
         await Assert.ThrowsAsync<ArgumentException>(() => restarted.RefundAsync("attempt", "r4", Money.Usd(1)));
+    }
+
+    [Fact]
+    public async Task LocalLimitRejectionRollsBackReservationBeforeAnyHttp()
+    {
+        var host = await Paid();
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => host.RefundAsync("attempt", "small", Money.Vnd(999)));
+        Assert.Equal(0L, Scalar("SELECT count(*) FROM refunds"));
+        Assert.DoesNotContain(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
+        Assert.Equal(RefundStatus.Pending, await host.RefundAsync("attempt", "full", Money.Vnd(50000)));
     }
 
     [Fact]

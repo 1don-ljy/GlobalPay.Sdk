@@ -58,10 +58,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         long appTime = zpOptions?.ExplicitAppTimeMs ?? _options.UtcNow().ToUnixTimeMilliseconds();
         long amount = request.Amount.ToMinorUnits();
         string appTransId = request.ProviderOrderId ?? FormatAppTransId(requestId ?? request.MerchantOrderId, appTime);
-        if (!HasDatePrefix(appTransId) || appTransId.Length > 40 ||
-            !appTransId.StartsWith(VietnamDate(appTime).ToString("yyMMdd_", CultureInfo.InvariantCulture), StringComparison.Ordinal) ||
-            appTransId.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c == '|'))
-            throw new ArgumentException("Expected a current Vietnam date prefix and valid app_trans_id.", nameof(request));
+        ValidateOrderId(appTransId, appTime);
         string appUser = string.IsNullOrWhiteSpace(request.CustomerId) ? _options.DefaultAppUser : request.CustomerId!;
         string itemsJson = string.IsNullOrWhiteSpace(zpOptions?.ItemsJson) ? "[]" : zpOptions!.ItemsJson!;
 
@@ -153,12 +150,31 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         };
     }
 
+    /// <summary>Prepare the channel order ID with the same clock and validation used at submission.</summary>
+    public string GenerateOrderId(string paymentAttemptId)
+    {
+        if (string.IsNullOrWhiteSpace(paymentAttemptId)) throw new ArgumentException("Payment attempt ID is required.");
+        long time = _options.UtcNow().ToUnixTimeMilliseconds();
+        string id = FormatAppTransId(paymentAttemptId, time);
+        ValidateOrderId(id, time);
+        return id;
+    }
+
+    private static void ValidateOrderId(string id, long time)
+    {
+        if (!HasDatePrefix(id) || id.Length > 40 ||
+            !id.StartsWith(VietnamDate(time).ToString("yyMMdd_", CultureInfo.InvariantCulture), StringComparison.Ordinal) ||
+            id.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c == '|'))
+            throw new ArgumentException("Expected a current Vietnam date prefix and valid app_trans_id.", nameof(id));
+    }
+
     public async Task<PaymentResult> QueryPaymentAsync(
         QueryPaymentRequest request,
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
 
+        if (request.ProviderOptions is not (null or ZaloPayPaymentOptions)) throw new ArgumentException("Expected ZaloPay options.");
         string appTransId = request.ResolveOrderId(ProviderKey) ?? request.MerchantOrderId;
         if (string.IsNullOrWhiteSpace(appTransId)) throw new ArgumentException("An app_trans_id is required.");
         string mac = ComputeQueryOrderMac(_options.Key1, _options.AppId, appTransId);
@@ -212,11 +228,14 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         };
     }
 
-    public async Task<RefundResult> RefundAsync(
-        RefundRequest request,
-        CancellationToken cancellationToken = default)
+    /// <summary>Run local validation before committing a reservation. Submission checks again at send time.</summary>
+    public void ValidateRefundRequest(RefundRequest request) =>
+        PrepareRefund(request, _options.UtcNow().ToUnixTimeMilliseconds());
+
+    private (string Transaction, long Amount, string RefundId) PrepareRefund(RefundRequest request, long timestamp)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
+        if (request.ProviderOptions is not (null or ZaloPayPaymentOptions)) throw new ArgumentException("Expected ZaloPay options.");
         request.RefundAmount.EnsurePositive();
         if (request.RefundAmount.Currency != Currency.VND)
             throw new GlobalPayException("ZaloPay refunds require VND.", ProviderKey);
@@ -225,20 +244,28 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         if (!long.TryParse(transaction, NumberStyles.None, CultureInfo.InvariantCulture, out long original) || original <= 0)
             throw new ArgumentException("ZaloPay refunds require the confirmed zp_trans_id.", nameof(request));
 
-        long timestamp = _options.UtcNow().ToUnixTimeMilliseconds();
         long amount = request.RefundAmount.ToMinorUnits();
         if (amount < _options.MinimumRefundVnd || amount > _options.MaximumRefundVnd)
             throw new ArgumentOutOfRangeException(nameof(request), "ZaloPay refund outside configured limits.");
+        string id = request.ProviderRefundRequestId ?? FormatRefundId(request.MerchantRefundId, timestamp);
+        ValidateRefundId(id, timestamp, submitting: true);
+        return (transaction!, amount, id);
+    }
+
+    public async Task<RefundResult> RefundAsync(
+        RefundRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        long timestamp = _options.UtcNow().ToUnixTimeMilliseconds();
+        var (transaction, amount, mRefundId) = PrepareRefund(request, timestamp);
         string description = string.IsNullOrWhiteSpace(request.Reason)
             ? $"Refund for {request.MerchantOrderId}"
             : request.Reason!;
-        string mRefundId = request.ProviderRefundRequestId ?? FormatRefundId(request.MerchantRefundId, timestamp);
-        ValidateRefundId(mRefundId, timestamp, submitting: true);
 
         string mac = ComputeRefundMac(
             _options.Key1,
             _options.AppId,
-            transaction!,
+            transaction,
             amount,
             description,
             timestamp);
@@ -247,7 +274,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         {
             ["app_id"] = _options.AppId.ToString(CultureInfo.InvariantCulture),
             ["m_refund_id"] = mRefundId,
-            ["zp_trans_id"] = transaction!,
+            ["zp_trans_id"] = transaction,
             ["amount"] = amount.ToString(CultureInfo.InvariantCulture),
             ["timestamp"] = timestamp.ToString(CultureInfo.InvariantCulture),
             ["description"] = description,

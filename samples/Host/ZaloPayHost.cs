@@ -33,6 +33,8 @@ public sealed class ZaloPayHost
 
     public async Task<PaymentResult> CheckoutAsync(string order, string attempt, Money value)
     {
+        if (string.IsNullOrWhiteSpace(order) || string.IsNullOrWhiteSpace(attempt))
+            throw new ArgumentException("Both order and attempt are required.");
         long amount = Vnd(value);
         string id;
         bool exists;
@@ -42,10 +44,13 @@ public sealed class ZaloPayHost
             exists = saved != null;
             if (saved != null && ((string)saved[0] != order || (long)saved[1] != amount))
                 throw new InvalidOperationException("Attempt reused with different terms.");
-            id = saved != null ? (string)saved[2] :
-                ZaloPayPaymentProvider.FormatAppTransId(attempt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            id = saved != null ? (string)saved[2] : _provider.GenerateOrderId(attempt);
             if (!exists)
+            {
+                if (!_provider.Descriptor.Methods.Any(m => m.SupportsAmount(value)))
+                    throw new ArgumentOutOfRangeException(nameof(value));
                 db.Execute("INSERT INTO attempts VALUES($scope,$p0,$p1,$p2,$p3,'VND','Pending',NULL)", attempt, order, id, amount);
+            }
             db.Commit();
         }
 
@@ -144,6 +149,7 @@ public sealed class ZaloPayHost
                     ProviderOrderId = (string)paid[1], ProviderTransactionId = (string)paid[2]
                 }
             };
+            _provider.ValidateRefundRequest(request);
             db.Commit();
         }
 
