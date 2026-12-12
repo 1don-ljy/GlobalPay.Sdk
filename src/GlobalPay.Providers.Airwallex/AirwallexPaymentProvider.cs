@@ -63,6 +63,7 @@ public sealed class AirwallexPaymentProvider : IAirwallexPaymentProvider
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
+        request.Amount.EnsurePositive();
 
         string token = await GetValidBearerTokenAsync(cancellationToken).ConfigureAwait(false);
         string requestId = string.IsNullOrWhiteSpace(request.IdempotencyKey)
@@ -131,6 +132,7 @@ public sealed class AirwallexPaymentProvider : IAirwallexPaymentProvider
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
+        request.RefundAmount.EnsurePositive();
         if (string.IsNullOrWhiteSpace(request.ProviderTransactionId))
         {
             throw new ArgumentException("Airwallex RefundAsync requires ProviderTransactionId (PaymentIntent ID).", nameof(request));
