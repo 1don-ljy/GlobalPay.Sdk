@@ -1,0 +1,125 @@
+# Webhook 方案评审 · 平台差异、兼容性与实施顺序
+
+**评审日期 2026-12-13，代码基线 `0741cbc`，包版本 2.0.0。** 配套[整体设计与调用方示例](webhook-architecture.md)。本文记录方案取舍与放行条件，候选接口尚未发布。
+
+## 1. 评审结论
+
+**建议有条件通过。** 第一阶段可以直接复用现有网关，补齐受控入口、可靠接收和订单分发。第二阶段以独立管理权限接入 Airwallex。一个订阅多账户、同一注册多密钥并行接收，须在订阅级验证器完成后开放。
+
+| 决策 | 评审意见 | 对使用者的影响 |
+| --- | --- | --- |
+| 交易服务继续注入一个 `IPaymentGateway` | 通过 | 保留 2.0 已有调用。收银台不必知道订阅 ID、密钥或渠道应答格式 |
+| 每笔订单统一设置 `NotifyUrl` | 不通过 | Airwallex 不消费这个字段，外部 MoMo、ZaloPay 会拒绝不同地址。统一使用原单的业务接收方 |
+| 所有平台都实现同一套订阅增删改查 | 不通过 | 订单通知、手工后台设置和 API 订阅的可执行操作不同。配置页面按能力与权限展示 |
+| 每个商户一个独立控制器 | 无需采用 | 同一路由模板和处理逻辑即可，每份独立订阅默认分配一个不透明路径 |
+| 在交易网关上公开任意远程订阅写入 | 不通过 | 回调地址变更会重定向后续事件。仅商户后台和获授权的配置任务持有管理凭据 |
+| 同一 URL 下遍历全库密钥直至验签成功 | 不通过 | 请求成本随商户数量增长，还会混淆共用密钥、同名账户和跨租户归属 |
+| 配置就绪后准入，主动查单作为补偿 | 通过 | 商户接入时验证必需配置，正常支付无额外的远程订阅查询。已发出的请求继续按原编号处理 |
+
+## 2. 九个平台揭示的差异
+
+这里比较指定产品的公开协议。平台可以同时支持多种模式。只有前三个渠道已在本仓库实现，其他六个用于检查设计的扩展边界。
+
+### 2.1 当前三个渠道
+
+| 产品 | 地址与管理方式 | 身份与验签 | 成功应答及补偿 |
+| --- | --- | --- | --- |
+| Airwallex PaymentIntent | [建单](https://www.airwallex.com/docs/api/payments/payment_intents/create)中的 `return_url` 用于[买家回跳](https://www.airwallex.com/docs/payments/integration-options/web-checkout/drop-in-element/guest-user-checkout)。[独立订阅 API](https://www.airwallex.com/docs/api/webhooks/webhooks)支持创建、读取、列表、更新地址、删除 | 按[订阅密钥](https://www.airwallex.com/docs/developer-tools/webhooks/webhooks-overview)验证时间戳与原始正文，检查投递时间，再核对账户。投递文档使用 `account_id`，[支付样例](https://www.airwallex.com/docs/payments/reference/payments-webhooks)也有 `accountId` | 返回 HTTP 200。处理重复、乱序和延迟事件。退款受理与最终结算分别记账，[退款状态说明](https://www.airwallex.com/docs/payments/manage-payments/refunds) |
+| MoMo 钱包支付 | [建单](https://developers.momo.vn/v3/docs/payment/api/wallet/onetime/)时传 `ipnUrl`，`redirectUrl` 用于页面跳转 | 核对约定字段签名、`partnerCode`、渠道订单号、金额和结果码。退款使用已确认的交易流水 | [IPN 规范](https://developers.momo.vn/v3/docs/payment/api/result-handling/notification/)要求 15 秒内 HTTP 204 且无正文。避免在入口同步调用下游系统 |
+| ZaloPay 建单 | [订单接口](https://docs.zalopay.vn/docs/specs/order-create/)允许传 `callback_url`，省略时平台可使用应用默认值。`redirecturl` 在 `embed_data` 内 | 按[回调协议](https://docs.zalopay.vn/docs/specs/callback-api/)核验 `data` 字符串的 MAC，再读内层 `app_id` 和交易标识 | 当前 SDK 建议 HTTP 200，JSON 中 `return_code = 1` 表示成功。支付通知不代表退款完成，使用原 `m_refund_id` [查询退款](https://docs.zalopay.vn/docs/specs/order-query-refund/) |
+
+在上述 MoMo 和 ZaloPay 产品的公开资料中未确认与 Airwallex 等价的远程订阅管理接口。首期按订单和已配置默认值处理，不推断其他合同或产品一概不支持。Airwallex [控制台文档](https://www.airwallex.com/docs/developer-tools/webhooks/listen-for-webhook-events)说明可以选择多个账户。具体账户是否能被同一份 API 订阅覆盖，需要核实组织关系、权限和 API 版本。
+
+### 2.2 其他平台会怎样改变设计
+
+| 官方资料 | 具体差异 | 对方案的约束 |
+| --- | --- | --- |
+| [Mercado Pago · Checkout API](https://www.mercadopago.com.br/developers/en/docs/checkout-api-payments/additional-content/your-integrations/notifications/webhooks?scope=prod) | 允许应用默认设置和创建支付时指定地址。该产品以支付时指定的地址优先，Point 有不同限制 | 必须记录优先级和产品例外。不能假设两个地址一定都收到通知 |
+| [Mollie · 旧式与新式通知](https://docs.mollie.com/reference/webhooks-new) | 旧式按请求传 `webhookUrl`，收到的可能只有对象 ID。新一代提供独立订阅和签名机制 | 将“需要查单”单独建模。资源 ID 可多次出现，不能把首次通知等同于支付成功 |
+| [Stripe Connect](https://docs.stripe.com/connect/webhooks?accounts-namespace=v1) 与[事件目的地](https://docs.stripe.com/events/how-events-work) | Connect 的账户事件可携带顶层 `account`。生产接收入口还可能收到测试事件。另有事件快照、简要事件、Amazon EventBridge 和 Azure Event Grid | 验证后检查账户与 `livemode`，不能只凭域名选环境。HTTP、事件总线和补查共享后续业务逻辑 |
+| [PayPal · 应用订阅](https://developer.paypal.com/api/rest/webhooks/)与[验证方式](https://developer.paypal.com/api/rest/webhooks/rest/) | 通知与应用关联。验证需要对应的 Webhook ID，可本地验证或调用平台验签服务 | 存储远程订阅 ID 和应用归属。验签可能发生网络 I/O，明确超时和可重试状态 |
+| [微信支付 API v3 官方 SDK](https://github.com/wechatpay-apiv3/wechatpay-java) | 回调带签名相关请求头，业务资源还要使用 API v3 密钥解密 | 把平台验签材料和商户解密材料分开。必须能在读到业务字段之前定位解密配置 |
+| [Adyen · 签名规则](https://docs.adyen.com/development-resources/webhooks/secure-webhooks/verify-hmac-signatures/)与[通知结构](https://docs.adyen.com/development-resources/webhooks/webhook-types/) | 标准通知的 HMAC 可位于条目中，某些其他类型放在头部。JSON/HTTP POST 为单条，SOAP 可能批量 | 将“接收一次投递”和“处理一条事件”分开。批量协议需定义整批应答、单项持久化和重复投递规则 |
+
+**关键推论。** URL 从哪里来、订阅由谁管理、如何选密钥、通知是否足够确认状态、如何应答，分别是独立问题。一个渠道适配器可以在不同产品上给出不同答案。第一阶段无需实现表中其他六家的协议。
+
+## 3. 对 2.0 各层的影响
+
+| 层次 | 现状与缺口 | 建议变更 | 影响 |
+| --- | --- | --- | --- |
+| [IPaymentGateway](../src/GlobalPay.Core/Abstractions/IPaymentGateway.cs) | 已提供按绑定验证和受控操作。调用方要先知道绑定 | 不加必实现成员，支付、查询、退款及已知绑定验签保持签名。新接收入口在网关外组合 | 低 |
+| [PaymentBinding](../src/GlobalPay.Core/Merchants/PaymentBinding.cs) 与订单模型 | 绑定有注册和主体身份，用于历史订单和缓存校验 | 不把订阅、密钥版本、路径、业务目的地加入绑定相等性。宿主按原单关联这些数据 | SDK 低，宿主中 |
+| [商户解析器](../src/GlobalPay.Core/Merchants/PaymentProviderResolver.cs)与[缓存](../src/GlobalPay.Core/Merchants/VersionedProviderCache.cs) | 目录仅列可接新单的注册。通知允许清算，已撤销阻断。单例缓存以商户地址定位 | 端点独立索引，历史绑定直接交网关。独立验签流程复核最新注册身份与状态，并遵守同等撤销时限 | 中 |
+| [配置 Store](../src/GlobalPay.Core/Merchants/PaymentConfiguration.cs) 与 [DI](../src/GlobalPay.Extensions.DependencyInjection/ScopedConfigurationStore.cs) | Store 按商户只读，DI 为外部读取创建作用域 | 端点读取和管理写入采用独立契约。按角色显式注册。固定配置可用静态表，不要求 ORM、队列或远程写权限 | 低至中 |
+| [通知模型](../src/GlobalPay.Core/Models/WebhookNotification.cs)与[原始输入](../src/GlobalPay.Core/Models/PaymentContracts.cs) | `WebhookNotification` 单条。仅 `WebhookEvent` 含推荐应答。请求头和查询参数是单值字典 | 接收层补充端点、原始请求目标、必要的多值头、信任状态和应答结果。保留旧模型，协议要求批量时在外层组合多条 | 中 |
+| [Airwallex](../src/GlobalPay.Providers.Airwallex/AirwallexWebhooks.cs) | 每份 Options 一份密钥，验签后核对 `WebhookAccountId ?? OnBehalfOfAccountId`。已有支付、退款、未知通知三类 | 首期一对一复用。后续在渠道包提取独立验证器，分离管理认证、通知认证与支付认证。争议类型需新增专用处理后才启用 | 中至高 |
+| [MoMo](../src/GlobalPay.Providers.Momo/MomoPaymentProvider.cs) 与 [ZaloPay](../src/GlobalPay.Providers.ZaloPay/ZaloPayPaymentProvider.cs) | 固定来源支持请求覆盖。外部来源建单要求配置 HTTPS 默认地址且不允许不同值 | 默认沿用固定地址，保留原协议签名和渠道应答。需要放开多地址时另做授权白名单和版本检查 | 低 |
+| [宿主示例](../samples/Host/ZaloPayHost.cs)与实际部署 | 已演示单商户回调、去重和事务。多商户端点归属、密钥台账、恢复与内部投递需宿主提供 | 新增端点与历史绑定映射、订阅变更流程、可靠接收和业务投递。沿用已有订单唯一约束和对账调度 | 高 |
+
+### 3.1 保持兼容的具体做法
+
+1. **隔离管理权限。** 先前设想把 `EnsureWebhookAsync` 放在交易网关上。[现有分派](../src/GlobalPay.Core/Gateway/PaymentGateway.cs)由 `ExecuteAsync` 根据操作对象、渠道与商户状态授权执行，未表达后台操作者、订阅所有者和独立管理凭据。若交易服务可直接修改通知 URL，支付权限范围随之扩大。建议后台单独使用 `IWebhookSubscriptionManager`，仅将发给渠道的协议调用交给渠道包。它不处理支付或退款。
+2. **限制接口增长。** 固定商户不必部署管理服务，调用方和第三方 Provider 不用实现空方法。不要给 `IPaymentGateway`、`IPaymentProvider`、`IPaymentConfigurationStore` 追加抽象成员，也不依赖默认接口实现跨越三个目标框架。[.NET 兼容性规则](https://learn.microsoft.com/en-us/dotnet/core/compatibility/library-change-rules)及 [CP0006](https://learn.microsoft.com/dotnet/fundamentals/package-validation/diagnostic-ids)说明相关风险。
+3. **保留默认行为。** 2.0 的 Airwallex 会忽略 `NotifyUrl`。新接入建议在宿主策略层拒绝误填并给出可操作提示，老应用先记录不含地址的告警。不得在 2.x 中默认将静默忽略改成抛错，或直接放开数据库商户覆盖通知地址。已有 `ReturnUrl` 行为保持不变。
+4. **保护商户状态。** 不用 `ListRegistrationsAsync` 或当前默认路由推断历史回调归属。单独的接收服务若绕开网关，必须核对与原绑定完全相同的权威注册及最新状态，不能只读端点表。正数 `MetadataLifetime` 会造成可见延迟。紧急撤销依赖权威状态和多节点失效，无法满足时停止该入口并补查。密钥轮换或订阅换代不得改变旧订单的绑定。
+5. **控制依赖。** 首期维持五包。渠道包实现协议，Core 保持无渠道依赖，DI 仅做组合。受控出站请求复用 `IPaymentHttpTransport`，DTO 用源生成元数据。HTTP 路由先在宿主示例实现。若以后提供 ASP.NET Core 扩展，应另评审其框架要求和现有三目标规则，不能让 Core 或 DI 引入 Web 框架。
+6. **保护旧宿主。** `VerifyNotificationAsync` 仍然返回单个已验证通知或抛出明确异常。需要认证查询的资源 ID 不得包装为支付成功。未知事件继续使用 `UnsupportedNotification`。引入新业务类型前核查现有模式匹配代码，避免旧代码把它归到支付履约分支。
+
+### 3.2 从现有 Airwallex 配置迁移
+
+当前的 [SQLite 商户示例](../samples/Host/SqliteAirwallexStore.cs)只演示交易凭据。它将 `EnableWebhooks` 设为 `false`，现有 `secret_ref` 指向调用 API 的密钥。直接沿用该表和加载逻辑无法验签。建议按以下顺序接入。
+
+1. 对每个已有订阅核实所属环境、收款账户、事件集合和地址。为其保存独立的订阅密钥引用及版本，建立入口到完整绑定的唯一映射。管理凭据仅保存在有写权限的后台。
+2. 在同一配置修订下加载对应的订阅密钥，显式设置 `EnableWebhooks = true`、`WebhookSecret`、预期 `WebhookAccountId` 和正数 `WebhookTimestampTolerance`。仅当确实代该账户交易时才设置 `OnBehalfOfAccountId`，不要为验签改变交易身份。
+3. [固定配置](../src/GlobalPay.Providers.Airwallex/AirwallexOptions.cs)保留了仅提供密钥即可启用的旧行为。[外部配置](../src/GlobalPay.Providers.Airwallex/AirwallexConfiguration.cs)启用时还要求时间容差及预期账户。多商户迁移对两者执行同等的账户和时间核查，避免只验签而缺少账户限制。
+4. 在接收服务核对实际签名、时间窗口、账户与订单，验证错误账户会被拒绝。通过后才标记入口就绪。数据库商户发布新修订并失效旧缓存，固定商户协调应用配置更新。迁移期间保留存量订单与路径映射。
+
+### 3.3 推荐的最小接收契约
+
+下表是候选边界，首版可由宿主函数实现。把稳定的公共能力提炼为可选接口即可，无须让每个应用注册整张表。
+
+| 边界 | 输入 → 输出 | 约束 |
+| --- | --- | --- |
+| 端点解析 | 服务端环境、入口标识、必要的未认证提示 → 唯一验证配置或明确失败 | 限制查询范围，冲突不兜底 |
+| 渠道验证 | 原始输入、验证材料引用 → 已认证事件、待查资源或拒绝 | 区分签名错误和暂时无法完成验证。需要外部验证的请求限制目标和超时 |
+| 商户归属 | 验证后的来源、端点授权集合 → 原 `PaymentBinding` 或隔离 | 复核渠道、环境、主体和状态，不能通过正文切换租户 |
+| 可靠接收 | 已核对事件或受限的查单任务 → 已持久化、重复、冲突或暂时失败 | 未经认证的查询线索只能进入限流的待查队列，不能进入已验签事件流 |
+| 传输应答 | 渠道、投递类型、处理结果 → HTTP 状态与正文，或消息确认动作 | HTTP 状态与业务支付状态分别表达。数据库失败时不得提前成功应答 |
+
+对外投递至业务接收方时使用受控目的地、独立签名、重试与审计。禁止从报文中的 URL 发起网络请求。涉及外部 HTTP 目标时参考 [OWASP 出站请求防护指南](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)，限制域名、网络出口及重定向。
+
+## 4. 现有包实测与复核方式
+
+在 Windows 上用 .NET 8 建立独立消费程序，引用五个本地 `2.0.0` 包，校验包文件哈希与本地源一致。复用[记录式 HTTP 处理器](../tests/GlobalPay.UnitTests/RecordedHttpMessageHandler.cs)和[测试商户存储](../tests/GlobalPay.UnitTests/TestMerchantStore.cs)，发送虚构订单与本地签名报文。**18 项检查全部通过**，结果描述当前基线，包括需要改进的行为。
+
+| 检查 | 操作与观察 |
+| --- | --- |
+| 01、18 | 仅外部来源初始化无密钥加载、无渠道调用。执行全部交易与通知后，远程订阅请求仍为零 |
+| 02 | 同时传回跳地址和通知地址，Airwallex 的创建报文有 `return_url`，不含传入的通知地址 |
+| 03–04 | 两个固定越南商户逐笔覆盖，MoMo JSON 的 `ipnUrl` 与 ZaloPay 表单的 `callback_url` 均使用请求值 |
+| 05–09 | 两个动态商户传另一地址均在出站前拒绝，HTTP 请求数不变。省略时均发送已配置的固定地址 |
+| 10–13 | 同一合法报文两次均返回事件。另一个订阅密钥被拒，正确密钥签发的其他账户报文也被拒。未建模的争议事件返回 `UnsupportedNotification` |
+| 14–17 | 同一商户提高版本、切换密钥并进入 `Draining`。按键读取不再返回可用注册，原绑定可以新密钥验签，旧密钥不再可用。再提高版本并撤销后，原绑定验签也被拒 |
+
+另将[设计文档](webhook-architecture.md)的两段 C# 分文件编译并执行。两个并发调用竞争同一内存预留，只发出一次模拟建单。ZaloPay 编号在预留前生成，重复的签名通知由宿主测试集合去重，错误签名被拒绝。内存预留仅用于验证调用时序，未验证真实数据库的跨节点并发。
+
+可从仓库的 [Airwallex 动态测试](../tests/GlobalPay.UnitTests/DynamicAirwallexTests.cs)、[回调测试](../tests/GlobalPay.UnitTests/AirwallexWebhookTests.cs)、[MoMo 测试](../tests/GlobalPay.UnitTests/DynamicMomoTests.cs)、[ZaloPay 测试](../tests/GlobalPay.UnitTests/DynamicZaloPayTests.cs)和[宿主恢复测试](../tests/GlobalPay.UnitTests/HostLifecycleTests.cs)复核相关行为。上表为单独实验，未加入仓库单元测试计数。
+
+## 5. 实施路线与上线门槛
+
+| 阶段 | 最小交付 | 放行证据 | 回滚方式 |
+| --- | --- | --- | --- |
+| P0 · 盘点与映射 | 登记现有渠道、端点、密钥引用、订阅 ID、账户、订单分区和负责系统。新增可空映射 | 每条存量路径都有唯一归属，旧订单无法确定时进入人工核对。禁止未经确认自动认领 | 保持原接收服务和配置不变 |
+| P1 · 统一接收 | 每份独立密钥一条路径、一个处理函数。原绑定验签、收件箱、分发和对账。Airwallex 可先使用已手工创建的订阅 | 对同一份已接收数据只读比对新旧结果，仅一个写入方。三渠道应答、并发重复、提前到达、清算和重启恢复通过 | 停止新分发，把同一路径切回能识别原绑定的处理方，保留去重与未处理记录 |
+| P2 · 订阅管理 | 后台独立授权、远端差异预览、认领、幂等创建、地址更新、巡检。首期限一绑定一份生效密钥 | 并发与超时恢复、权限不足、外部漂移、密钥保存失败均可恢复，无重复创建、覆盖或误删 | 暂停管理写入，维持已有订阅和验签。不能处理并行密钥前禁止自动替换事件集合 |
+| P3 · 共享订阅与换代 | 订阅级验证器、受限账户映射、独立密钥版本、跨代去重。按需要开启完全同 URL 模式 | 账户冲突、报文篡改、缺失字段、环境混用、旧版本迟到和重放均不误入账。双收期间每项业务动作一次 | 保留新旧入口和原单处理，确认上一版本仍获授权后按更高配置修订恢复。禁止回滚到已撤销凭据 |
+
+### 必须演练的故障
+
+- **身份错配。** 同注册键跨租户或环境，A 的签名发送到 B 的路径。另测两账户使用相同密钥但身份不符、同账户不同订阅、两个账户别名冲突。结果应为零笔错误更新，且无全库密钥扫描。
+- **并发与崩溃。** 两节点同时创建，远端已成功但本地尚未收到响应，写入后进程崩溃，旧租约任务迟到。只允许一个有效主订阅，所有不确定结果进入核对。
+- **交易一致性。** 通知先于支付响应、退款先受理后失败、乱序到达、查单与回调并发、两次不同事件表示同一笔支付。成功订单不降级，可退额度和履约动作只更新一次。
+- **协议与持久化。** 验签前修改一个字节、缺少关键头、数据库写入失败、应答丢失、消费者重复领取。按各渠道规则重试或补查。未认证信号不得触发履约。ZaloPay 的支付回调与退款查询分别验收。
+- **兼容性。** 实施时对实际发布的 2.0.0 包做三目标 ApiCompat，对 `net462` 和 `net8.0` 运行原二进制消费者。现有[包脚本](../eng/Verify-Packages.ps1)的初始 2.x 基线为 `4c7b4c2`，应另以 `0741cbc` 或不可变的正式发布包覆盖后续新增契约。双语示例、全裁剪和 Native AOT 需实际覆盖新增路径。
+
+**本次边界。** 本轮没有变更 SDK、数据库或远程订阅。真实账户的事件权限、实际投递字段、延迟重试、密钥切换窗口、回调应答和生产回滚仍须在获授权的环境验收。若任一渠道没有可用的自动补查能力，切流前必须落实人工对账路径。

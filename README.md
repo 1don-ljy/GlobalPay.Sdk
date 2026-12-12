@@ -172,6 +172,8 @@ An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_i
 
 ## Notifications
 
+For multiple merchants, see the [webhook design proposal](docs/webhook-architecture.md) and [compatibility review](docs/webhook-compatibility-review.md) in Chinese. Version 2.0.0 verifies notifications for an existing binding. Remote subscription management is a proposed extension.
+
 Map each endpoint to one trusted binding on the server. Supply the original bytes and headers. External Airwallex webhooks require a subscription secret, a bound account and a positive timestamp tolerance. Configure fixed HTTPS callback URLs for external MoMo and ZaloPay registrations before checkout.
 
 ```csharp

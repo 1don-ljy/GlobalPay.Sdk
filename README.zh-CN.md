@@ -172,6 +172,8 @@ ZaloPay 受理后保持 `Pending`，跨越越南当地零点仍使用原 `m_refu
 
 ## 回调
 
+多商户接入可参考 [Webhook 架构提案](docs/webhook-architecture.md)和[渠道差异与兼容性评审](docs/webhook-compatibility-review.md)。2.0.0 已支持按绑定验签，远程订阅管理仍处于设计阶段。
+
 用服务端保存的端点映射确定唯一绑定，传入原始请求字节和请求头。Airwallex 外部商户启用回调时需要订阅密钥、绑定账户和正的时间容差。MoMo 和 ZaloPay 外部商户建单前需在配置中固定 HTTPS 通知地址。
 
 ```csharp
