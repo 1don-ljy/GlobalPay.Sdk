@@ -42,6 +42,15 @@ public sealed class ZaloPayOptions
 
     public Func<DateTimeOffset> UtcNow { get; set; } = () => DateTimeOffset.UtcNow;
 
+    public bool EnableInternationalCard { get; set; }
+    public bool EnableDomesticCard { get; set; }
+    /// <summary>Enable only after confirming legacy CC/ATM products with the merchant.</summary>
+    public bool EnableLegacyCardBankCodes { get; set; }
+    public long MinimumPaymentVnd { get; set; } = 1;
+    public long MaximumPaymentVnd { get; set; } = long.MaxValue;
+    public long MinimumRefundVnd { get; set; } = 1;
+    public long MaximumRefundVnd { get; set; } = long.MaxValue;
+
     public bool UseSandbox { get; set; } = true;
     public string? CustomBaseUrl { get; set; }
     public int Priority { get; set; } = 20;
@@ -55,6 +64,13 @@ public sealed class ZaloPayOptions
 
     public void Validate()
     {
+        if (MinimumPaymentVnd < 1 || MaximumPaymentVnd < MinimumPaymentVnd ||
+            MinimumRefundVnd < 1 || MaximumRefundVnd < MinimumRefundVnd)
+            throw new ArgumentException("Invalid ZaloPay amount limits.");
+        if (DefaultBankCode is not ("zalopayapp" or "" or "CC" or "ATM") ||
+            (DefaultBankCode == "CC" && !(EnableLegacyCardBankCodes && EnableInternationalCard)) ||
+            (DefaultBankCode == "ATM" && !(EnableLegacyCardBankCodes && EnableDomesticCard)))
+            throw new ArgumentException("Unsupported default ZaloPay bank code.");
         if (UtcNow is null) throw new ArgumentNullException(nameof(UtcNow));
         if (AppId <= 0)
             throw new ArgumentException("ZaloPay AppId must be a positive integer.", nameof(AppId));

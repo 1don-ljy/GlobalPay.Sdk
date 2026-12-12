@@ -2,12 +2,6 @@ using System.Text.Json.Serialization;
 
 namespace GlobalPay.Providers.ZaloPay.Models;
 
-internal sealed class ZaloPayEmbedDataDto
-{
-    [JsonPropertyName("redirecturl")]
-    public string? RedirectUrl { get; set; }
-}
-
 internal sealed class ZaloPayCreateResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
     string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ReturnCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -140,7 +134,6 @@ internal sealed class ZaloPayCallbackInnerData
 [JsonSourceGenerationOptions(
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     PropertyNameCaseInsensitive = true)]
-[JsonSerializable(typeof(ZaloPayEmbedDataDto))]
 [JsonSerializable(typeof(ZaloPayCreateResponse))]
 [JsonSerializable(typeof(ZaloPayQueryResponse))]
 [JsonSerializable(typeof(ZaloPayRefundResponse))]
