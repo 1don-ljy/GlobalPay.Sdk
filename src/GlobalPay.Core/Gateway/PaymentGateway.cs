@@ -10,7 +10,6 @@ namespace GlobalPay;
 public sealed class PaymentGateway : IPaymentGateway
 {
     private readonly Dictionary<PaymentProviderKey, IPaymentProvider> _providers;
-    private readonly List<IPaymentProvider> _providerList;
     private readonly IPaymentRouter _router;
 
     public PaymentGateway(
@@ -20,12 +19,14 @@ public sealed class PaymentGateway : IPaymentGateway
         if (providers is null) throw new ArgumentNullException(nameof(providers));
 
         _providers = new Dictionary<PaymentProviderKey, IPaymentProvider>();
-        _providerList = new List<IPaymentProvider>();
 
         foreach (var provider in providers)
         {
-            _providers[provider.ProviderKey] = provider;
-            _providerList.Add(provider);
+            if (provider == null || provider.ProviderKey.IsEmpty || provider.Descriptor.ProviderKey != provider.ProviderKey)
+                throw new ArgumentException("A provider must have a nonempty, consistent registration key.", nameof(providers));
+            if (_providers.ContainsKey(provider.ProviderKey))
+                throw new ArgumentException($"Duplicate provider key '{provider.ProviderKey}'.", nameof(providers));
+            _providers.Add(provider.ProviderKey, provider);
         }
 
         _router = router ?? new DefaultPaymentRouter();
@@ -83,7 +84,7 @@ public sealed class PaymentGateway : IPaymentGateway
         CancellationToken cancellationToken = default)
     {
         var aggregated = new List<AvailablePaymentMethod>();
-        foreach (var provider in _providerList)
+        foreach (var provider in _providers.Values)
         {
             if (provider is IPaymentMethodQueryProvider queryProvider)
             {
@@ -96,7 +97,7 @@ public sealed class PaymentGateway : IPaymentGateway
     }
 
     public PaymentProviderKey ResolveProviderKey(PaymentRouteCriteria criteria) =>
-        _router.ResolveProviderKey(criteria, _providerList);
+        _router.ResolveProviderKey(criteria, _providers.Values);
 
     public Task<PaymentResult> CreatePaymentAsync(
         PaymentProviderKey providerKey,
@@ -163,17 +164,16 @@ public sealed class PaymentGateway : IPaymentGateway
     {
         if (context is null) throw new ArgumentNullException(nameof(context));
 
-        foreach (var provider in _providerList)
+        IWebhookPaymentProvider? candidate = null;
+        foreach (var provider in _providers.Values)
         {
-            if (provider is IWebhookPaymentProvider webhookProvider &&
-                webhookProvider.CanHandleWebhook(context))
-            {
-                return webhookProvider.VerifyAndParseWebhookAsync(context, cancellationToken);
-            }
+            if (provider is not IWebhookPaymentProvider webhook || !webhook.CanHandleWebhook(context)) continue;
+            if (candidate != null)
+                throw new WebhookSignatureException("Ambiguous webhook. Bind the endpoint to a server-selected provider key.");
+            candidate = webhook;
         }
-
-        throw new WebhookSignatureException(
-            "Unable to detect a matching payment provider for the incoming webhook payload and headers.");
+        if (candidate == null) throw new WebhookSignatureException("No matching provider for this webhook.");
+        return candidate.VerifyAndParseWebhookAsync(context, cancellationToken);
     }
 }
 

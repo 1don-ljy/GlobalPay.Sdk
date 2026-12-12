@@ -57,6 +57,8 @@ public sealed class AirwallexOptions
             ? CustomBaseUrl!.TrimEnd('/')
             : (UseSandbox ? SandboxBaseUrl : ProductionBaseUrl);
 
+    internal AirwallexOptions Snapshot() => (AirwallexOptions)MemberwiseClone();
+
     public void Validate()
     {
         if (UtcNow is null) throw new ArgumentNullException(nameof(UtcNow));

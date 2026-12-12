@@ -22,7 +22,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
     public MomoPaymentProvider(IPaymentHttpTransport transport, MomoOptions options)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
-        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _options = options?.Snapshot() ?? throw new ArgumentNullException(nameof(options));
         _options.Validate();
 
         Descriptor = new PaymentProviderDescriptor
@@ -560,7 +560,8 @@ public static class MomoGatewayBuilderExtensions
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (options is null) throw new ArgumentNullException(nameof(options));
 
-        builder.AddProvider(transport => new MomoPaymentProvider(transport, options));
+        var snapshot = options.Snapshot();
+        builder.AddProvider(transport => new MomoPaymentProvider(transport, snapshot));
         return builder;
     }
 

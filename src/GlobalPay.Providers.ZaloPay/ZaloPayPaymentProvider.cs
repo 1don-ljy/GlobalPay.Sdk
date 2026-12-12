@@ -22,7 +22,7 @@ public sealed class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefund
     public ZaloPayPaymentProvider(IPaymentHttpTransport transport, ZaloPayOptions options)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
-        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _options = options?.Snapshot() ?? throw new ArgumentNullException(nameof(options));
         _options.Validate();
 
         Descriptor = new PaymentProviderDescriptor
@@ -602,7 +602,8 @@ public static class ZaloPayGatewayBuilderExtensions
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (options is null) throw new ArgumentNullException(nameof(options));
 
-        builder.AddProvider(transport => new ZaloPayPaymentProvider(transport, options));
+        var snapshot = options.Snapshot();
+        builder.AddProvider(transport => new ZaloPayPaymentProvider(transport, snapshot));
         return builder;
     }
 

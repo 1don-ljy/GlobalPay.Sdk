@@ -54,6 +54,8 @@ public sealed class MomoOptions
             ? CustomBaseUrl!.TrimEnd('/')
             : (UseSandbox ? SandboxBaseUrl : ProductionBaseUrl);
 
+    internal MomoOptions Snapshot() => (MomoOptions)MemberwiseClone();
+
     public void Validate()
     {
         if (string.IsNullOrWhiteSpace(PartnerCode))

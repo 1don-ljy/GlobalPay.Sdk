@@ -9,10 +9,30 @@ public sealed record PaymentProviderDescriptor
     public required PaymentProviderKey ProviderKey { get; init; }
     public required string DisplayName { get; init; }
     public int Priority { get; init; } = 100;
-    public IReadOnlyCollection<string> SupportedCountries { get; init; } = Array.Empty<string>();
-    public IReadOnlyCollection<Currency> SupportedCurrencies { get; init; } = Array.Empty<Currency>();
-    public IReadOnlyCollection<PaymentMethodType> SupportedMethods { get; init; } = Array.Empty<PaymentMethodType>();
-    public IReadOnlyCollection<string> SupportedWalletBrands { get; init; } = Array.Empty<string>();
+    private IReadOnlyCollection<string> _supportedCountries = Array.Empty<string>();
+    public IReadOnlyCollection<string> SupportedCountries
+    {
+        get => _supportedCountries;
+        init => _supportedCountries = Array.AsReadOnly(value.ToArray());
+    }
+    private IReadOnlyCollection<Currency> _supportedCurrencies = Array.Empty<Currency>();
+    public IReadOnlyCollection<Currency> SupportedCurrencies
+    {
+        get => _supportedCurrencies;
+        init => _supportedCurrencies = Array.AsReadOnly(value.ToArray());
+    }
+    private IReadOnlyCollection<PaymentMethodType> _supportedMethods = Array.Empty<PaymentMethodType>();
+    public IReadOnlyCollection<PaymentMethodType> SupportedMethods
+    {
+        get => _supportedMethods;
+        init => _supportedMethods = Array.AsReadOnly(value.ToArray());
+    }
+    private IReadOnlyCollection<string> _supportedWalletBrands = Array.Empty<string>();
+    public IReadOnlyCollection<string> SupportedWalletBrands
+    {
+        get => _supportedWalletBrands;
+        init => _supportedWalletBrands = Array.AsReadOnly(value.ToArray());
+    }
 }
 
 /// <summary>

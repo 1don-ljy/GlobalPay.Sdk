@@ -51,6 +51,8 @@ public sealed class ZaloPayOptions
             ? CustomBaseUrl!.TrimEnd('/')
             : (UseSandbox ? SandboxBaseUrl : ProductionBaseUrl);
 
+    internal ZaloPayOptions Snapshot() => (ZaloPayOptions)MemberwiseClone();
+
     public void Validate()
     {
         if (UtcNow is null) throw new ArgumentNullException(nameof(UtcNow));
