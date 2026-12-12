@@ -53,6 +53,14 @@ public interface IRefundablePaymentProvider : IPaymentProvider
         CancellationToken cancellationToken = default);
 }
 
+/// <summary>Optional final refund reconciliation by the previously persisted provider request ID.</summary>
+public interface IRefundQueryProvider : IPaymentProvider
+{
+    Task<RefundQueryResult> QueryRefundAsync(
+        QueryRefundRequest request,
+        CancellationToken cancellationToken = default);
+}
+
 /// <summary>
 /// Capability interface for providers that support webhook sniffing and cryptographic verification.
 /// </summary>

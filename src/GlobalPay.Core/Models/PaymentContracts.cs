@@ -16,6 +16,20 @@ public interface IProviderPaymentOptions
 /// </summary>
 public sealed record CreatePaymentRequest
 {
+    public string? PaymentAttemptId { get; init; }
+    public string? ProviderOrderId { get; init; }
+    public string? ProviderRequestId { get; init; }
+
+    public string? ResolveRequestId()
+    {
+        if (string.IsNullOrWhiteSpace(MerchantOrderId)) throw new ArgumentException("MerchantOrderId is required.");
+        if (ProviderRequestId != null && IdempotencyKey != null && ProviderRequestId != IdempotencyKey)
+            throw new ArgumentException("Conflicting provider request and idempotency keys.");
+        var id = ProviderRequestId ?? IdempotencyKey ?? PaymentAttemptId;
+        if (id != null && string.IsNullOrWhiteSpace(id)) throw new ArgumentException("Request key cannot be blank.");
+        return id;
+    }
+
     /// <summary>
     /// Unique merchant order / transaction reference ID.
     /// </summary>
@@ -72,6 +86,8 @@ public sealed record CreatePaymentRequest
 /// </summary>
 public sealed record PaymentResult
 {
+    public PaymentIdentifiers? Identifiers { get; init; }
+    public string? RawSubStatusCode { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
     public required string MerchantOrderId { get; init; }
     public required string ProviderTransactionId { get; init; }
@@ -89,6 +105,19 @@ public sealed record PaymentResult
 /// </summary>
 public sealed record QueryPaymentRequest
 {
+    public PaymentIdentifiers? Payment { get; init; }
+    public string? ProviderOrderId { get; init; }
+    public Money? ExpectedAmount { get; init; }
+    public IProviderPaymentOptions? ProviderOptions { get; init; }
+
+    public string? ResolveOrderId(PaymentProviderKey providerKey)
+    {
+        Payment?.ValidateFor(providerKey, MerchantOrderId);
+        if (Payment?.ProviderOrderId != null && ProviderOrderId != null && Payment.ProviderOrderId != ProviderOrderId)
+            throw new ArgumentException("Conflicting provider order IDs.");
+        return Payment?.ProviderOrderId ?? ProviderOrderId;
+    }
+
     public required string MerchantOrderId { get; init; }
     public string? ProviderTransactionId { get; init; }
 }
@@ -98,6 +127,21 @@ public sealed record QueryPaymentRequest
 /// </summary>
 public sealed record RefundRequest
 {
+    public PaymentIdentifiers? Payment { get; init; }
+    public string? ProviderRefundRequestId { get; init; }
+    public IProviderPaymentOptions? ProviderOptions { get; init; }
+
+    public void ValidateFor(PaymentProviderKey providerKey)
+    {
+        Payment?.ValidateFor(providerKey, MerchantOrderId);
+        if (string.IsNullOrWhiteSpace(MerchantRefundId) || string.IsNullOrWhiteSpace(MerchantOrderId))
+            throw new ArgumentException("Merchant order and refund IDs are required.");
+        if (ProviderRefundRequestId != null && IdempotencyKey != null && ProviderRefundRequestId != IdempotencyKey)
+            throw new ArgumentException("Conflicting refund request and idempotency keys.");
+        if (string.IsNullOrWhiteSpace(ProviderRefundRequestId ?? IdempotencyKey ?? MerchantRefundId))
+            throw new ArgumentException("Refund key cannot be blank.");
+    }
+
     public required string MerchantOrderId { get; init; }
     public required string MerchantRefundId { get; init; }
     public string? ProviderTransactionId { get; init; }
@@ -111,6 +155,8 @@ public sealed record RefundRequest
 /// </summary>
 public sealed record RefundResult
 {
+    public RefundIdentifiers? Identifiers { get; init; }
+    public string? RawSubStatusCode { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
     public required string MerchantOrderId { get; init; }
     public required string MerchantRefundId { get; init; }
@@ -170,6 +216,8 @@ public sealed record WebhookRawContext
 /// </summary>
 public sealed record WebhookEvent
 {
+    public PaymentIdentifiers? Identifiers { get; init; }
+    public string? RawStatusCode { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
     public required string EventId { get; init; }
     public required string EventType { get; init; }
