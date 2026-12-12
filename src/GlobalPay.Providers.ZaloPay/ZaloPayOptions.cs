@@ -60,6 +60,8 @@ public sealed class ZaloPayOptions
             ? CustomBaseUrl!.TrimEnd('/')
             : (UseSandbox ? SandboxBaseUrl : ProductionBaseUrl);
 
+    internal bool BindNotificationUrl { get; set; }
+
     internal ZaloPayOptions Snapshot() => (ZaloPayOptions)MemberwiseClone();
 
     public void Validate()

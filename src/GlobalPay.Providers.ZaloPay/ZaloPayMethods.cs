@@ -12,23 +12,23 @@ public sealed partial class ZaloPayPaymentProvider
         return Task.FromResult(Descriptor.FilterMethods(query));
     }
 
-    private IReadOnlyList<AvailablePaymentMethod> BuildMethods()
+    private static IReadOnlyList<AvailablePaymentMethod> BuildMethods(ZaloPayOptions options)
     {
         var methods = new List<AvailablePaymentMethod>();
         void Add(string code, string name, PaymentMethodType category, string flow) =>
             methods.Add(new AvailablePaymentMethod
             {
-                ProviderKey = ProviderKey, MethodCode = code, DisplayName = name, Category = category,
+                ProviderKey = options.ProviderKey, MethodCode = code, DisplayName = name, Category = category,
                 Flows = Array.AsReadOnly(new[] { flow }), SupportedCurrencies = Array.AsReadOnly(new[] { Currency.VND }),
-                SupportedCountries = Array.AsReadOnly(new[] { "VN" }), MinimumAmount = _options.MinimumPaymentVnd,
-                MaximumAmount = _options.MaximumPaymentVnd
+                SupportedCountries = Array.AsReadOnly(new[] { "VN" }), MinimumAmount = options.MinimumPaymentVnd,
+                MaximumAmount = options.MaximumPaymentVnd
             });
 
         Add("zalopayapp", "ZaloPay Wallet", PaymentMethodType.Wallet, "redirect");
         Add("vietqr", "VietQR", PaymentMethodType.QrCode, "qrcode");
         Add("gateway", "ZaloPay Gateway", PaymentMethodType.RedirectGateway, "redirect");
-        if (_options.EnableInternationalCard) Add("international_card", "International Card", PaymentMethodType.Card, "redirect");
-        if (_options.EnableDomesticCard) Add("domestic_card", "Domestic Card / Account", PaymentMethodType.Card, "redirect");
+        if (options.EnableInternationalCard) Add("international_card", "International Card", PaymentMethodType.Card, "redirect");
+        if (options.EnableDomesticCard) Add("domestic_card", "Domestic Card / Account", PaymentMethodType.Card, "redirect");
         return methods;
     }
 

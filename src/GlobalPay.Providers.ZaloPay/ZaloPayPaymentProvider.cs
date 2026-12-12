@@ -11,12 +11,14 @@ namespace GlobalPay.Providers.ZaloPay;
 /// Supports CreateOrder (/v2/create), Query (/v2/query), Refund (/v2/refund),
 /// and Dual-Key (Key1 request MAC + Key2 callback MAC) HMAC-SHA256 verification.
 /// </summary>
-public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider
+public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly ZaloPayOptions _options;
 
     public PaymentProviderKey ProviderKey => _options.ProviderKey;
+    string IPaymentMerchantIdentity.MerchantId => _options.AppId.ToString(CultureInfo.InvariantCulture);
+    string? IPaymentMerchantIdentity.AccountId => null;
     public PaymentProviderDescriptor Descriptor { get; }
 
     public ZaloPayPaymentProvider(IPaymentHttpTransport transport, ZaloPayOptions options)
@@ -25,16 +27,22 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         _options = options?.Snapshot() ?? throw new ArgumentNullException(nameof(options));
         _options.Validate();
 
-        Descriptor = new PaymentProviderDescriptor
+        Descriptor = Describe(_options);
+    }
+
+    public static PaymentProviderDescriptor Describe(ZaloPayOptions options)
+    {
+        if (options == null) throw new ArgumentNullException(nameof(options));
+        return new PaymentProviderDescriptor
         {
-            ProviderKey = _options.ProviderKey,
+            ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.ZaloPay,
-            UseSandbox = _options.UseSandbox,
+            UseSandbox = options.UseSandbox,
             DisplayName = "ZaloPay E-Wallet (Vietnam)",
-            Priority = _options.Priority,
+            Priority = options.Priority,
             SupportedCountries = new[] { "VN" },
             SupportedCurrencies = new[] { Currency.VND },
-            Methods = BuildMethods(),
+            Methods = BuildMethods(options),
             SupportedWalletBrands = new[] { "zalopay" }
         };
     }
@@ -45,6 +53,9 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
         request.Amount.EnsurePositive();
+        if (_options.BindNotificationUrl && (string.IsNullOrEmpty(_options.DefaultCallbackUrl) ||
+            (request.NotifyUrl != null && request.NotifyUrl != _options.DefaultCallbackUrl)))
+            throw new ArgumentException("External registrations require the configured callback endpoint.", nameof(request));
         if (request.Amount.Currency != Currency.VND)
         {
             throw new GlobalPayException(
@@ -552,7 +563,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
 /// <summary>
 /// Fluent builder extensions for registering Vietnam ZaloPay on both <see cref="PaymentGatewayBuilder"/> and DI <c>GlobalPayServiceBuilder</c>.
 /// </summary>
-public static class ZaloPayGatewayBuilderExtensions
+public static partial class ZaloPayGatewayBuilderExtensions
 {
     public static TBuilder AddZaloPay<TBuilder>(
         this TBuilder builder,
@@ -562,6 +573,7 @@ public static class ZaloPayGatewayBuilderExtensions
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (options is null) throw new ArgumentNullException(nameof(options));
 
+        if (builder is IPaymentRegistrationBuilder registrations) RegisterOperations(registrations);
         var snapshot = options.Snapshot();
         builder.AddProvider(transport => new ZaloPayPaymentProvider(transport, snapshot));
         return builder;
