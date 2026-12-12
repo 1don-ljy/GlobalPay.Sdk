@@ -19,6 +19,10 @@ internal static class StoreRead
         {
             throw new OperationCanceledException(caller);
         }
+        catch (NotSupportedException) when (key == null)
+        {
+            throw new GlobalPayException("This store only supports explicit keys.", providerErrorCode: "MERCHANT_DIRECTORY_REQUIRED");
+        }
         catch (Exception)
         {
             throw MerchantErrors.Unavailable(key);

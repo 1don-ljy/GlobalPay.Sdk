@@ -6,14 +6,40 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace GlobalPay.DependencyInjection;
 
+internal delegate void ConfigureGateway(IServiceProvider services, PaymentGatewayBuilder builder);
+
 /// <summary>
 /// Builder for configuring GlobalPay providers in <see cref="IServiceCollection"/>.
 /// Independent provider packages can hook into this builder via <see cref="AddProvider"/> without
 /// forcing <c>GlobalPay.Extensions.DependencyInjection</c> to reference any specific provider package.
 /// </summary>
-public sealed class GlobalPayServiceBuilder : IPaymentGatewayBuilder
+public sealed class GlobalPayServiceBuilder : IPaymentRegistrationBuilder
 {
     public IServiceCollection Services { get; }
+
+    /// <summary>Resolve an explicitly registered store in an independent scope for every external read.</summary>
+    public GlobalPayServiceBuilder UseConfigurationStore<TStore>(PaymentResolverOptions? options = null)
+        where TStore : class, IPaymentConfigurationStore
+    {
+        Services.AddSingleton<ConfigureGateway>((sp, builder) =>
+        {
+            if (sp.GetService<IServiceProviderIsService>()?.IsService(typeof(TStore)) == false)
+                throw new InvalidOperationException("Register the configuration store before resolving the payment gateway.");
+            builder.UseConfigurationStore(new ScopedConfigurationStore<TStore>(
+                sp.GetRequiredService<IServiceScopeFactory>()), options);
+        });
+        return this;
+    }
+
+    public void AddFixedProvider(PaymentBinding binding, Func<IPaymentHttpTransport, IPaymentProvider> factory,
+        MerchantState state = MerchantState.Active, long revision = 1) =>
+        Services.AddSingleton<ConfigureGateway>((_, builder) => builder.AddFixedProvider(binding, factory, state, revision));
+
+    public void AddProviderFactory(IPaymentProviderFactory factory) =>
+        Services.AddSingleton<ConfigureGateway>((_, builder) => builder.AddProviderFactory(factory));
+
+    public void AddOperation(PaymentOperation operation) =>
+        Services.AddSingleton<ConfigureGateway>((_, builder) => builder.AddOperation(operation));
 
     public GlobalPayServiceBuilder(IServiceCollection services)
     {
@@ -100,10 +126,16 @@ public static class GlobalPayServiceCollectionExtensions
         services.TryAddSingleton<IPaymentRouter>(_ => new DefaultPaymentRouter());
         services.TryAddSingleton<IPaymentGateway>(sp =>
         {
-            var providers = sp.GetServices<IPaymentProvider>();
-            var router = sp.GetRequiredService<IPaymentRouter>();
-            return new PaymentGateway(providers, router);
+            var builder = new PaymentGatewayBuilder()
+                .UseRouter(sp.GetRequiredService<IPaymentRouter>())
+                .UseHttpTransport(sp.GetRequiredService<IPaymentHttpTransport>());
+            foreach (var provider in sp.GetServices<IPaymentProvider>()) builder.AddProvider(provider);
+            foreach (var configure in sp.GetServices<ConfigureGateway>()) configure(sp, builder);
+            return builder.Build();
         });
+        services.TryAddSingleton<IMerchantCacheInvalidator>(sp =>
+            sp.GetRequiredService<IPaymentGateway>() as IMerchantCacheInvalidator ??
+                throw new InvalidOperationException("The custom gateway does not expose cache invalidation."));
 
         return new GlobalPayServiceBuilder(services);
     }
