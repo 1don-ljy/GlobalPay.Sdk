@@ -136,9 +136,20 @@ public sealed class PaymentGateway : IPaymentGateway
         var provider = GetRequiredProvider(key);
         if (!DefaultPaymentRouter.Matches(effective, provider.Descriptor))
             throw new GlobalPayException("Selected provider does not satisfy the payment route.", key);
+        var code = effective.PaymentMethodCode;
+        if (!string.IsNullOrWhiteSpace(effective.WalletBrand))
+        {
+            var brand = provider.Descriptor.Methods.FirstOrDefault(m =>
+                string.Equals(m.MethodCode, effective.WalletBrand, StringComparison.OrdinalIgnoreCase));
+            if (brand != null)
+            {
+                if (code != null && code != brand.MethodCode) throw new ArgumentException("Wallet brand conflicts with product.");
+                code = brand.MethodCode;
+            }
+        }
         return provider.CreatePaymentAsync(request with
         {
-            PreferredMethod = effective.PaymentMethod, PaymentMethodCode = effective.PaymentMethodCode
+            PreferredMethod = effective.PaymentMethod, PaymentMethodCode = code
         }, cancellationToken);
     }
 

@@ -274,6 +274,7 @@ public sealed record AvailablePaymentMethod
     public decimal? MinimumAmount { get; init; }
     public decimal? MaximumAmount { get; init; }
     public bool RequiresClientSelection { get; init; }
+    public bool RequiresExplicitProvider { get; init; }
 
     public bool SupportsAmount(Money? value) => value is not { } money ||
         (money.Amount > 0 && !(money.Amount < MinimumAmount) && !(money.Amount > MaximumAmount) &&

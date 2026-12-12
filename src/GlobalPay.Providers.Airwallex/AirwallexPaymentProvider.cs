@@ -33,6 +33,11 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         _options = options?.Snapshot() ?? throw new ArgumentNullException(nameof(options));
         _options.Validate();
 
+        var checkout = (_options.CheckoutMethodCodes ?? new[] { "card" }).Select(code => new AvailablePaymentMethod
+        {
+            ProviderKey = ProviderKey, MethodCode = code, DisplayName = code,
+            Category = InferMethodCategory(code), RequiresClientSelection = true
+        }).ToArray();
         Descriptor = new PaymentProviderDescriptor
         {
             ProviderKey = _options.ProviderKey,
@@ -46,15 +51,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
                 Currency.USD, Currency.EUR, Currency.GBP, Currency.HKD,
                 Currency.SGD, Currency.AUD, Currency.CNY, Currency.VND, Currency.JPY
             },
-            SupportedMethods = new[]
-            {
-                PaymentMethodType.Card,
-                PaymentMethodType.RedirectGateway,
-                PaymentMethodType.Wallet,
-                PaymentMethodType.QrCode,
-                PaymentMethodType.BankTransfer
-            },
-            SupportedWalletBrands = new[] { "applepay", "googlepay", "alipay", "wechatpay" }
+            Methods = checkout,
+            SupportedWalletBrands = checkout.Where(m => m.Category == PaymentMethodType.Wallet).Select(m => m.MethodCode).ToArray()
         };
     }
 
@@ -67,6 +65,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
 
         string requestId = request.ResolveRequestId() ?? Guid.NewGuid().ToString("D");
         if (request.ProviderOrderId != null) throw new ArgumentException("Airwallex assigns the intent ID.");
+        string? selection = ResolveCheckoutMethod(request);
         string? account = ResolveAccount(request.ProviderOptions, null);
         var awxOptions = request.ProviderOptions as AirwallexPaymentOptions;
 
@@ -90,7 +89,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         return MapToPaymentResult(response, request.MerchantOrderId, request.Amount, new PaymentIdentifiers
         {
             ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId, PaymentAttemptId = request.PaymentAttemptId,
-            ProviderOrderId = response.Id, ProviderRequestId = requestId, AccountId = account
+            ProviderOrderId = response.Id, ProviderRequestId = requestId, AccountId = account, PaymentMethodCode = selection
         });
     }
 
@@ -112,7 +111,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         return MapToPaymentResult(response, request.MerchantOrderId, request.ExpectedAmount, new PaymentIdentifiers
         {
             ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId, PaymentAttemptId = request.Payment?.PaymentAttemptId,
-            ProviderOrderId = id, ProviderRequestId = request.Payment?.ProviderRequestId ?? response.RequestId, AccountId = account
+            ProviderOrderId = id, ProviderRequestId = request.Payment?.ProviderRequestId ?? response.RequestId, AccountId = account,
+            PaymentMethodCode = request.Payment?.PaymentMethodCode
         });
     }
 
@@ -209,7 +209,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         var list = new List<AvailablePaymentMethod>(items.Count);
         foreach (var item in items)
         {
-            if (query.ActiveOnly && !item.Active)
+            if ((query.ActiveOnly && !item.Active) ||
+                (_options.CheckoutMethodCodes != null && !_options.CheckoutMethodCodes.Contains(item.Name)))
             {
                 continue;
             }
@@ -226,12 +227,19 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
                 }
             }
 
+            if ((query.TransactionCurrency.HasValue && currencies.Count > 0 && !currencies.Contains(query.TransactionCurrency.Value)) ||
+                (!string.IsNullOrWhiteSpace(query.CountryCode) && item.CountryCodes is { Count: > 0 } &&
+                    !item.CountryCodes.Contains(query.CountryCode!, StringComparer.OrdinalIgnoreCase))) continue;
             list.Add(new AvailablePaymentMethod
             {
                 ProviderKey = ProviderKey,
                 MethodCode = item.Name,
+                RequiresClientSelection = true,
+                RequiresExplicitProvider = !Descriptor.Methods.Any(m => m.MethodCode == item.Name) ||
+                    (query.TransactionCurrency.HasValue && !Descriptor.SupportedCurrencies.Contains(query.TransactionCurrency.Value)) ||
+                    (!string.IsNullOrWhiteSpace(query.CountryCode) && !Descriptor.SupportedCountries.Contains(query.CountryCode!, StringComparer.OrdinalIgnoreCase)),
                 DisplayName = string.IsNullOrWhiteSpace(item.DisplayName) ? item.Name : item.DisplayName!,
-                Category = InferMethodCategory(item.Name, item.Flows),
+                Category = InferMethodCategory(item.Name),
                 TransactionMode = string.IsNullOrWhiteSpace(item.TransactionMode) ? "oneoff" : item.TransactionMode!,
                 Flows = item.Flows is not null ? item.Flows.ToArray() : Array.Empty<string>(),
                 SupportedCurrencies = currencies,
@@ -362,7 +370,21 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         return _options.OnBehalfOfAccountId ?? account;
     }
 
-    private static PaymentMethodType InferMethodCategory(string methodName, List<string>? flows)
+    private string? ResolveCheckoutMethod(CreatePaymentRequest request)
+    {
+        string? code = request.PaymentMethodCode;
+        if (code == null && request.PreferredMethod == PaymentMethodType.Any) return null;
+        var available = Descriptor.Methods.Where(m =>
+            (code == null || m.MethodCode == code) &&
+            (request.PreferredMethod == PaymentMethodType.Any || request.PreferredMethod == m.Category)).ToArray();
+        if (available.Length == 1) return available[0].MethodCode;
+        if (_options.CheckoutMethodCodes == null && !string.IsNullOrWhiteSpace(code) &&
+            (request.PreferredMethod == PaymentMethodType.Any || InferMethodCategory(code!) == request.PreferredMethod))
+            return code;
+        throw new ArgumentException("Select a single enabled Airwallex method code matching the request.");
+    }
+
+    private static PaymentMethodType InferMethodCategory(string methodName)
     {
         string lower = methodName.ToLowerInvariant();
         if (lower == "card" || lower.Contains("card"))
@@ -373,7 +395,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         {
             return PaymentMethodType.BankTransfer;
         }
-        if (flows is not null && flows.Contains("qrcode"))
+        if (lower.Contains("qr"))
         {
             return PaymentMethodType.QrCode;
         }
@@ -464,7 +486,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             throw new PaymentProtocolException("Airwallex payment does not match the order.", ProviderKey);
         PaymentNextAction nextAction;
 
-        if (response.NextAction is not null && !string.IsNullOrWhiteSpace(response.NextAction.Url))
+        if (response.NextAction is not null && (!string.IsNullOrWhiteSpace(response.NextAction.Url) ||
+            !string.IsNullOrWhiteSpace(response.NextAction.QrCode)))
         {
             nextAction = new PaymentNextAction
             {
@@ -489,9 +512,11 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             MerchantOrderId = order,
             Identifiers = identifiers,
             ProviderTransactionId = response.Id,
-            Status = MapPaymentStatus(response.Status),
+            Status = response.Status == "REQUIRES_PAYMENT_METHOD" && nextAction.ActionType != NextActionType.None
+                ? PaymentStatus.RequiresAction : MapPaymentStatus(response.Status),
             Amount = amount,
-            NextAction = nextAction,
+            NextAction = identifiers.PaymentMethodCode == null || nextAction.ActionType == NextActionType.None
+                ? nextAction : nextAction with { PaymentMethodCode = identifiers.PaymentMethodCode },
             RawStatusCode = response.Status
         };
     }

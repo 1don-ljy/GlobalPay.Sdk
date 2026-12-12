@@ -53,6 +53,9 @@ public sealed class AirwallexOptions
     /// Routing priority when multiple providers match a route criteria (lower value = higher priority).
     /// </summary>
     public int Priority { get; set; } = 100;
+    /// <summary>Contracted client checkout methods. If omitted, only card is automatically routed.</summary>
+    public IReadOnlyList<string>? CheckoutMethodCodes { get; set; }
+
     public int MaxConfigurationPages { get; set; } = 100;
 
     public string GetEffectiveBaseUrl() =>
@@ -60,10 +63,19 @@ public sealed class AirwallexOptions
             ? CustomBaseUrl!.TrimEnd('/')
             : (UseSandbox ? SandboxBaseUrl : ProductionBaseUrl);
 
-    internal AirwallexOptions Snapshot() => (AirwallexOptions)MemberwiseClone();
+    internal AirwallexOptions Snapshot()
+    {
+        var copy = (AirwallexOptions)MemberwiseClone();
+        copy.CheckoutMethodCodes = CheckoutMethodCodes?.ToArray();
+        return copy;
+    }
 
     public void Validate()
     {
+        if (CheckoutMethodCodes != null && (CheckoutMethodCodes.Count == 0 ||
+            CheckoutMethodCodes.Any(string.IsNullOrWhiteSpace) ||
+            CheckoutMethodCodes.Distinct(StringComparer.OrdinalIgnoreCase).Count() != CheckoutMethodCodes.Count))
+            throw new ArgumentException("Specify distinct, nonempty checkout products.");
         if (MaxConfigurationPages <= 0) throw new ArgumentOutOfRangeException(nameof(MaxConfigurationPages));
         if (UtcNow is null) throw new ArgumentNullException(nameof(UtcNow));
         if (EnableWebhooks == true && !CanVerify)
