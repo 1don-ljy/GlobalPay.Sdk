@@ -12,7 +12,7 @@ namespace GlobalPay.Providers.Airwallex;
 /// Features automatic OAuth2 bearer token caching & refresh, PaymentIntents API, Refunds API,
 /// dynamic PaymentMethodTypes & Banks query APIs, and HMAC-SHA256 webhook verification (x-timestamp + raw body).
 /// </summary>
-public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider, IWebhookNotificationProvider
+public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider, IWebhookNotificationProvider, IPaymentMerchantIdentity
 {
     public const string TimestampHeaderName = "x-timestamp";
     public const string SignatureHeaderName = "x-signature";
@@ -25,6 +25,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     private volatile BearerToken? _token;
 
     public PaymentProviderKey ProviderKey => _options.ProviderKey;
+    string IPaymentMerchantIdentity.MerchantId => _options.ClientId;
+    string? IPaymentMerchantIdentity.AccountId => _options.OnBehalfOfAccountId;
     public PaymentProviderDescriptor Descriptor { get; }
 
     public AirwallexPaymentProvider(IPaymentHttpTransport transport, AirwallexOptions options)
@@ -33,18 +35,25 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         _options = options?.Snapshot() ?? throw new ArgumentNullException(nameof(options));
         _options.Validate();
 
-        var checkout = (_options.CheckoutMethodCodes ?? new[] { "card" }).Select(code => new AvailablePaymentMethod
+        Descriptor = Describe(_options);
+    }
+
+    /// <summary>Project the merchant's checkout settings without requiring any credentials.</summary>
+    public static PaymentProviderDescriptor Describe(AirwallexOptions options)
+    {
+        if (options == null) throw new ArgumentNullException(nameof(options));
+        var checkout = (options.CheckoutMethodCodes ?? new[] { "card" }).Select(code => new AvailablePaymentMethod
         {
-            ProviderKey = ProviderKey, MethodCode = code, DisplayName = code,
+            ProviderKey = options.ProviderKey, MethodCode = code, DisplayName = code,
             Category = InferMethodCategory(code), RequiresClientSelection = true
         }).ToArray();
-        Descriptor = new PaymentProviderDescriptor
+        return new PaymentProviderDescriptor
         {
-            ProviderKey = _options.ProviderKey,
+            ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.Airwallex,
-            UseSandbox = _options.UseSandbox,
+            UseSandbox = options.UseSandbox,
             DisplayName = "Airwallex Global Payments",
-            Priority = _options.Priority,
+            Priority = options.Priority,
             SupportedCountries = new[] { "US", "GB", "SG", "HK", "AU", "EU", "VN", "JP" },
             SupportedCurrencies = new[]
             {
@@ -544,7 +553,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
 /// <summary>
 /// Fluent builder extensions for registering Airwallex on both <see cref="PaymentGatewayBuilder"/> and DI <c>GlobalPayServiceBuilder</c>.
 /// </summary>
-public static class AirwallexGatewayBuilderExtensions
+public static partial class AirwallexGatewayBuilderExtensions
 {
     public static TBuilder AddAirwallex<TBuilder>(
         this TBuilder builder,
@@ -554,6 +563,7 @@ public static class AirwallexGatewayBuilderExtensions
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (options is null) throw new ArgumentNullException(nameof(options));
 
+        if (builder is IPaymentRegistrationBuilder registrations) RegisterOperations(registrations);
         var snapshot = options.Snapshot();
         builder.AddProvider(transport => new AirwallexPaymentProvider(transport, snapshot));
         return builder;

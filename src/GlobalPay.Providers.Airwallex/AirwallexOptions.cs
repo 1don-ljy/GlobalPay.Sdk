@@ -97,8 +97,9 @@ public sealed class AirwallexOptions
 /// <summary>
 /// Airwallex-specific per-request options (Escape Hatch).
 /// </summary>
-public sealed record AirwallexPaymentOptions : IProviderPaymentOptions
+public sealed record AirwallexPaymentOptions : IPaymentAccountOptions
 {
+    string? IPaymentAccountOptions.AccountId => OnBehalfOfAccountId;
     public PaymentProviderKey ProviderKey => PaymentProviders.Airwallex;
 
     /// <summary>
