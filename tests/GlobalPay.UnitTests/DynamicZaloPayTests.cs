@@ -44,6 +44,9 @@ public sealed class DynamicZaloPayTests
         {
             MerchantOrderId = "o", PaymentAttemptId = "attempt", ProviderOrderId = id, Amount = Money.Vnd(50000)
         };
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            gateway.CreatePaymentAsync(binding, request with { ProviderOrderId = null }));
+        Assert.Empty(handler.Requests);
         var created = await gateway.CreatePaymentAsync(binding, request);
         var paid = await gateway.QueryPaymentAsync(binding, new QueryPaymentRequest
         {
@@ -55,6 +58,10 @@ public sealed class DynamicZaloPayTests
             MerchantOrderId = "o", MerchantRefundId = "r", ProviderRefundRequestId = refundId,
             RefundAmount = request.Amount, Payment = paid.Identifiers
         };
+        var missing = refund with { ProviderRefundRequestId = null };
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.ValidateZaloPayRefundAsync(binding, missing));
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.RefundAsync(binding, missing));
+        Assert.Equal(2, handler.Requests.Count);
         await gateway.ValidateZaloPayRefundAsync(binding, refund);
         var result = await gateway.RefundAsync(binding, refund);
         Assert.Equal(RefundStatus.Pending, result.Status);

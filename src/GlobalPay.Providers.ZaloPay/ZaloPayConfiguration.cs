@@ -84,8 +84,9 @@ public static partial class ZaloPayGatewayBuilderExtensions
         RefundRequest request, CancellationToken cancellationToken = default)
     {
         if (request == null) throw new ArgumentNullException(nameof(request));
-        if (request.Payment?.Binding is { } original && original != binding)
+        if ((request.Binding != null && request.Binding != binding) ||
+            (request.Payment?.Binding is { } original && original != binding))
             throw new ArgumentException("The payment belongs to another registration.", nameof(request));
-        await gateway.ExecuteAsync(binding, ValidateRefund, request, cancellationToken).ConfigureAwait(false);
+        await gateway.ExecuteAsync(binding, ValidateRefund, request with { Binding = binding }, cancellationToken).ConfigureAwait(false);
     }
 }

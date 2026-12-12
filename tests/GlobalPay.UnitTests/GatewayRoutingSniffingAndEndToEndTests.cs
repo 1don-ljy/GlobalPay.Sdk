@@ -152,6 +152,8 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
             new CreatePaymentRequest
             {
                 MerchantOrderId = "ORD_ZP_1",
+                ProviderOrderId = await gateway.GenerateZaloPayOrderIdAsync(
+                    await gateway.BindingAsync(PaymentProviders.ZaloPay), "zp1"),
                 Amount = Money.Vnd(85_000)
             });
         Assert.Equal(PaymentProviders.ZaloPay, zaloResult.ProviderKey);

@@ -66,6 +66,8 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         if (request.ProviderOptions is not (null or ZaloPayPaymentOptions)) throw new ArgumentException("Expected ZaloPay options.");
         var zpOptions = request.ProviderOptions as ZaloPayPaymentOptions;
         var requestId = request.ResolveRequestId();
+        if (request.Binding != null && string.IsNullOrWhiteSpace(request.ProviderOrderId))
+            throw new ArgumentException("Reserve app_trans_id before gateway submission.", nameof(request));
         long appTime = zpOptions?.ExplicitAppTimeMs ?? _options.UtcNow().ToUnixTimeMilliseconds();
         long amount = request.Amount.ToMinorUnits();
         string appTransId = request.ProviderOrderId ?? FormatAppTransId(requestId ?? request.MerchantOrderId, appTime);
@@ -258,6 +260,8 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         long amount = request.RefundAmount.ToMinorUnits();
         if (amount < _options.MinimumRefundVnd || amount > _options.MaximumRefundVnd)
             throw new ArgumentOutOfRangeException(nameof(request), "ZaloPay refund outside configured limits.");
+        if (request.Binding != null && string.IsNullOrWhiteSpace(request.ProviderRefundRequestId))
+            throw new ArgumentException("Reserve m_refund_id before gateway submission.", nameof(request));
         string id = request.ProviderRefundRequestId ?? FormatRefundId(request.MerchantRefundId, timestamp);
         ValidateRefundId(id, timestamp, submitting: true);
         return (transaction!, amount, id);
