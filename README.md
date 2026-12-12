@@ -1,36 +1,20 @@
 # GlobalPay SDK
 
-**GlobalPay** is a lightweight, high-performance, multi-channel international payment SDK for .NET. It provides a unified abstraction over global and regional payment gateways (such as **Airwallex**, **MoMo**, and **ZaloPay**) while preserving type-safe access to channel-exclusive capabilities.
+GlobalPay supports Airwallex, MoMo and ZaloPay on .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8. Install the provider packages you need. The SDK keeps configuration snapshots, HTTP pools and per-registration bearer tokens. Your application owns transaction storage, reconciliation and fulfillment.
 
-## Key Features
+**Upgrading an existing integration?** Read the [migration notes](MIGRATION.md) before enabling ZaloPay refunds. An accepted submission now remains pending until a status query confirms the outcome.
 
-- **Wide Runtime Support**: Targets `.NET 8.0`, `.NET Standard 2.0`, and `.NET Framework 4.6.2`.
-- **100% Native AOT & Trimming Ready**: Zero reflection. Uses `System.Text.Json` Source Generators (`JsonSerializerContext`) across all providers.
-- **Modular Provider Packages**: Install only the payment channels you need (`GlobalPay.Providers.Airwallex`, `GlobalPay.Providers.Momo`, `GlobalPay.Providers.ZaloPay`).
-- **Dual Dispatch Modes**:
-  - **Explicit Provider Key**: Dispatch directly to `PaymentProviders.Airwallex`, `PaymentProviders.Momo`, `PaymentProviders.ZaloPay`, or multi-merchant custom keys.
-  - **Rule-Based Smart Routing**: Resolve the optimal provider automatically by `Currency`, `CountryCode`, `PaymentMethodType`, and `WalletBrand`.
-- **Dual-Mode Webhook Engine**: Verify webhooks explicitly by provider key, or let `DetectAndVerifyWebhookAsync` automatically sniff the originating provider from headers/payload and verify its HMAC signature in constant time.
-- **ISO 4217 Financial Primitives**: Built-in `Money` and `Currency` value objects prevent floating-point rounding errors and enforce currency decimal scales (e.g., `VND`/`JPY` 0 decimals, `USD` 2 decimals).
-- **Zero-Reflection Escape Hatches**: Downcast via `gateway.GetProvider<IAirwallexPaymentProvider>(...)` or pass `IProviderPaymentOptions` without polluting the core contract.
+| Package | Responsibility |
+| --- | --- |
+| GlobalPay.Core | Money, payment contracts, registry, routing, transport and HMAC utilities |
+| GlobalPay.Extensions.DependencyInjection | Named HTTP clients and DI registration |
+| GlobalPay.Providers.Airwallex | PaymentIntents, connected accounts, refund events and checkout configuration |
+| GlobalPay.Providers.Momo | MoMo v2 payments, refunds and signed IPNs |
+| GlobalPay.Providers.ZaloPay | Orders, callbacks, refund submission and reconciliation |
 
----
+## Registration
 
-## Packages
-
-| Package | Description |
-| :--- | :--- |
-| `GlobalPay.Core` | Core abstractions (`IPaymentGateway`, `IPaymentProvider`), `Money`, router, HTTP transport, and constant-time crypto helpers. |
-| `GlobalPay.Extensions.DependencyInjection` | `IServiceCollection` and `IHttpClientFactory` integration (`services.AddGlobalPay()`). |
-| `GlobalPay.Providers.Airwallex` | Airwallex international gateway (OAuth2 token caching, PaymentIntents, Refunds, Webhooks, dynamic payment methods & bank lists). |
-| `GlobalPay.Providers.Momo` | Vietnam MoMo v2 e-wallet provider (create, query, refund, IPN webhook verification). |
-| `GlobalPay.Providers.ZaloPay` | Vietnam ZaloPay v2 provider (create, query, refund, MAC callback verification). |
-
----
-
-## Quick Start
-
-### 1. Register with Dependency Injection (.NET Core / .NET 8)
+The C# blocks below compile together. Supply secrets from the host's secret store. Register a distinct key for each merchant and environment. Keys ignore case. Register new instances to rotate credentials. Resolve `IPaymentGateway` during startup to validate DI registrations.
 
 ```csharp
 using GlobalPay;
@@ -38,125 +22,181 @@ using GlobalPay.DependencyInjection;
 using GlobalPay.Providers.Airwallex;
 using GlobalPay.Providers.Momo;
 using GlobalPay.Providers.ZaloPay;
+using Microsoft.Extensions.DependencyInjection;
 
-services.AddGlobalPay(http =>
+public static partial class Examples
 {
-    http.Timeout = TimeSpan.FromSeconds(30);
-})
-.AddAirwallex(o =>
-{
-    o.ClientId = configuration["Airwallex:ClientId"]!;
-    o.ApiKey = configuration["Airwallex:ApiKey"]!;
-    o.WebhookSecret = configuration["Airwallex:WebhookSecret"]!;
-    o.UseSandbox = true;
-})
-.AddMomo(o =>
-{
-    o.PartnerCode = configuration["Momo:PartnerCode"]!;
-    o.AccessKey = configuration["Momo:AccessKey"]!;
-    o.SecretKey = configuration["Momo:SecretKey"]!;
-    o.UseSandbox = true;
-})
-.AddZaloPay(o =>
-{
-    o.AppId = 2553;
-    o.Key1 = configuration["ZaloPay:Key1"]!;
-    o.Key2 = configuration["ZaloPay:Key2"]!;
-    o.UseSandbox = true;
-});
-```
-
-### 2. Standalone Builder (.NET Framework 4.6.2 / Non-DI Apps)
-
-```csharp
-IPaymentGateway gateway = new PaymentGatewayBuilder()
-    .AddAirwallex(o => { o.ClientId = "..."; o.ApiKey = "..."; })
-    .AddMomo(o => { o.PartnerCode = "..."; o.AccessKey = "..."; o.SecretKey = "..."; })
-    .AddZaloPay(o => { o.AppId = 2553; o.Key1 = "..."; o.Key2 = "..."; })
-    .Build();
-```
-
----
-
-## Usage Examples
-
-### Create Payment (Explicit Provider or Smart Routing)
-
-```csharp
-var request = new CreatePaymentRequest
-{
-    MerchantOrderId = "ORD_20261212_001",
-    Amount = Money.Vnd(50_000),
-    Description = "VIP Subscription",
-    ReturnUrl = "https://merchant.example.com/return",
-    NotifyUrl = "https://merchant.example.com/webhooks/payment"
-};
-
-// Mode A: Explicit Provider Key
-PaymentResult explicitResult = await gateway.CreatePaymentAsync(PaymentProviders.Momo, request);
-
-// Mode B: Automatic Rule-Based Routing (resolves MoMo for VN + VND + momo wallet)
-PaymentResult routedResult = await gateway.CreatePaymentByRouteAsync(
-    new PaymentRouteCriteria
+    public static void Register(IServiceCollection services, Func<string, string> secret,
+        TimeSpan deliveryTolerance, int zaloAppId)
     {
-        CountryCode = "VN",
-        Currency = Currency.VND,
-        PaymentMethod = PaymentMethodType.Wallet,
-        WalletBrand = "momo"
-    },
-    request);
+        services.AddGlobalPay(http => http.Timeout = TimeSpan.FromSeconds(30))
+            .AddAirwallex(o =>
+            {
+                o.ClientId = secret("AWX_CLIENT");
+                o.ApiKey = secret("AWX_API_KEY");
+                o.EnableWebhooks = true;
+                o.WebhookSecret = secret("AWX_WEBHOOK_SECRET");
+                o.WebhookAccountId = secret("AWX_WEBHOOK_ACCOUNT");
+                o.WebhookTimestampTolerance = deliveryTolerance;
+                o.CheckoutMethodCodes = new[] { "card" };
+            })
+            .AddMomo(o =>
+            {
+                o.PartnerCode = secret("MOMO_PARTNER");
+                o.AccessKey = secret("MOMO_ACCESS");
+                o.SecretKey = secret("MOMO_SECRET");
+            })
+            .AddZaloPay(o =>
+            {
+                o.AppId = zaloAppId;
+                o.Key1 = secret("ZALO_KEY1");
+                o.Key2 = secret("ZALO_KEY2");
+            });
+    }
 
-// Inspect NextAction (RedirectUrl, QrCode, DeepLink, or ClientSecret)
-if (routedResult.NextAction.Type == PaymentNextActionType.RedirectUrl)
-{
-    string checkoutUrl = routedResult.NextAction.RedirectUrl!;
+    public static IPaymentGateway Standalone(ZaloPayOptions merchant) =>
+        new PaymentGatewayBuilder().AddZaloPay(merchant).Build();
 }
 ```
 
-### Unified Webhook Verification (Explicit & Auto-Sniffing)
+Providers default to the sandbox. For a payment-only Airwallex instance omit the webhook secret or set `EnableWebhooks = false`. Set `OnBehalfOfAccountId` on the registration for platform payments. A host authorizing different connected accounts per request must persist the selected account and pass the saved identity to queries and refunds.
+
+## Create and query
+
+Persist the provider key, environment, merchant order, attempt, native request or order ID and original amount **before** sending. The example uses MoMo and a saved attempt ID as its channel order ID. For routing, resolve and persist the key before creating the order. Retry reconciliation against that same registration after a timeout.
 
 ```csharp
-var rawContext = new WebhookRawContext
+public static partial class Examples
 {
-    RawBodyBytes = requestBodyBytes,
-    Headers = requestHeadersDictionary
-};
+    public static PaymentProviderKey ChooseMoMo(IPaymentGateway gateway, Money amount) =>
+        gateway.ResolveProviderKey(new PaymentRouteCriteria
+        {
+            CountryCode = "VN", Amount = amount, UseSandbox = true,
+            PaymentMethod = PaymentMethodType.Wallet, WalletBrand = "momo"
+        });
 
-// Auto-detects whether Airwallex, MoMo, or ZaloPay sent the callback and verifies its signature
-WebhookEvent webhookEvent = await gateway.DetectAndVerifyWebhookAsync(rawContext);
+    public static async Task<PaymentResult> SubmitAsync(IPaymentGateway gateway,
+        PaymentProviderKey savedKey, string order, string attempt, decimal savedVnd,
+        string returnUrl, string notifyUrl, Action<string> showCheckout)
+    {
+        var created = await gateway.CreatePaymentAsync(savedKey, new CreatePaymentRequest
+        {
+            MerchantOrderId = order, PaymentAttemptId = attempt, ProviderRequestId = attempt,
+            Amount = Money.FromMajorExact(savedVnd, Currency.VND),
+            PreferredMethod = PaymentMethodType.Wallet, ReturnUrl = returnUrl, NotifyUrl = notifyUrl
+        });
+        if (created.Status == PaymentStatus.RequiresAction &&
+            created.NextAction.ActionType == NextActionType.RedirectUrl)
+            showCheckout(created.NextAction.RedirectUrl!);
+        return created;
+    }
 
-if (webhookEvent.Status == PaymentStatus.Succeeded)
-{
-    // Fulfill order using webhookEvent.MerchantOrderId and webhookEvent.Amount
+    public static Task<PaymentResult> QueryAsync(IPaymentGateway gateway, PaymentIdentifiers saved,
+        string order, Money original) =>
+        gateway.QueryPaymentAsync(saved.ProviderKey, new QueryPaymentRequest
+        {
+            MerchantOrderId = order, Payment = saved, ExpectedAmount = original
+        });
 }
 ```
 
-### Accessing Provider-Exclusive Capabilities
+Persist `created.Identifiers` when available. If the create response is lost, recover from the pre-saved record. With Airwallex, reuse the same UUID `ProviderRequestId` and identical payload if the PaymentIntent ID is still unknown. Keep `Authorized`, `Pending` and `RequiresAction` out of fulfillment.
+
+## Webhook handling
+
+Bind the URL to a server-side registration key. Preserve the unmodified request bytes. Automatic detection rejects ambiguous registrations. The following MoMo example takes an order from the host's store and an atomic persistence operation. Return the channel acknowledgement only after that operation commits.
 
 ```csharp
-// Downcast to IAirwallexPaymentProvider with zero reflection
-var airwallex = gateway.GetProvider<IAirwallexPaymentProvider>(PaymentProviders.Airwallex);
+public static partial class Examples
+{
+    public static async Task<int> HandleMoMoAsync(IPaymentGateway gateway, PaymentProviderKey boundKey,
+        ReadOnlyMemory<byte> bytes, IReadOnlyDictionary<string, string> headers,
+        string savedOrderId, Money original, Func<WebhookEvent, Task> applyOnce)
+    {
+        var input = new WebhookRawContext { RawBody = bytes, Headers = headers };
+        var evt = await gateway.VerifyAndParseWebhookAsync(boundKey, input);
+        if (evt.ProviderKey != boundKey || evt.Identifiers?.ProviderOrderId != savedOrderId ||
+            evt.Amount != original)
+            throw new InvalidOperationException("Review the signed event against the saved order.");
+        if (evt.PaymentStatus == PaymentStatus.Succeeded &&
+            string.IsNullOrWhiteSpace(evt.Identifiers?.ProviderTransactionId))
+            throw new InvalidOperationException("Missing settlement identity.");
+        // In one transaction, deduplicate by environment, bound key and EventId,
+        // enforce monotonic state and enqueue fulfillment once for a confirmed order.
+        await applyOnce(evt);
+        return evt.RecommendedAckStatusCode;
+    }
 
-IReadOnlyList<AirwallexBankInfo> banks = await airwallex.GetAvailableBanksAsync(
-    paymentMethodType: "online_banking",
-    countryCode: "VN");
+    public static Task<WebhookNotification> VerifyAirwallexAsync(IPaymentGateway gateway,
+        PaymentProviderKey boundKey, WebhookRawContext input) =>
+        gateway.GetProvider<IWebhookNotificationProvider>(boundKey).VerifyNotificationAsync(input);
+}
 ```
 
----
+Dispatch Airwallex `PaymentNotification` and `RefundNotification` to separate records. A verified `UnsupportedNotification` can be logged and acknowledged without mutating either record. A signature error must follow the failure path. The payment-only API throws `NonPaymentWebhookException` for a verified non-payment event.
 
-## Building & Running Tests
+## ZaloPay refunds
+
+The [SQLite host example](samples/Host/ZaloPayHost.cs) implements pre-send persistence, matching, event deduplication, a fulfillment outbox and concurrent refund reservations. Its [lifecycle tests](tests/GlobalPay.UnitTests/HostLifecycleTests.cs) use recorded HTTP responses. The host schedules pending work and handles manual review.
+
+```csharp
+public static partial class Examples
+{
+    public static async Task<RefundResult?> SubmitRefundAsync(IPaymentGateway gateway,
+        PaymentIdentifiers confirmed, string order, string refund, Money amount,
+        Func<RefundRequest, Task<bool>> reserveAndSaveOnce)
+    {
+        var provider = gateway.GetProvider<ZaloPayPaymentProvider>(confirmed.ProviderKey);
+        var request = new RefundRequest
+        {
+            MerchantOrderId = order, MerchantRefundId = refund, Payment = confirmed,
+            RefundAmount = amount, ProviderRefundRequestId = provider.GenerateRefundRequestId(refund)
+        };
+        // Only the first successful reservation can send. Reconcile duplicates using the saved ID.
+        if (!await reserveAndSaveOnce(request)) return null;
+        return await provider.RefundAsync(request);
+    }
+
+    public static Task<RefundQueryResult> ReconcileAsync(IPaymentGateway gateway,
+        PaymentProviderKey savedKey, string merchantRefundId, string savedChannelId) =>
+        gateway.GetProvider<IRefundQueryProvider>(savedKey).QueryRefundAsync(new QueryRefundRequest
+        {
+            MerchantRefundId = merchantRefundId, ProviderRefundRequestId = savedChannelId
+        });
+}
+```
+
+Use the original `m_refund_id` even after midnight in Vietnam. Preserve the reservation for pending, missing, contradictory or unverified results. Record the raw codes. A response without a confirmed amount leaves `ConfirmedAmount` null.
+
+## Checkout and diagnostics
+
+Select both `Category` and `MethodCode` from the same registration. Pass them as `PreferredMethod` and `PaymentMethodCode`. Airwallex's client checkout receives `NextAction.PaymentMethodCode` together with the client secret. Use `GetPaymentMethodsReportAsync` to inspect `IsComplete` and `Failures` before showing a partial list. The original aggregate fails on the first error.
+
+```csharp
+public static partial class Examples
+{
+    public static Task<IReadOnlyList<AirwallexBankInfo>> BanksAsync(IPaymentGateway gateway,
+        PaymentProviderKey key) =>
+        gateway.GetProvider<IAirwallexPaymentProvider>(key)
+            .GetAvailableBanksAsync("online_banking", countryCode: "VN");
+}
+```
+
+## Build and verify on Windows x64
+
+Install the .NET SDK, .NET 8 runtime and Visual Studio C++ desktop tools. Run PowerShell 7 from the repository root. Each smoke executable must exit with code zero.
 
 ```powershell
-# Build all target frameworks (net462, netstandard2.0, net8.0)
 dotnet build GlobalPay.sln -c Release
-
-# Run unit tests
 dotnet test tests/GlobalPay.UnitTests/GlobalPay.UnitTests.csproj -c Release
-
-# Run Trimming / Native AOT verification
-dotnet run --project tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj -c Release
+./eng/Verify-Readme.ps1
+./eng/Verify-Packages.ps1
+$smoke = "tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj"
+dotnet run --project $smoke -c Release
+dotnet publish $smoke -c Release -r win-x64 --self-contained true -p:SmokePublishMode=Trimmed -o artifacts/smoke/trim
+& ./artifacts/smoke/trim/GlobalPay.AotSmokeTest.exe
+dotnet publish $smoke -c Release -r win-x64 --self-contained true -p:SmokePublishMode=NativeAot -o artifacts/smoke/aot
+& ./artifacts/smoke/aot/GlobalPay.AotSmokeTest.exe
 ```
 
-## Contributing & Architecture Guidelines
-
-Please read [AGENTS.md](./AGENTS.md) before contributing or adding a new payment provider. It documents the strict architectural invariants (zero reflection, source-generated JSON contexts, multi-targeting polyfills, constant-time signature checks, and capability interfaces).
+See [AGENTS.md](AGENTS.md) for dependency, serialization and contribution rules. The offline fixtures exercise SDK behavior. Merchant sandbox testing is a separate release gate.
