@@ -33,11 +33,17 @@ public sealed class DefaultPaymentRouter : IPaymentRouter
         if (!string.IsNullOrWhiteSpace(criteria.WalletBrand) &&
             (criteria.PaymentMethod is not (PaymentMethodType.Any or PaymentMethodType.Wallet or PaymentMethodType.QrCode) ||
              !desc.SupportedWalletBrands.Contains(criteria.WalletBrand!, StringComparer.OrdinalIgnoreCase))) return false;
+        var method = EffectiveMethod(criteria);
         if (desc.Methods.Count != 0)
             return desc.Methods.Any(m => m.IsActive && m.SupportsAmount(criteria.Amount) &&
-                (criteria.PaymentMethod == PaymentMethodType.Any || m.Category == criteria.PaymentMethod) &&
+                (method == PaymentMethodType.Any || m.Category == method) &&
+                (!m.RequiresClientSelection || string.IsNullOrWhiteSpace(criteria.WalletBrand) ||
+                    string.Equals(m.MethodCode, criteria.WalletBrand, StringComparison.OrdinalIgnoreCase)) &&
                 (criteria.PaymentMethodCode == null || criteria.PaymentMethodCode == m.MethodCode));
-        return criteria.PaymentMethod == PaymentMethodType.Any || desc.SupportedMethods.Count == 0 ||
-            desc.SupportedMethods.Contains(criteria.PaymentMethod);
+        return method == PaymentMethodType.Any || desc.SupportedMethods.Count == 0 || desc.SupportedMethods.Contains(method);
     }
+
+    internal static PaymentMethodType EffectiveMethod(PaymentRouteCriteria criteria) =>
+        criteria.PaymentMethod == PaymentMethodType.Any && !string.IsNullOrWhiteSpace(criteria.WalletBrand)
+            ? PaymentMethodType.Wallet : criteria.PaymentMethod;
 }

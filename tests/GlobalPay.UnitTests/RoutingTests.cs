@@ -31,6 +31,23 @@ public sealed class RoutingTests
     }
 
     [Fact]
+    public async Task WalletBrandCannotFallThroughToDefaultCardProduct()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            """{"orderId":"o","requestId":"o","amount":50000,"resultCode":0,"payUrl":"https://pay.example"}"""));
+        using var client = new HttpClient(handler);
+        var options = Momo("shop");
+        options.DefaultRequestType = "payWithCC";
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client)).AddMomo(options).Build();
+        var route = new PaymentRouteCriteria { WalletBrand = "momo" };
+        var request = new CreatePaymentRequest { MerchantOrderId = "o", Amount = Money.Vnd(50000) };
+        await gateway.CreatePaymentByRouteAsync(route, request);
+        Assert.Contains("\"requestType\":\"captureWallet\"", handler.Requests.Single().Body);
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentByRouteAsync(route, request with { PaymentMethodCode = "payWithCC" }));
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
     public async Task RouteSelectsQrAndRejectsInconsistentArgumentsBeforeSending()
     {
         var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(

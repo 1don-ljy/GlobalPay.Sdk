@@ -149,7 +149,7 @@ public sealed class PaymentGateway : IPaymentGateway
         }
         return provider.CreatePaymentAsync(request with
         {
-            PreferredMethod = effective.PaymentMethod, PaymentMethodCode = code
+            PreferredMethod = DefaultPaymentRouter.EffectiveMethod(effective), PaymentMethodCode = code
         }, cancellationToken);
     }
 
