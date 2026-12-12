@@ -23,7 +23,7 @@ public class GlobalPayException : Exception
 /// <summary>
 /// Thrown when an HTTP call to a payment provider returns an error status or fails transport.
 /// </summary>
-public sealed class PaymentApiException : GlobalPayException
+public class PaymentApiException : GlobalPayException
 {
     public int HttpStatusCode { get; }
     public string? RawResponseBody { get; }
@@ -40,6 +40,14 @@ public sealed class PaymentApiException : GlobalPayException
         HttpStatusCode = httpStatusCode;
         RawResponseBody = rawResponseBody;
     }
+}
+
+/// <summary>Malformed response or identity mismatch. Reconcile the original request before retrying.</summary>
+public sealed class PaymentProtocolException : PaymentApiException
+{
+    public PaymentProtocolException(string message, PaymentProviderKey providerKey, Exception? innerException = null,
+        int httpStatusCode = 200, string? rawResponseBody = null)
+        : base(message, providerKey, httpStatusCode, "INVALID_RESPONSE", rawResponseBody, innerException) { }
 }
 
 /// <summary>

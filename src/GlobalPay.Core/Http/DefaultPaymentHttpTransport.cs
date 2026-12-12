@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -29,7 +30,17 @@ public readonly record struct PaymentHttpTrace(
     string HttpMethod,
     Uri RequestUri,
     int StatusCode,
-    TimeSpan Elapsed);
+    TimeSpan Elapsed)
+{
+    public string? CorrelationId { get; init; }
+    public string? ProviderCode { get; init; }
+}
+
+/// <summary>Opt-in channel status for diagnostics. Do not include payloads or credentials.</summary>
+public interface IPaymentResponseDiagnostics
+{
+    string? ProviderCode { get; }
+}
 
 /// <summary>
 /// Unified HTTP transport contract shared by all payment providers.
@@ -58,7 +69,7 @@ public interface IPaymentHttpTransport
 
 /// <summary>
 /// Default cross-framework implementation of <see cref="IPaymentHttpTransport"/>.
-/// Automatically manages connection pooling and DNS refresh on both .NET 8+ (SocketsHttpHandler) and .NET Framework 4.6.2.
+/// Uses pooled connections. On .NET Framework the host controls endpoint connection leases.
 /// </summary>
 public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
 {
@@ -145,73 +156,67 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
         JsonTypeInfo<TResponse> responseTypeInfo,
         CancellationToken cancellationToken)
     {
-        var startTime = DateTimeOffset.UtcNow;
-
+        var timer = Stopwatch.StartNew();
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(_options.Timeout);
-
-        HttpResponseMessage response;
+        int status = 0;
+        string? code = null;
+        TResponse? result = default;
         try
         {
-            response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            throw new PaymentApiException(
-                $"HTTP transport failed while calling provider '{providerKey}' at '{request.RequestUri}'.",
-                providerKey,
-                httpStatusCode: 0,
-                innerException: ex);
-        }
-
-        using (response)
-        {
-            string rawBody = response.Content is null
-                ? string.Empty
-                : await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-
-            var elapsed = DateTimeOffset.UtcNow - startTime;
-            _options.OnRequestCompleted?.Invoke(new PaymentHttpTrace(
-                providerKey,
-                request.Method.Method,
-                request.RequestUri!,
-                (int)response.StatusCode,
-                elapsed));
-
+            cancellationToken.ThrowIfCancellationRequested();
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, cts.Token)
+                .ConfigureAwait(false);
+            status = (int)response.StatusCode;
+            string body = response.Content is null ? string.Empty : await response.Content.ReadAsStringAsync().ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
-                throw new PaymentApiException(
-                    $"Provider '{providerKey}' returned non-success HTTP {(int)response.StatusCode} ({response.StatusCode}).",
-                    providerKey,
-                    (int)response.StatusCode,
-                    rawResponseBody: rawBody);
-            }
-
-            if (string.IsNullOrWhiteSpace(rawBody))
-            {
-                throw new PaymentApiException(
-                    $"Provider '{providerKey}' returned an empty response body.",
-                    providerKey,
-                    (int)response.StatusCode);
+                code = "HTTP_ERROR";
+                throw new PaymentApiException($"Provider '{providerKey}' returned HTTP {status}.", providerKey, status, code, body);
             }
 
             try
             {
-                TResponse? result = JsonSerializer.Deserialize(rawBody, responseTypeInfo);
-                return result ?? throw new PaymentApiException(
-                    $"Provider '{providerKey}' deserialized response to null.",
-                    providerKey,
-                    (int)response.StatusCode,
-                    rawResponseBody: rawBody);
+                result = JsonSerializer.Deserialize(body, responseTypeInfo);
+                if (result is null) throw new JsonException("Expected a non-null response.");
+                return result;
             }
-            catch (JsonException jsonEx)
+            catch (JsonException ex)
             {
-                throw new PaymentApiException(
-                    $"Failed to deserialize response from provider '{providerKey}'.",
-                    providerKey,
-                    (int)response.StatusCode,
-                    rawResponseBody: rawBody,
-                    innerException: jsonEx);
+                code = "INVALID_RESPONSE";
+                throw new PaymentProtocolException($"Invalid response from '{providerKey}'.", providerKey, ex, status, body);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            code = "CANCELLED";
+            throw;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or HttpRequestException or IOException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            code = cts.IsCancellationRequested || ex is OperationCanceledException or TimeoutException ? "TIMEOUT" : "NETWORK_ERROR";
+            throw new PaymentApiException($"HTTP transport failed for '{providerKey}' ({code}).", providerKey, status, code, innerException: ex);
+        }
+        finally
+        {
+            if (_options.OnRequestCompleted is { } trace)
+            {
+                try
+                {
+                    // Only expose the origin. Query strings and path segments can contain sensitive identifiers.
+                    var uri = request.RequestUri!;
+                    var origin = new UriBuilder(uri.Scheme, uri.Host, uri.Port).Uri;
+                    trace(new PaymentHttpTrace(providerKey, request.Method.Method, origin, status, timer.Elapsed)
+                    {
+                        CorrelationId = Guid.NewGuid().ToString("N"),
+                        ProviderCode = code ?? (result as IPaymentResponseDiagnostics)?.ProviderCode
+                    });
+                }
+                catch (Exception)
+                {
+                    // Observability must never change the result of a financial operation.
+                }
             }
         }
     }
@@ -226,13 +231,13 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
             MaxConnectionsPerServer = 128,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
         };
-        return new HttpClient(handler, disposeHandler: true);
+        return new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
 #else
         var handler = new HttpClientHandler
         {
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
         };
-        return new HttpClient(handler, disposeHandler: true);
+        return new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
 #endif
     }
 }
