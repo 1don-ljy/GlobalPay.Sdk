@@ -11,6 +11,7 @@ internal sealed class SmokeStore : IPaymentConfigurationStore, IPaymentRegistrat
     private AirwallexOptions Awx => new()
     {
         ClientId = "client", ApiKey = "key-" + Revision, OnBehalfOfAccountId = "acct",
+        WebhookManagement = new AirwallexWebhookCredentials("admin", "admin-key"),
         WebhookSecret = "secret", EnableWebhooks = true, WebhookTimestampTolerance = TimeSpan.FromMinutes(3)
     };
     private static MomoOptions Momo => new()

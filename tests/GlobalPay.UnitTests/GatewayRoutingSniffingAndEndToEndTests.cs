@@ -213,6 +213,8 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         Assert.Equal("ORD_AWX_101", awxEvt.MerchantOrderId);
         Assert.Equal(PaymentStatus.Succeeded, awxEvt.PaymentStatus);
         Assert.Equal(Money.Usd(120.50m), awxEvt.Amount);
+        Assert.Equal(200, awxEvt.RecommendedAckStatusCode);
+        Assert.Equal("""{"received":true}""", awxEvt.RecommendedAckBody);
 
         // 2. Verify MoMo IPN Webhook
         string momoSig = MomoPaymentProvider.ComputeIpnSignature(
@@ -241,6 +243,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         Assert.Equal(PaymentStatus.Succeeded, momoEvt.PaymentStatus);
         Assert.Equal(Money.Vnd(200_000), momoEvt.Amount);
         Assert.Equal(204, momoEvt.RecommendedAckStatusCode);
+        Assert.Equal(string.Empty, momoEvt.RecommendedAckBody);
 
         // 3. Verify ZaloPay Callback Webhook
         const string zaloInnerData = "{\"app_id\":2553,\"app_trans_id\":\"261211_ORD_ZP_303\",\"app_time\":1702290000000,\"app_user\":\"buyer1\",\"amount\":95000,\"embed_data\":\"{}\",\"item\":\"[]\",\"zp_trans_id\":261211000999,\"server_time\":1702290001000,\"channel\":38}";
@@ -254,6 +257,8 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         Assert.Equal("261211000999", zaloEvt.ProviderTransactionId);
         Assert.Equal(PaymentStatus.Succeeded, zaloEvt.PaymentStatus);
         Assert.Equal(Money.Vnd(95_000), zaloEvt.Amount);
+        Assert.Equal(200, zaloEvt.RecommendedAckStatusCode);
+        Assert.Equal("""{"return_code":1,"return_message":"success"}""", zaloEvt.RecommendedAckBody);
 
         // 4. Tampered signature must throw WebhookSignatureException
         string tamperedBody = zaloBody.Replace("95000", "1000");

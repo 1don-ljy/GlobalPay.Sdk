@@ -23,18 +23,19 @@ try
     await Exercise(sp.GetRequiredService<IPaymentGateway>());
     var standalone = new SmokeStore();
     var external = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
-        .AddAirwallex().AddMomo().AddZaloPay().UseConfigurationStore(standalone).Build();
+        .AddAirwallex().AddAirwallexWebhookManagement().AddMomo().AddZaloPay().UseConfigurationStore(standalone).Build();
     await ExerciseExternal(external, standalone);
 
     var store = new SmokeStore();
     var dynamicServices = new ServiceCollection();
     dynamicServices.AddScoped(_ => store);
-    dynamicServices.AddGlobalPay().AddAirwallex().AddMomo().AddZaloPay().UseConfigurationStore<SmokeStore>();
+    dynamicServices.AddGlobalPay().AddAirwallex().AddAirwallexWebhookManagement()
+        .AddMomo().AddZaloPay().UseConfigurationStore<SmokeStore>();
     dynamicServices.AddHttpClient(GlobalPayServiceCollectionExtensions.HttpClientName)
         .ConfigurePrimaryHttpMessageHandler(() => new RecordedChannel());
     using var dynamicRoot = dynamicServices.BuildServiceProvider(validateScopes: true);
     await ExerciseExternal(dynamicRoot.GetRequiredService<IPaymentGateway>(), store);
-    Console.WriteLine("PASS standalone + DI, fixed + dynamic, three channels, rotation, payments, queries, refunds, signatures, configuration pages");
+    Console.WriteLine("PASS standalone + DI, fixed + dynamic, three channels, rotation, payments, queries, refunds, signatures, configuration pages, subscriptions");
     return 0;
 }
 catch (Exception error)
@@ -43,8 +44,13 @@ catch (Exception error)
     return 1;
 }
 
-static void Configure(IPaymentGatewayBuilder builder) => builder
-    .AddAirwallex(o => { o.ClientId = "client"; o.ApiKey = "key"; o.WebhookSecret = "secret"; o.OnBehalfOfAccountId = "acct"; })
+static void Configure(IPaymentRegistrationBuilder builder) => builder
+    .AddAirwallex(o =>
+    {
+        o.ClientId = "client"; o.ApiKey = "key"; o.WebhookSecret = "secret"; o.OnBehalfOfAccountId = "acct";
+        o.WebhookManagement = new AirwallexWebhookCredentials("admin", "admin-key");
+    })
+    .AddAirwallexWebhookManagement()
     .AddMomo(o => { o.PartnerCode = "p"; o.AccessKey = "a"; o.SecretKey = "s"; })
     .AddZaloPay(o => { o.AppId = 42; o.Key1 = "k1"; o.Key2 = "k2"; o.EnableInternationalCard = true; });
 
@@ -138,6 +144,24 @@ static async Task Exercise(IPaymentGateway gateway)
         """;
     var notification = await gateway.VerifyNotificationAsync(aw, Signed(settled));
     Check(notification is RefundNotification { RefundStatus: RefundStatus.Succeeded }, "Airwallex refund");
+    Check(await gateway.VerifyNotificationAsync(aw, Signed("""{"id":"u","name":"account.updated","account_id":"acct"}"""))
+        is UnsupportedNotification, "unsupported webhook");
+    Check(m.RecommendedAckStatusCode == 204 && m.RecommendedAckBody == "" &&
+        z.RecommendedAckStatusCode == 200 && payment.RecommendedAckStatusCode == 200, "channel acknowledgements");
+
+    var created = await gateway.CreateAirwallexWebhookAsync(aw, new AirwallexCreateWebhookRequest
+    {
+        RequestId = "setup", Version = "2022-11-11", Events = new[] { "payment_intent.succeeded" },
+        Url = "https://merchant.example/hooks/one"
+    });
+    Check(created.GetSigningSecret() == "test-signing-key", "subscription secret");
+    var read = await gateway.GetAirwallexWebhookAsync(aw, created.Id);
+    Check(read.Url == created.Url, "read subscription");
+    var list = await gateway.ListAirwallexWebhooksAsync(aw, pageSize: 1);
+    Check(list.Items.Single().Id == created.Id && list.PageAfter == "next", "subscription page");
+    var moved = await gateway.UpdateAirwallexWebhookUrlAsync(aw, created.Id, created.Url + "2");
+    Check(moved.Url == created.Url + "2", "update subscription");
+    Check(await gateway.DeleteAirwallexWebhookAsync(aw, created.Id), "delete subscription");
 }
 
 static WebhookRawContext Signed(string json)
@@ -159,9 +183,22 @@ internal sealed class RecordedChannel : HttpMessageHandler
         if (path.StartsWith("/api/v1/pa/", StringComparison.Ordinal) && request.Headers.GetValues("x-on-behalf-of").Single() != "acct")
             throw new InvalidOperationException("Missing account binding.");
 
+        const string hook = """
+            {"id":"wh_a","url":"https://merchant.example/hooks/one","secret":"test-signing-key",
+             "events":["payment_intent.succeeded"],"request_id":"setup","version":"2022-11-11"}
+            """;
+        if (path.StartsWith("/api/v1/webhooks", StringComparison.Ordinal) &&
+            request.Headers.Authorization?.Parameter != "admin-bearer")
+            throw new InvalidOperationException("Missing management authorization.");
         string json = path switch
         {
+            "/api/v1/authentication/login" when request.Headers.GetValues("x-client-id").Single() == "admin"
+                => """{"token":"admin-bearer"}""",
             "/api/v1/authentication/login" => """{"token":"bearer"}""",
+            "/api/v1/webhooks/create" or "/api/v1/webhooks/wh_a" => hook,
+            "/api/v1/webhooks" => "{\"items\":[" + hook + "],\"page_after\":\"next\"}",
+            "/api/v1/webhooks/wh_a/update" => hook.Replace("hooks/one", "hooks/one2"),
+            "/api/v1/webhooks/wh_a/delete" => """{"id":"wh_a","deleted":true}""",
             "/api/v1/pa/config/payment_method_types" => """{"has_more":false,"items":[{"name":"card"}]}""",
             "/api/v1/pa/config/banks" => """{"has_more":false,"items":[{"bank_name":"test"}]}""",
             "/api/v1/pa/payment_intents/create" => """{"id":"pi","merchant_order_id":"order","status":"REQUIRES_PAYMENT_METHOD","client_secret":"sdk","currency":"USD","amount":50}""",

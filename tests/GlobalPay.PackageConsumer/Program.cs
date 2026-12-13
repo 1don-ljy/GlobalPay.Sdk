@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System.Text;
 using GlobalPay;
 using GlobalPay.DependencyInjection;
@@ -50,9 +51,41 @@ public static class Program
         if ((await payments.GetAvailablePaymentMethodsAsync(merchant.Binding)).Count == 0) return 8;
         var ipn = await payments.VerifyNotificationAsync(merchant.Binding, WebhookRawContext.FromUtf8(callback));
         if (ipn is not PaymentNotification ok || ok.Payment.Identifiers?.Binding != merchant.Binding) return 9;
+        using var client = new HttpClient(new ManagementResponses());
+        var admin = new PaymentGatewayBuilder().UseHttpTransport(new GlobalPay.Http.DefaultPaymentHttpTransport(client))
+            .AddAirwallex(o =>
+            {
+                o.ClientId = "pay"; o.ApiKey = "key";
+                o.WebhookManagement = new AirwallexWebhookCredentials("admin", "management-key");
+            }).AddAirwallexWebhookManagement().Build();
+        var aw = await admin.GetRegistrationAsync(scope, PaymentProviders.Airwallex);
+        var hook = await admin.CreateAirwallexWebhookAsync(aw.Binding, new AirwallexCreateWebhookRequest
+        {
+            RequestId = "r", Url = "https://merchant.example/callback", Version = "2022-11-11",
+            Events = new[] { "payment_intent.succeeded" }
+        });
+        if (hook.Id != "wh_test" || hook.GetSigningSecret() != "key-for-signatures") return 10;
         Console.WriteLine($"PASS package consumer on CLR {Environment.Version}");
         return 0;
     }
+
+    private sealed class ManagementResponses : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var json = request.RequestUri!.AbsolutePath switch
+            {
+                "/api/v1/authentication/login" => """{"token":"admin"}""",
+                "/api/v1/webhooks/create" when request.Headers.Authorization?.Parameter == "admin" => """
+                    {"id":"wh_test","url":"https://merchant.example/callback","secret":"key-for-signatures",
+                     "events":["payment_intent.succeeded"],"request_id":"r","version":"2022-11-11"}
+                    """,
+                _ => throw new InvalidOperationException("Unexpected Airwallex request")
+            };
+            return Task.FromResult(new HttpResponseMessage { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+        }
+    }
+
     private sealed class MerchantStore : IPaymentConfigurationStore
     {
         private readonly PaymentBinding _merchant = new(new PaymentAddress("vn-store", true, PaymentProviders.Momo),
