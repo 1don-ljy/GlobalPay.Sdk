@@ -10,4 +10,6 @@ Use `GetRegistrationAsync` for an explicit merchant and `ResolveBindingAsync` fo
 
 Fixed registrations work without a database. For external registrations, enable each channel's parameterless registration extension and supply an `IPaymentConfigurationStore`. Never include raw credentials in a binding, log, event or order record.
 
+For explicit Airwallex subscription operations, use `AddAirwallexWebhookManagement()` in an authorized host and set `AirwallexOptions.WebhookManagement` to dedicated scoped credentials for that active registration. Checkout and notification verification work independently. Your application owns the HTTP endpoint, authorization, request IDs and signing secret storage.
+
 This package targets .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8.

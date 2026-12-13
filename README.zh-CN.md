@@ -10,11 +10,11 @@
 | --- | --- |
 | GlobalPay.Core | 金额、商户绑定、路由、版本缓存、HTTP 传输和签名工具 |
 | GlobalPay.Extensions.DependencyInjection | 可选的 DI 集成，含命名 HTTP 客户端和配置读取作用域 |
-| GlobalPay.Providers.Airwallex | PaymentIntent、代收账户、退款通知、支付方式与银行查询 |
+| GlobalPay.Providers.Airwallex | PaymentIntent、代收账户、退款、Webhook 订阅、支付方式与银行查询 |
 | GlobalPay.Providers.Momo | MoMo v2 支付、退款和 IPN 验签 |
 | GlobalPay.Providers.ZaloPay | 建单、回调、退款预校验和结果核对 |
 
-按需引用渠道包，所有 GlobalPay 包统一使用 `2.0.0`。可从源码执行 `dotnet pack GlobalPay.sln -c Release -o artifacts/sdk`，将输出目录作为本地 NuGet 源。以下六段 C# 示例可以合并编译，使用了三个渠道和 DI 包。
+按需引用渠道包，所有 GlobalPay 包使用相同版本。订阅管理需要包含新 Airwallex 扩展的构建。为保留原有 2.0.0 包，本地打包可使用独立预览版本，例如 `dotnet pack GlobalPay.sln -c Release -p:PackageVersion=2.1.0-preview.1 -o artifacts/sdk`。以下七段 C# 示例可以合并编译，使用了三个渠道和 DI 包。
 
 ## 一次注册多个 Airwallex
 
@@ -172,7 +172,7 @@ ZaloPay 受理后保持 `Pending`，跨越越南当地零点仍使用原 `m_refu
 
 ## 回调
 
-多商户接入可参考 [Webhook 架构提案](docs/webhook-architecture.md)和[渠道差异与兼容性评审](docs/webhook-compatibility-review.md)。2.0.0 已支持按绑定验签，远程订阅管理仍处于设计阶段。
+调用方保留自己的 HTTP 入口，确定回调对应的商户并负责可靠接收。多商户接入可参考 [Webhook 架构与调用示例](docs/webhook-architecture.md)和[渠道差异与兼容性评审](docs/webhook-compatibility-review.md)。
 
 用服务端保存的端点映射确定唯一绑定，传入原始请求字节和请求头。Airwallex 外部商户启用回调时需要订阅密钥、绑定账户和正的时间容差。MoMo 和 ZaloPay 外部商户建单前需在配置中固定 HTTPS 通知地址。
 
@@ -196,6 +196,52 @@ public static partial class Examples
 ```
 
 验签后仍须核对原单、收款主体、金额与币种。以租户、环境、注册 ID 和事件 ID 去重，在一个事务中更新状态并写入履约任务。未知事件留作审计，不能触发履约。
+
+### 向支付平台应答
+
+调用方确认已可靠接收或已处理同一事件后再返回成功。支付事件的 `RecommendedAckStatusCode` 和 `RecommendedAckBody` 提供应答建议，SDK 不写入 HTTP 响应。
+
+| 渠道 | 成功收到通知时的应答 |
+| --- | --- |
+| Airwallex | HTTP 200。退款和已留档的未知事件也由调用方应答 |
+| MoMo | HTTP 204，空正文 |
+| ZaloPay | HTTP 200，JSON 中 `return_code` 为 `1` |
+
+### Airwallex 订阅管理（按需启用）
+
+已有订阅时可直接验签。只有授权管理服务需要启用以下操作。用独立的 [Scoped API Key](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys) 构造 `new AirwallexWebhookCredentials(clientId, apiKey, loginAsAccountId)`。第三个参数可省略，指定时只用于管理登录的 `x-login-as`。该密钥需拥有 [Webhook 读写及相应事件权限](https://www.airwallex.com/docs/api/webhooks/webhooks)。支付密钥、管理密钥、订阅验签密钥各自独立。
+
+```csharp
+public static partial class Examples
+{
+    public static void RegisterAdmin(IServiceCollection services, AirwallexOptions adminMerchant,
+        AirwallexWebhookCredentials credentials)
+    {
+        // 仅在已授权的管理服务中注册。
+        adminMerchant.WebhookManagement = credentials;
+        services.AddGlobalPay().AddAirwallex(adminMerchant).AddAirwallexWebhookManagement();
+    }
+
+    public static Task<AirwallexWebhook> CreateSubscriptionAsync(IPaymentGateway gateway,
+        PaymentBinding binding, string savedRequestId, string approvedUrl, CancellationToken ct)
+    {
+        return gateway.CreateAirwallexWebhookAsync(binding, new AirwallexCreateWebhookRequest
+        {
+            RequestId = savedRequestId,
+            Url = approvedUrl,
+            Version = "2022-11-11",
+            Events = new[] { "payment_intent.succeeded", "refund.settled" }
+        }, ct);
+    }
+}
+```
+
+固定配置和数据库配置都使用 `Active` 绑定。动态商户在管理服务的配置快照中设置 `WebhookManagement`，并在现有 `AddAirwallex()` 后调用一次 `AddAirwallexWebhookManagement()`。独立构建器和 DI 使用相同的扩展。请验证调用者有权操作对应的远程订阅，并审核 HTTPS 地址。SDK 不会在启动、支付或验签时注册订阅。
+
+- 创建前保存稳定的请求号（最多 50 个字符），按账户支持的版本和事件填写参数。超时后先核对结果，避免使用新请求号重复创建。
+- 保存 `Id`。使用 `GetSigningSecret()` 显式读取平台返回的密钥并安全保存。配置接收端的 `WebhookSecret`、预期账户与时间容差。SDK 不会自动切换验签密钥。
+- `GetAirwallexWebhookAsync` 读取单条。`ListAirwallexWebhooksAsync` 每次只取一页，下一次将 `PageAfter` 或 `PageBefore` 传给 `page` 参数。
+- `UpdateAirwallexWebhookUrlAsync` 只能修改 URL。`DeleteAirwallexWebhookAsync` 返回平台的 `deleted` 布尔值。事件集合及载荷版本的更换由调用方安排。
 
 ## 收银台和渠道扩展
 

@@ -10,11 +10,11 @@ Inject **`IPaymentGateway`** to use Airwallex, MoMo and ZaloPay. Register mercha
 | --- | --- |
 | GlobalPay.Core | Money, merchant bindings, routing, versioned cache, HTTP transport and signature helpers |
 | GlobalPay.Extensions.DependencyInjection | Optional DI integration, named HTTP clients and isolated scopes for store reads |
-| GlobalPay.Providers.Airwallex | PaymentIntents, connected accounts, refund notifications, payment methods and banks |
+| GlobalPay.Providers.Airwallex | PaymentIntents, connected accounts, refunds, webhook subscriptions, payment methods and banks |
 | GlobalPay.Providers.Momo | MoMo v2 payments, refunds and IPN verification |
 | GlobalPay.Providers.ZaloPay | Orders, callbacks, refund validation and reconciliation |
 
-Reference the channels you use and keep all GlobalPay packages at `2.0.0`. To create a local NuGet source, run `dotnet pack GlobalPay.sln -c Release -o artifacts/sdk` and use the output directory. The six C# snippets below compile together with all three channels and DI.
+Reference the channels you use and keep all GlobalPay packages at the same version. Subscription management requires a build containing the new Airwallex extensions. To keep the original 2.0.0 packages intact, use a distinct local version, e.g. `dotnet pack GlobalPay.sln -c Release -p:PackageVersion=2.1.0-preview.1 -o artifacts/sdk`. The seven C# snippets below compile together with all three channels and DI.
 
 ## Register several Airwallex merchants at startup
 
@@ -172,7 +172,7 @@ An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_i
 
 ## Notifications
 
-For multiple merchants, see the [webhook design proposal](docs/webhook-architecture.md) and [compatibility review](docs/webhook-compatibility-review.md) in Chinese. Version 2.0.0 verifies notifications for an existing binding. Remote subscription management is a proposed extension.
+Keep your existing HTTP endpoint. Your application selects the merchant and owns durable acceptance. See the [webhook integration guide](docs/webhook-architecture.md) and [compatibility review](docs/webhook-compatibility-review.md) in Chinese.
 
 Map each endpoint to one trusted binding on the server. Supply the original bytes and headers. External Airwallex webhooks require a subscription secret, a bound account and a positive timestamp tolerance. Configure fixed HTTPS callback URLs for external MoMo and ZaloPay registrations before checkout.
 
@@ -196,6 +196,52 @@ public static partial class Examples
 ```
 
 After verification, check the original order, account, amount and currency. Deduplicate by tenant, environment, registration ID and event ID. Record the state transition and fulfillment task in one transaction. Keep unknown events for audit only.
+
+### Acknowledging a delivery
+
+Acknowledge only after durable acceptance or confirmation of a duplicate. Payment events provide `RecommendedAckStatusCode` and `RecommendedAckBody`. The SDK never writes an HTTP response.
+
+| Channel | Successful receipt |
+| --- | --- |
+| Airwallex | HTTP 200. The host also acknowledges refunds and archived unsupported events |
+| MoMo | HTTP 204 with an empty body |
+| ZaloPay | HTTP 200 with JSON containing `return_code` equal to `1` |
+
+### Optional Airwallex subscription management
+
+Existing subscriptions work without management access. In an authorized administrative host, supply a dedicated [scoped API key](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys) using `new AirwallexWebhookCredentials(clientId, apiKey, loginAsAccountId)`. The optional last parameter sets `x-login-as` only on management login. Grant the required [Webhook and event scopes](https://www.airwallex.com/docs/api/webhooks/webhooks). Keep checkout credentials, management credentials and subscription signing secrets separate.
+
+```csharp
+public static partial class Examples
+{
+    public static void RegisterAdmin(IServiceCollection services, AirwallexOptions adminMerchant,
+        AirwallexWebhookCredentials credentials)
+    {
+        // Register only in the authorized administrative host.
+        adminMerchant.WebhookManagement = credentials;
+        services.AddGlobalPay().AddAirwallex(adminMerchant).AddAirwallexWebhookManagement();
+    }
+
+    public static Task<AirwallexWebhook> CreateSubscriptionAsync(IPaymentGateway gateway,
+        PaymentBinding binding, string savedRequestId, string approvedUrl, CancellationToken ct)
+    {
+        return gateway.CreateAirwallexWebhookAsync(binding, new AirwallexCreateWebhookRequest
+        {
+            RequestId = savedRequestId,
+            Url = approvedUrl,
+            Version = "2022-11-11",
+            Events = new[] { "payment_intent.succeeded", "refund.settled" }
+        }, ct);
+    }
+}
+```
+
+Management requires an `Active` binding. For database merchants, set `WebhookManagement` in the administrative host’s configuration snapshot and call `AddAirwallexWebhookManagement()` once after `AddAirwallex()`. Standalone and DI builders use the same extensions. Authorize the remote subscription ID and HTTPS destination in the host. Startup, payment and verification never provision a subscription.
+
+- Save a stable request ID (up to 50 characters) before creation. Choose a supported payload version and events. Reconcile timeouts before trying again with the original request ID and parameters.
+- Store the `Id` and protect any signing secret returned by `GetSigningSecret()`. Configure the receiver's `WebhookSecret`, expected account and timestamp tolerance separately. The SDK never replaces its verifier automatically.
+- `GetAirwallexWebhookAsync` reads one subscription. `ListAirwallexWebhooksAsync` reads one page. Pass `PageAfter` or `PageBefore` as `page` to navigate.
+- `UpdateAirwallexWebhookUrlAsync` changes only the URL. `DeleteAirwallexWebhookAsync` returns the provider's `deleted` flag. The host coordinates replacements for event or version changes.
 
 ## Checkout and channel extensions
 

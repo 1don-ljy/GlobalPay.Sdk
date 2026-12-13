@@ -1,8 +1,8 @@
 # GlobalPay.Sdk · Webhook 订阅与多商户回调架构设计
 
-**设计提案 · 2026-12-13 · 基线 2.0.0 / `0741cbc`**
+**2026-12-13 · 基线 2.0.0 / `0741cbc` · 订阅扩展 `a74e9cb`**
 
-配套文档包括[现有单网关设计](dynamic-multi-merchant.md)和[平台差异、兼容性与上线评审](webhook-compatibility-review.md)。下文区分 2.0 已有 API 与拟增加的能力。本次只交付设计和评审。
+配套文档包括[现有单网关设计](dynamic-multi-merchant.md)和[平台差异、兼容性与上线评审](webhook-compatibility-review.md)。2.0.0 基线支持按原绑定验签。第 3.3 节的管理操作需要包含新扩展的构建。多账户共享订阅的独立验签仍待评审。
 
 ## 1. SDK 的职责到哪里为止
 
@@ -13,7 +13,7 @@
 | 下单 | 选路、按绑定取配置、按渠道协议传递适用的通知参数 | 授权商户，提供受控地址，保存原单与 `PaymentBinding` |
 | 收到通知 | 接收 `PaymentBinding` 与 `WebhookRawContext`，按配置验签、核对渠道身份并解析通知 | 提供 Controller 或其他入口，保留原始请求，从受信任配置确定唯一绑定 |
 | 处理结果 | 区分支付、退款和暂不支持的通知，提供渠道应答格式说明 | 核对原单、去重、可靠保存，决定何时向渠道返回什么结果 |
-| 管理订阅 | 拟在 Airwallex 渠道包中封装显式的远程 API 调用 | 决定是否以及何时调用，管理权限、密钥、订阅记录和故障恢复 |
+| 管理订阅 | Airwallex 渠道包提供显式的远程 API 调用 | 决定是否以及何时调用，管理权限、密钥、订阅记录和故障恢复 |
 
 已有回调接口的客户可以只调用 `gateway.VerifyNotificationAsync(binding, raw, ct)`。独立订阅决定支付平台把事件发往哪里。这个地址可以指向另一套服务，创建订阅的应用无需同时接收回调。
 
@@ -56,7 +56,7 @@ flowchart TB
     subgraph SDK["GlobalPay.Sdk"]
         Gateway["IPaymentGateway 交易操作"]
         Verify["VerifyNotificationAsync"]
-        Api["Airwallex 订阅 API（拟议）"]
+        Api["Airwallex 订阅 API（显式启用）"]
     end
     Platform["支付平台"]
     Order --> Gateway --> Platform
@@ -162,18 +162,26 @@ public static class Callback
 
 HTTP 层保留原始字节，拒绝重复的关键签名头，使用端点配置确定渠道，应答规则见[评审中的渠道表](webhook-compatibility-review.md)。示例只覆盖一对一映射，省略 HTTP 应答和异常转换。`GetRegistrationAsync` 只返回可接新单的注册，用它重新选商户会拦下正在清算的历史订单。
 
-### 3.3 Airwallex 订阅 API · 设计提案
+### 3.3 Airwallex 订阅 API · 当前源码
 
-只在 Airwallex 渠道包内提供有明确输入和返回值的操作，使用调用方独立授权的管理凭据。普通交易与回调验签无需持有管理权限。MoMo 和 ZaloPay 继续沿用已有的订单通知参数，无需实现订阅接口。
+[管理扩展](../src/GlobalPay.Providers.Airwallex/AirwallexWebhookOperations.cs)和[请求、结果模型](../src/GlobalPay.Providers.Airwallex/AirwallexWebhookContracts.cs)位于 Airwallex 包。仍通过 `IPaymentGateway` 调用，无需改变交易网关契约。MoMo 和 ZaloPay 继续使用订单通知参数。
 
-| 调用方的目的 | SDK 可封装的远程操作 | 调用方自行决定 |
+1. 在**授权管理服务**的固定或外部商户配置中，设置 `AirwallexOptions.WebhookManagement = new AirwallexWebhookCredentials(clientId, apiKey, loginAsAccountId)`。为此使用独立的 [Scoped API Key](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys)。付款和管理凭据各有自己的 Client ID、Key、缓存与刷新锁。普通收银台和回调服务不需要载入管理凭据。
+2. 在管理服务的构建器上显式调用一次 `AddAirwallexWebhookManagement()`，见[可编译示例](../README.zh-CN.md)。需要同时注册 Airwallex 并提供有效的 `Active` 绑定。未启用操作时返回 `UNSUPPORTED_OPERATION`，绑定未配置管理凭据时返回 `WEBHOOK_MANAGEMENT_DISABLED`。已有订阅可以直接用原有的验签流程。
+3. 检查操作者、目标账户、订阅 ID 和通知地址的授权。可选的 `loginAsAccountId` 只用于管理登录的 `x-login-as`。已绑定的代收账户沿用 `x-on-behalf-of`。两者与入站通知的 `WebhookAccountId` 分开。平台实际授权范围由管理密钥和渠道权限决定。不能仅凭绑定或同一个 URL 推断某条远程订阅属于本商户。
+4. 管理调用使用标准沙箱或生产环境，设置管理凭据时不接受 `CustomBaseUrl`。调用方负责配置版本发布、存储和故障恢复。应用启动、普通支付和验签均不会触发远程订阅的创建或修改。
+
+| 操作 | 方法 | 关键约定 |
 | --- | --- | --- |
-| 查看现有订阅 | 按 ID 读取、分页列举 | 归属核对、认领、配置差异比较 |
-| 新建订阅 | 发送指定地址、事件集合、载荷版本及稳定请求号，返回平台结果 | 审核地址、保存请求号与订阅密钥，处理超时后的核对 |
-| 修改地址 | 更新指定订阅的 URL | 新入口就绪检查、切换时机、旧路径保留时间 |
-| 停用订阅 | 显式删除指定远程订阅 | 评估影响、审批、排空和善后 |
+| 创建 | `CreateAirwallexWebhookAsync` | 请求号最长 50 字符。提供 HTTPS 地址、真实日期格式的 API 版本和非空、不重复的事件集合。调用方提前保存请求号 |
+| 读取 | `GetAirwallexWebhookAsync` | 传入已授权的远程订阅 ID，返回的 ID 必须一致 |
+| 分页 | `ListAirwallexWebhooksAsync` | 一次仅读取一页。传回 `PageAfter` 或 `PageBefore` 作为 `page`，SDK 对书签进行 URL 编码 |
+| 修改 | `UpdateAirwallexWebhookUrlAsync` | 仅发送 URL。不能在更新时修改事件集合或版本 |
+| 删除 | `DeleteAirwallexWebhookAsync` | 核对返回 ID 后返回 `deleted` 原值。HTTP 200 仍可能为 `false` |
 
-单次远程操作结束后，SDK 返回渠道结果或错误。`PlanAsync`、`EnsureAsync`、`AdoptAsync`、`RetireAsync` 等涉及本地状态的管理流程留给调用方，本方案不在 SDK 中定义 `IWebhookSubscriptionManager`。使用平台控制台手工配置的客户可一直只用验签功能。
+`AirwallexWebhook.GetSigningSecret()` 显式读取平台返回的可空验签密钥。管理调用不会替换现有 `WebhookSecret`。不要记录密钥、完整 URL、订阅载荷或令牌。调用方将密钥写入自己的安全存储后，再按第 5 节更新接收配置。
+
+管理操作失败可从 `PaymentApiException` 查看 HTTP 状态和错误码，SDK 不向上返回原始错误报文。收到冲突、超时或与请求不一致的响应时，先核实远端状态。SDK 不自动重试写操作、不根据 URL 认领已有订阅、不执行定时巡检。
 
 ## 4. 多商户如何选择密钥
 
