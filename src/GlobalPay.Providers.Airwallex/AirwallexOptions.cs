@@ -29,6 +29,9 @@ public sealed class AirwallexOptions
     /// </summary>
     public string WebhookSecret { get; set; } = string.Empty;
 
+    /// <summary>Optional independent scoped credentials for explicit subscription operations only.</summary>
+    public AirwallexWebhookCredentials? WebhookManagement { get; set; }
+
     /// <summary>Null preserves legacy opt-in via a nonempty WebhookSecret.</summary>
     public bool? EnableWebhooks { get; set; }
     /// <summary>Configured connected account for all authorized requests, including payment configuration.</summary>
@@ -91,6 +94,13 @@ public sealed class AirwallexOptions
             throw new ArgumentException("Airwallex ClientId is required.", nameof(ClientId));
         if (string.IsNullOrWhiteSpace(ApiKey))
             throw new ArgumentException("Airwallex ApiKey is required.", nameof(ApiKey));
+        if (WebhookManagement != null)
+        {
+            if (WebhookManagement.ClientId == ClientId || WebhookManagement.ApiKey == ApiKey)
+                throw new ArgumentException("Use a separate scoped key for webhook management.", nameof(WebhookManagement));
+            if (CustomBaseUrl != null)
+                throw new ArgumentException("Webhook management requires a standard Airwallex environment.", nameof(CustomBaseUrl));
+        }
     }
 }
 

@@ -246,6 +246,10 @@ internal sealed class AirwallexBankItemDto
 [JsonSerializable(typeof(AirwallexWebhookPayload))]
 [JsonSerializable(typeof(AirwallexPaymentMethodTypesPageResponse))]
 [JsonSerializable(typeof(AirwallexBanksPageResponse))]
+[JsonSerializable(typeof(AirwallexWebhookWriteDto))]
+[JsonSerializable(typeof(AirwallexWebhookDto))]
+[JsonSerializable(typeof(AirwallexWebhookPageDto))]
+[JsonSerializable(typeof(AirwallexWebhookDeletionDto))]
 internal partial class AirwallexJsonContext : JsonSerializerContext
 {
 }

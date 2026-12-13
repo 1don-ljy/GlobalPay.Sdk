@@ -19,10 +19,14 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
 
     private readonly IPaymentHttpTransport _transport;
     private readonly AirwallexOptions _options;
-    private readonly SemaphoreSlim _tokenLock = new(1, 1);
-
+    private readonly TokenCache _paymentTokens = new();
+    private readonly TokenCache? _managementTokens;
     private sealed record BearerToken(string Value, DateTimeOffset RefreshAt);
-    private volatile BearerToken? _token;
+    private sealed class TokenCache
+    {
+        internal readonly SemaphoreSlim Gate = new(1, 1);
+        internal volatile BearerToken? Token;
+    }
 
     public PaymentProviderKey ProviderKey => _options.ProviderKey;
     string IPaymentMerchantIdentity.MerchantId => _options.ClientId;
@@ -34,6 +38,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _options = options?.Snapshot() ?? throw new ArgumentNullException(nameof(options));
         _options.Validate();
+        if (_options.WebhookManagement != null) _managementTokens = new TokenCache();
 
         Descriptor = Describe(_options);
     }
@@ -345,7 +350,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         }
 
         onBehalfOfAccountId = ValidateAccount(onBehalfOfAccountId);
-        string token = await GetValidBearerTokenAsync(cancellationToken).ConfigureAwait(false);
+        string token = await GetValidBearerTokenAsync(_paymentTokens, _options.GetEffectiveBaseUrl(),
+            _options.ClientId, _options.ApiKey, null, cancellationToken).ConfigureAwait(false);
         var headers = BuildAuthHeaders(token, onBehalfOfAccountId);
         string path = relativePathAndQuery.StartsWith("/", StringComparison.Ordinal)
             ? relativePathAndQuery
@@ -414,24 +420,26 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         return PaymentMethodType.Wallet;
     }
 
-    private async Task<string> GetValidBearerTokenAsync(CancellationToken cancellationToken)
+    private async Task<string> GetValidBearerTokenAsync(TokenCache cache, string baseUrl,
+        string clientId, string apiKey, string? loginAsAccountId, CancellationToken cancellationToken)
     {
-        var cached = _token;
+        var cached = cache.Token;
         if (cached != null && _options.UtcNow() < cached.RefreshAt) return cached.Value;
 
-        await _tokenLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await cache.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            cached = _token;
+            cached = cache.Token;
             if (cached != null && _options.UtcNow() < cached.RefreshAt) return cached.Value;
 
             var authHeaders = new Dictionary<string, string>
             {
-                ["x-client-id"] = _options.ClientId,
-                ["x-api-key"] = _options.ApiKey
+                ["x-client-id"] = clientId,
+                ["x-api-key"] = apiKey
             };
+            if (loginAsAccountId != null) authHeaders.Add("x-login-as", loginAsAccountId);
 
-            var loginUri = new Uri($"{_options.GetEffectiveBaseUrl()}/api/v1/authentication/login");
+            var loginUri = new Uri($"{baseUrl}/api/v1/authentication/login");
             var authResp = await _transport.SendJsonAsync<AirwallexCreateIntentRequest, AirwallexAuthResponse>(
                 ProviderKey,
                 HttpMethod.Post,
@@ -450,12 +458,12 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             var refreshAt = DateTimeOffset.TryParse(authResp.ExpiresAt, CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal, out var parsedExpiry)
                 ? parsedExpiry.AddSeconds(-60) : _options.UtcNow().AddMinutes(20);
-            _token = new BearerToken(authResp.Token, refreshAt);
+            cache.Token = new BearerToken(authResp.Token, refreshAt);
             return authResp.Token;
         }
         finally
         {
-            _tokenLock.Release();
+            cache.Gate.Release();
         }
     }
 
