@@ -95,6 +95,7 @@ public sealed record PaymentResult
     // Legacy transaction fields may also carry client tokens. Only format normalized values.
     public override string ToString() => $"PaymentResult({ProviderKey}, {Status})";
 
+    /// <summary>Canonical typed identifiers. The legacy top-level transaction field may contain a checkout token or request ID.</summary>
     public PaymentIdentifiers? Identifiers { get; init; }
     public string? RawSubStatusCode { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
@@ -166,6 +167,7 @@ public sealed record RefundRequest
 /// </summary>
 public sealed record RefundResult
 {
+    /// <summary>Canonical refund references. The provider refund ID can be unknown until reconciliation.</summary>
     public RefundIdentifiers? Identifiers { get; init; }
     public string? RawSubStatusCode { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }

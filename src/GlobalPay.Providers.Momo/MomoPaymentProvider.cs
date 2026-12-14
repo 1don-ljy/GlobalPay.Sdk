@@ -166,6 +166,8 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
+        if (request.ProviderTransactionId is { } legacy && request.Payment?.ProviderTransactionId is { } confirmed && legacy != confirmed)
+            throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
 
         string orderId = request.ResolveOrderId(ProviderKey) ?? request.MerchantOrderId;
         if (string.IsNullOrWhiteSpace(orderId)) throw new ArgumentException("MoMo orderId is required.");
@@ -235,6 +237,8 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         if (request.RefundAmount.Currency != Currency.VND)
             throw new GlobalPayException("Momo refunds require VND.", ProviderKey);
         request.ValidateFor(ProviderKey);
+        if (request.ProviderTransactionId is { } legacy && request.Payment?.ProviderTransactionId is { } confirmed && legacy != confirmed)
+            throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
         string? original = request.Payment == null ? request.ProviderTransactionId : request.Payment.ProviderTransactionId;
         if (request.MerchantRefundId == (request.Payment?.ProviderOrderId ?? request.MerchantOrderId) ||
             !long.TryParse(original, NumberStyles.None, CultureInfo.InvariantCulture, out long transId) || transId <= 0)

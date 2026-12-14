@@ -186,6 +186,8 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         CancellationToken cancellationToken = default)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
+        if (request.ProviderTransactionId is { } legacy && request.Payment?.ProviderTransactionId is { } confirmed && legacy != confirmed)
+            throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
 
         if (request.ProviderOptions is not (null or ZaloPayPaymentOptions)) throw new ArgumentException("Expected ZaloPay options.");
         string appTransId = request.ResolveOrderId(ProviderKey) ?? request.MerchantOrderId;
@@ -253,6 +255,8 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         if (request.RefundAmount.Currency != Currency.VND)
             throw new GlobalPayException("ZaloPay refunds require VND.", ProviderKey);
         request.ValidateFor(ProviderKey);
+        if (request.ProviderTransactionId is { } legacy && request.Payment?.ProviderTransactionId is { } confirmed && legacy != confirmed)
+            throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
         string? transaction = request.Payment == null ? request.ProviderTransactionId : request.Payment.ProviderTransactionId;
         if (!long.TryParse(transaction, NumberStyles.None, CultureInfo.InvariantCulture, out long original) || original <= 0)
             throw new ArgumentException("ZaloPay refunds require the confirmed zp_trans_id.", nameof(request));

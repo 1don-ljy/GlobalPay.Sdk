@@ -4,6 +4,38 @@ namespace GlobalPay.UnitTests;
 
 public sealed class ContractTests
 {
+    [Theory]
+    [InlineData("airwallex")]
+    [InlineData("momo")]
+    [InlineData("zalopay")]
+    public async Task ConflictingLegacyReferenceFailsBeforeLoginOrDispatch(string channel)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
+        using var client = new HttpClient(handler);
+        var transport = new Http.DefaultPaymentHttpTransport(client);
+        IRefundablePaymentProvider provider = channel switch
+        {
+            "momo" => new Providers.Momo.MomoPaymentProvider(transport, new() { PartnerCode = "p", AccessKey = "a", SecretKey = "s" }),
+            "zalopay" => new Providers.ZaloPay.ZaloPayPaymentProvider(transport, new() { AppId = 42, Key1 = "k", Key2 = "k" }),
+            _ => new Providers.Airwallex.AirwallexPaymentProvider(transport, new() { ClientId = "c", ApiKey = "k" })
+        };
+        var ids = new PaymentIdentifiers
+        {
+            ProviderKey = provider.ProviderKey, MerchantOrderId = "o", ProviderOrderId = "pi",
+            ProviderTransactionId = channel == "airwallex" ? null : "777"
+        };
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.QueryPaymentAsync(new QueryPaymentRequest
+        {
+            Payment = ids, MerchantOrderId = "o", ProviderTransactionId = "111"
+        }));
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.RefundAsync(new RefundRequest
+        {
+            Payment = ids, MerchantOrderId = "o", MerchantRefundId = "r",
+            RefundAmount = Money.Vnd(50000), ProviderTransactionId = "111"
+        }));
+        Assert.Empty(handler.Requests);
+    }
+
     [Fact]
     public void FormattingAResultNeverPrintsCheckoutSecretsOrUntrustedFields()
     {

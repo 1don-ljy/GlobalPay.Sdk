@@ -44,7 +44,11 @@ public sealed class ZaloPayOrderTests
             Payment = created.Identifiers, ProviderTransactionId = created.ProviderTransactionId
         };
         await Assert.ThrowsAsync<ArgumentException>(() => provider.RefundAsync(refund));
-        await provider.RefundAsync(refund with { Payment = paid.Identifiers });
+        // Even a numeric checkout token must not silently disagree with the confirmed transaction.
+        var before = handler.Requests.Count;
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.RefundAsync(refund with { Payment = paid.Identifiers }));
+        Assert.Equal(before, handler.Requests.Count);
+        await provider.RefundAsync(refund with { Payment = paid.Identifiers, ProviderTransactionId = null });
         Assert.Contains("zp_trans_id=444", handler.Requests[^1].Body);
 
         WebhookRawContext Callback(int app, int type)

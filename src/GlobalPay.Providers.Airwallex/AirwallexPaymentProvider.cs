@@ -115,6 +115,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
         string? id = request.ResolveOrderId(ProviderKey) ?? request.ProviderTransactionId;
+        if (request.ProviderTransactionId != null && request.ProviderTransactionId != id)
+            throw new ArgumentException("Conflicting PaymentIntent IDs.", nameof(request));
         if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(request.MerchantOrderId))
             throw new ArgumentException("Airwallex queries require the original order and PaymentIntent ID.");
         string? account = ResolveAccount(request.ProviderOptions, request.Payment);
@@ -140,6 +142,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         request.RefundAmount.EnsurePositive();
         request.ValidateFor(ProviderKey);
         string? intent = request.Payment == null ? request.ProviderTransactionId : request.Payment.ProviderOrderId;
+        if (request.ProviderTransactionId != null && request.ProviderTransactionId != intent)
+            throw new ArgumentException("Conflicting PaymentIntent IDs.", nameof(request));
         if (string.IsNullOrWhiteSpace(intent)) throw new ArgumentException("Airwallex refunds require the PaymentIntent ID.");
         string? account = ResolveAccount(request.ProviderOptions, request.Payment);
         string requestId = request.ProviderRefundRequestId ?? request.IdempotencyKey ?? request.MerchantRefundId;
