@@ -13,9 +13,11 @@ public static class Program
     {
         var services = new ServiceCollection();
         services.AddGlobalPay()
-            .AddMomo(o => { o.PartnerCode = "p"; o.AccessKey = "a"; o.SecretKey = "s"; })
+            .AddMomo(o => { o.PartnerCode = "p"; o.AccessKey = "a"; o.SecretKey = "s"; o.DefaultIpnUrl = Endpoint; })
             .AddZaloPay(o => { o.AppId = 42; o.Key1 = "k1"; o.Key2 = "k2"; })
             .AddAirwallex(o => { o.ClientId = "c"; o.ApiKey = "k"; });
+        services.AddHttpClient(GlobalPayServiceCollectionExtensions.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => new RecordedResponses());
         using var sp = services.BuildServiceProvider();
         var gateway = sp.GetRequiredService<IPaymentGateway>();
         var scope = new PaymentScope(PaymentScope.DefaultTenant, true);
@@ -44,6 +46,8 @@ public static class Program
         var dynamicServices = new ServiceCollection();
         dynamicServices.AddScoped(_ => new MerchantStore());
         dynamicServices.AddGlobalPay().AddMomo().UseConfigurationStore<MerchantStore>();
+        dynamicServices.AddHttpClient(GlobalPayServiceCollectionExtensions.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => new RecordedResponses());
         using var external = dynamicServices.BuildServiceProvider(validateScopes: true);
         var payments = external.GetRequiredService<IPaymentGateway>();
         var tenant = new PaymentScope("vn-store", true, new[] { PaymentProviders.Momo });
@@ -51,11 +55,13 @@ public static class Program
         if ((await payments.GetAvailablePaymentMethodsAsync(merchant.Binding)).Count == 0) return 8;
         var ipn = await payments.VerifyNotificationAsync(merchant.Binding, WebhookRawContext.FromUtf8(callback));
         if (ipn is not PaymentNotification ok || ok.Payment.Identifiers?.Binding != merchant.Binding) return 9;
-        using var client = new HttpClient(new ManagementResponses());
+        await VerifyCheckout(gateway, scope);
+        await VerifyCheckout(payments, tenant);
+        using var client = new HttpClient(new RecordedResponses());
         var admin = new PaymentGatewayBuilder().UseHttpTransport(new GlobalPay.Http.DefaultPaymentHttpTransport(client))
             .AddAirwallex(o =>
             {
-                o.ClientId = "pay"; o.ApiKey = "key";
+                o.ClientId = "pay";
                 o.WebhookManagement = new AirwallexWebhookCredentials("admin", "management-key");
             }).AddAirwallexWebhookManagement().Build();
         var aw = await admin.GetRegistrationAsync(scope, PaymentProviders.Airwallex);
@@ -69,18 +75,38 @@ public static class Program
         return 0;
     }
 
-    private sealed class ManagementResponses : HttpMessageHandler
+    private const string Endpoint = "https://merchant.example/ipn";
+
+    private static async Task VerifyCheckout(IPaymentGateway gateway, PaymentScope scope)
+    {
+        var choice = await gateway.ResolveBindingAsync(scope, PaymentProviders.Momo, new CreatePaymentRequest
+        {
+            MerchantOrderId = "order", PaymentAttemptId = "attempt", Amount = Money.Vnd(50000),
+            ReturnUrl = "https://merchant.example/return"
+        });
+        if (string.IsNullOrEmpty(choice.Request.SelectionFingerprint) || choice.Request.ProviderOrderId != "attempt")
+            throw new InvalidOperationException("Incomplete payment reservation");
+        var order = await gateway.CreatePaymentAsync(choice);
+        if (order.Identifiers?.Binding != choice.Binding || order.Identifiers.ProviderOrderId != "attempt" ||
+            order.Status != PaymentStatus.RequiresAction || order.ToString().Contains("private_token"))
+            throw new InvalidOperationException("Invalid bound checkout");
+    }
+
+    private sealed class RecordedResponses : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var json = request.RequestUri!.AbsolutePath switch
             {
+                "/v2/gateway/api/create" => """
+                    {"resultCode":0,"orderId":"attempt","requestId":"attempt","amount":50000,"payUrl":"https://pay/private_token"}
+                    """,
                 "/api/v1/authentication/login" => """{"token":"admin"}""",
                 "/api/v1/webhooks/create" when request.Headers.Authorization?.Parameter == "admin" => """
                     {"id":"wh_test","url":"https://merchant.example/callback","secret":"key-for-signatures",
                      "events":["payment_intent.succeeded"],"request_id":"r","version":"2022-11-11"}
                     """,
-                _ => throw new InvalidOperationException("Unexpected Airwallex request")
+                _ => throw new InvalidOperationException("Unexpected channel request")
             };
             return Task.FromResult(new HttpResponseMessage { Content = new StringContent(json, Encoding.UTF8, "application/json") });
         }
@@ -90,7 +116,7 @@ public static class Program
     {
         private readonly PaymentBinding _merchant = new(new PaymentAddress("vn-store", true, PaymentProviders.Momo),
             "reg-42", PaymentProviders.Momo, "p");
-        private readonly MomoOptions _options = new() { PartnerCode = "p", AccessKey = "a", SecretKey = "s" };
+        private readonly MomoOptions _options = new() { PartnerCode = "p", AccessKey = "a", SecretKey = "s", DefaultIpnUrl = Endpoint };
 
         public Task<PaymentRegistration?> GetRevisionAsync(PaymentAddress address, CancellationToken ct) =>
             Task.FromResult<PaymentRegistration?>(address == _merchant.Address

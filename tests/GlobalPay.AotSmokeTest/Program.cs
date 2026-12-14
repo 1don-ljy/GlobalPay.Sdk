@@ -90,26 +90,31 @@ static async Task Exercise(IPaymentGateway gateway)
         var binding = registration.Binding;
         var key = binding.ProviderKey;
         var value = key == PaymentProviders.Airwallex ? Money.Usd(50) : Money.Vnd(50000);
-        var order = await gateway.CreatePaymentAsync(binding, new CreatePaymentRequest
+        var choice = await gateway.ResolveBindingAsync(scope, key, new CreatePaymentRequest
         {
             MerchantOrderId = "order", PaymentAttemptId = "order", Amount = value,
-            ProviderOrderId = key == PaymentProviders.ZaloPay ? await gateway.GenerateZaloPayOrderIdAsync(binding, "order") : null,
             ReturnUrl = "https://merchant.example/return",
             PreferredMethod = key == PaymentProviders.ZaloPay ? PaymentMethodType.Card : PaymentMethodType.Any
         });
+        Check(choice.Binding == binding && !string.IsNullOrEmpty(choice.Request.SelectionFingerprint), "prepared terms");
+        if (key == PaymentProviders.ZaloPay) Check(!string.IsNullOrEmpty(choice.Request.ProviderOrderId), "app_trans_id");
+        var order = await gateway.CreatePaymentAsync(choice);
+        Check(order.Identifiers?.Binding == binding, "bound identifiers");
         Check(order.Status == PaymentStatus.RequiresAction && order.NextAction.ActionType != NextActionType.None, "action");
         var paid = await gateway.QueryPaymentAsync(binding, new QueryPaymentRequest
         {
             MerchantOrderId = "order", Payment = order.Identifiers, ExpectedAmount = value
         });
         Check(paid.Status == PaymentStatus.Succeeded && paid.Amount == value, "payment");
-        string? saved = key == PaymentProviders.ZaloPay
-            ? await gateway.GenerateZaloPayRefundRequestIdAsync(binding, "r") : null;
-        var refund = await gateway.RefundAsync(binding, new RefundRequest
+        var reserved = new RefundRequest
         {
-            Payment = paid.Identifiers, MerchantOrderId = "order", MerchantRefundId = "r",
-            ProviderRefundRequestId = saved, RefundAmount = value
-        });
+            Binding = binding, Payment = paid.Identifiers, MerchantOrderId = "order",
+            MerchantRefundId = "r", RefundAmount = value
+        };
+        if (key == PaymentProviders.ZaloPay)
+            reserved = await gateway.PrepareZaloPayRefundAsync(binding, reserved);
+        var saved = reserved.ProviderRefundRequestId;
+        var refund = await gateway.RefundAsync(binding, reserved);
         if (saved != null)
         {
             Check(refund.Status == RefundStatus.Pending, "refund acceptance");
