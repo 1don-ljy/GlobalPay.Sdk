@@ -18,6 +18,7 @@ public sealed class VersionedProviderCacheTests
 
     private sealed class Provider(PaymentBinding binding, long revision) : IPaymentProvider, IPaymentMerchantIdentity
     {
+        public PaymentBinding Original => binding;
         public long Revision => revision;
         public string MerchantId => binding.MerchantId;
         public string? AccountId => binding.AccountId;
@@ -67,6 +68,80 @@ public sealed class VersionedProviderCacheTests
             {
                 [Channel] = this
             }, options ?? new PaymentResolverOptions());
+    }
+
+    [Fact]
+    public async Task FullCacheDoesNotEvictALoadWhoseLastWaiterCancelled()
+    {
+        var pending = new TaskCompletionSource<PaymentConfiguration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store { Load = (_, _) => pending.Task };
+        var cache = store.Cache(new PaymentResolverOptions { MaxEntries = 1, MetadataLifetime = TimeSpan.FromMinutes(5) });
+        var first = Binding();
+        using var cancel = new CancellationTokenSource();
+        var abandoned = cache.GetAsync(first, true, cancel.Token);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
+        var full = await Assert.ThrowsAsync<GlobalPayException>(() => cache.GetAsync(Binding("b"), true, default));
+        Assert.Equal("MERCHANT_STORE_UNAVAILABLE", full.ProviderErrorCode);
+
+        var follower = cache.GetAsync(first, true, default);
+        pending.SetResult(new Config(first, 1));
+        var same = await follower;
+        Assert.Same(same, await cache.GetAsync(first, true, default));
+        Assert.Equal(1, store.Loads);
+        store.Load = null;
+        Assert.NotSame(same, await cache.GetAsync(Binding("b"), true, default));
+        Assert.Equal(2, store.Loads);
+    }
+
+    [Fact]
+    public async Task TwoLiveAddressesCanShareCapacityEvenIfTheirHashesSelectTheSameStripe()
+    {
+        // This is also a regression for capacity being incorrectly divided among stripes.
+        var pair = Enumerable.Range(0, 65).Select(i => Binding("t" + i))
+            .GroupBy(b => b.Address.GetHashCode() & 63).First(g => g.Count() > 1).Take(2).ToArray();
+        var pending = new TaskCompletionSource<PaymentConfiguration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store
+        {
+            Load = (b, v) => b == pair[0] ? pending.Task : Task.FromResult<PaymentConfiguration?>(new Config(b, v))
+        };
+        var cache = store.Cache(new PaymentResolverOptions { MaxEntries = 2, MetadataLifetime = TimeSpan.FromMinutes(1) });
+        var first = cache.GetAsync(pair[0], true, default);
+        var other = await cache.GetAsync(pair[1], true, default).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Same(other, await cache.GetAsync(pair[1], true, default));
+        // The first merchant is still loading and cannot be evicted when a third arrives.
+        await cache.GetAsync(Binding("third"), true, default);
+        pending.SetResult(new Config(pair[0], 1));
+        Assert.Same(await first, await cache.GetAsync(pair[0], true, default));
+        Assert.Equal(3, store.Creates);
+        Assert.NotSame(other, await cache.GetAsync(pair[1], true, default));
+    }
+
+    [Fact]
+    public async Task ParallelHitsAndEvictionNeverReturnAnotherMerchantOrAnInvalidatedRevision()
+    {
+        var store = new Store();
+        var cache = store.Cache(new PaymentResolverOptions { MaxEntries = 24, MetadataLifetime = TimeSpan.FromMinutes(5) });
+        var bindings = Enumerable.Range(0, 64).Select(i => Binding("tenant-" + i)).ToArray();
+        async Task Round(long revision)
+        {
+            store.Revision = revision;
+            foreach (var b in bindings) cache.Invalidate(b.Address, revision);
+            var workers = Enumerable.Range(0, 8).Select(id => Task.Run(async () =>
+            {
+                for (int i = 0; i < 256; i++)
+                {
+                    var b = bindings[(i * 13 + id * 7) % bindings.Length];
+                    var provider = Assert.IsType<Provider>(await cache.GetAsync(b, true, default));
+                    Assert.Equal(b, provider.Original);
+                    Assert.Equal(revision, provider.Revision);
+                }
+            }));
+            await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        await Round(1);
+        await Round(2);
+        Assert.True(store.Creates >= bindings.Length * 2);
     }
 
     [Fact]

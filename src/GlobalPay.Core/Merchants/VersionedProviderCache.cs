@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using GlobalPay.Http;
 
@@ -8,6 +9,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
 {
     private sealed class Slot
     {
+        public bool Retired;
         public int Users;
         public long LastUse;
         public long MinimumRevision;
@@ -28,8 +30,10 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         }
     }
 
-    private readonly object _gate = new();
-    private readonly Dictionary<PaymentAddress, Slot> _slots = new();
+    private readonly object _maintenance = new();
+    private int _count;
+    private volatile bool _evicting;
+    private readonly ConcurrentDictionary<PaymentAddress, Slot> _slots = new();
     private readonly IPaymentConfigurationStore _store;
     private readonly IPaymentHttpTransport _transport;
     private readonly IReadOnlyDictionary<PaymentProviderKey, IPaymentProviderFactory> _factories;
@@ -52,11 +56,14 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     {
         if (address == null) throw new ArgumentNullException(nameof(address));
         if (minimumRevision <= 0) throw new ArgumentOutOfRangeException(nameof(minimumRevision));
-        lock (_gate)
+        while (_slots.TryGetValue(address, out var slot))
         {
-            // Cold reads always hit the authoritative store. Only a live slot can serve stale data.
-            if (_slots.TryGetValue(address, out var slot) && minimumRevision > slot.MinimumRevision)
-                slot.Advance(minimumRevision);
+            lock (slot)
+            {
+                if (slot.Retired) continue;
+                if (minimumRevision > slot.MinimumRevision) slot.Advance(minimumRevision);
+                return;
+            }
         }
     }
 
@@ -67,33 +74,81 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     private bool ValidFor(Slot slot, long requestedAt) =>
         slot.ValidatedAt >= requestedAt || Fresh(requestedAt, slot.ValidatedAt, _options.MetadataLifetime);
 
-    private Slot Acquire(PaymentAddress address)
+    private Slot? TryAcquire(PaymentAddress address)
     {
-        lock (_gate)
+        if (!_slots.TryGetValue(address, out var slot)) return null;
+        lock (slot)
         {
-            long now = Stopwatch.GetTimestamp();
-            if (!Fresh(now, _lastSweep, _options.IdleLifetime))
-            {
-                _lastSweep = now;
-                foreach (var key in _slots.Where(p => p.Value.CanEvict &&
-                    !Fresh(now, p.Value.LastUse, _options.IdleLifetime)).Select(p => p.Key).ToArray())
-                    _slots.Remove(key);
-            }
-
-            if (!_slots.TryGetValue(address, out var slot))
-            {
-                if (_slots.Count >= _options.MaxEntries)
-                {
-                    var oldest = _slots.Where(p => p.Value.CanEvict)
-                        .OrderBy(p => p.Value.LastUse).FirstOrDefault();
-                    if (oldest.Key == null) throw MerchantErrors.Unavailable(address.ProviderKey);
-                    _slots.Remove(oldest.Key);
-                }
-                _slots.Add(address, slot = new Slot());
-            }
+            // A lookup may have raced a removal before we pinned the slot.
+            if (slot.Retired || _evicting) return null;
             slot.Users++;
             return slot;
         }
+    }
+
+    private Slot Acquire(PaymentAddress address)
+    {
+        if (Fresh(Stopwatch.GetTimestamp(), Volatile.Read(ref _lastSweep), _options.IdleLifetime)
+            && TryAcquire(address) is { } hit) return hit;
+
+        // Only membership changes and periodic sweeps share this lock. Lock order:
+        // maintenance, then one private slot. No slot owner waits for maintenance.
+        lock (_maintenance)
+        {
+            var now = Stopwatch.GetTimestamp();
+            if (!Fresh(now, _lastSweep, _options.IdleLifetime))
+            {
+                Volatile.Write(ref _lastSweep, now);
+                foreach (var pair in _slots)
+                {
+                    lock (pair.Value)
+                    {
+                        if (pair.Value.CanEvict && !Fresh(now, pair.Value.LastUse, _options.IdleLifetime))
+                            Remove(pair.Key, pair.Value);
+                    }
+                }
+            }
+
+            if (TryAcquire(address) is { } current) return current;
+            if (_count >= _options.MaxEntries) EvictOldest(address.ProviderKey);
+            var slot = new Slot { Users = 1 };
+            _slots[address] = slot;
+            _count++;
+            return slot;
+        }
+    }
+
+    private void Remove(PaymentAddress address, Slot slot)
+    {
+        slot.Retired = true;
+        _slots.TryRemove(address, out _);
+        _count--;
+    }
+
+    // _maintenance serializes admissions. While choosing a victim, hits that would
+    // pin it must wait outside the slot lock. Already pinned calls can still finish.
+    private void EvictOldest(PaymentProviderKey key)
+    {
+        _evicting = true;
+        try
+        {
+            long oldest = long.MaxValue;
+            PaymentAddress? victim = null;
+            foreach (var pair in _slots)
+            {
+                if (Volatile.Read(ref pair.Value.LastUse) >= oldest) continue;
+                lock (pair.Value)
+                {
+                    if (!pair.Value.CanEvict || pair.Value.LastUse >= oldest) continue;
+                    victim = pair.Key;
+                    oldest = pair.Value.LastUse;
+                }
+            }
+            if (victim == null) throw MerchantErrors.Unavailable(key);
+            var slot = _slots[victim];
+            lock (slot) Remove(victim, slot);
+        }
+        finally { _evicting = false; }
     }
 
     internal async Task<PaymentRegistration> ReadAsync(PaymentAddress address, CancellationToken ct)
@@ -108,7 +163,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         return result.Provider!;
     }
 
-    // Called under _gate. Only the actual read can set the freshness timestamp.
+    // Called under the slot lock. Only the actual read can set the freshness timestamp.
     private static bool TryPublish(Slot slot, PaymentRegistration metadata, long started)
     {
         if (metadata.Revision < slot.MinimumRevision) return false;
@@ -126,7 +181,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     {
         TaskCompletionSource<PaymentRegistration?> refresh;
         bool owner;
-        lock (_gate)
+        lock (slot)
         {
             if (slot.Registration is { } current && ValidFor(slot, requestedAt))
                 return current;
@@ -155,7 +210,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         catch (GlobalPayException ex) { failure = ex; }
         catch (Exception) { failure = MerchantErrors.Unavailable(address.ProviderKey); }
 
-        lock (_gate)
+        lock (slot)
         {
             // Invalidation detached this read. Its waiters must use the newer revision.
             if (slot.Refreshing != refresh)
@@ -200,7 +255,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
 
                 TaskCompletionSource<IPaymentProvider?> load;
                 bool owner;
-                lock (_gate)
+                lock (slot)
                 {
                     ct.ThrowIfCancellationRequested();
                     if (cacheMetadata)
@@ -226,7 +281,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                 }
                 var provider = await StoreRead.WaitAsync(load.Task, ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
-                lock (_gate)
+                lock (slot)
                 {
                     if (provider != null && ReferenceEquals(slot.Provider, provider) &&
                         slot.MinimumRevision == metadata.Revision && (_options.MetadataLifetime == TimeSpan.Zero ||
@@ -238,7 +293,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         }
         finally
         {
-            lock (_gate)
+            lock (slot)
             {
                 slot.Users--;
                 slot.LastUse = Stopwatch.GetTimestamp();
@@ -275,7 +330,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         catch (GlobalPayException ex) { failure = ex; }
         catch (Exception) { failure = MerchantErrors.Unavailable(binding.ProviderKey); }
 
-        lock (_gate)
+        lock (slot)
         {
             // Invalidation severs the old flight. A late completion must never overwrite its successor.
             if (slot.Loading != completion)
