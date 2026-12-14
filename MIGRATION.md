@@ -1,8 +1,25 @@
-# GlobalPay SDK 2.0 迁移指南
+# GlobalPay SDK 2.x 迁移指南
+
+## 从 2.0 升级到 2.1 预览版
+
+`IPaymentGateway` 未增加必实现成员。原有按条件路由、按绑定提交和渠道编号助手保留。按键准备和按选择提交是扩展方法，需要重新编译才能在代码里使用。先统一升级引用的包，再按下面的顺序迁移。所有操作均由应用授权，Controller、存储、对账与履约留在宿主。
+
+1. **补齐元数据。** 在 `GetRevisionAsync` 和目录分页中用渠道的 `Describe(options)` 构造描述符。同一修订的产品设置、默认回跳与通知地址须和 `LoadAsync` 返回的快照一致。按需读取生成摘要所需的配置，无需读取凭据。只做管理或验签的 Airwallex 注册可在无密钥投影上使用 `with { SupportsPayments = false, Methods = Array.Empty<AvailablePaymentMethod>() }`。手写旧描述符缺少 `Preparation` 时，新按键重载在预留前返回 `MERCHANT_CONFIG_INVALID`。旧条件重载仍能返回未准备的请求，不提供预留指纹保证。
+2. **准备原单。** 按[中文示例](README.zh-CN.md)用 `ResolveBindingAsync(scope, key, request, ct)` 取得绑定、修订和有效请求。保存稳定编号、精确金额、产品、路由条件与 `SelectionFingerprint`。事务提交后调用 `CreatePaymentAsync(choice, ct)`。不要再替换选定请求中的编号。ZaloPay 已生成或检查 `app_trans_id`，退款用 `PrepareZaloPayRefundAsync` 一次生成并校验 `m_refund_id`。跨日只按原号核对。
+3. **统一标识。** 保存 `PaymentIdentifiers` 和 `RefundIdentifiers`。[按字段恢复示例](README.zh-CN.md#按字段恢复原单)保留币种精度与完整账户归属。Airwallex 旧交易引用对应意图 ID，越南渠道退款引用对应已确认成交号。相同含义的旧字段与新字段冲突会在发送前报错。保留旧字段的读取支持，禁止把客户端动作令牌当作成交号。原始返回值和结构化对象均不应直接写日志。
+4. **复核变化。** 只轮换凭据、主体与交易条件不变时可以提交。默认产品变更时继续使用仍有效的原产品。原产品失效或配置端点变化会触发 `PAYMENT_ROUTE_CHANGED`，商户停用或归属变化分别检查 `MERCHANT_DISABLED` 和 `MERCHANT_BINDING_MISMATCH`。最后一次校验后仍可能发生变更。通信超时、取消等未知结果应保留预留并核对原单。
+5. **调整渠道处理。** Airwallex 拒绝订单级 `NotifyUrl`。未列在静态描述中的动态产品需要显式指定商户，创建前查询实时可用性。管理或验签服务可单独配置相应凭据，不需要支付密钥。MoMo 创建、查询和退款的请求错误如 `10`、`42` 保留在 `GlobalPayException.ProviderErrorCode`。`40`、`41`、`43` 和未知交易状态按 `Pending` 处理。验签后的非终态通知也不能覆盖已确认终态。
+6. **核对读取成本。** 点查和分页共用 `MaxConcurrentMetadataReads`，完整读取用 `MaxConcurrentLoads`，默认分别为 16。`LoadTimeout` 覆盖排队。监控 `OnStoreReadCompleted` 了解等待、耗时与异常。建议保留 `MetadataLifetime = 0`，实测后再决定是否接受短暂旧配置。
+
+### 版本与回退
+
+`./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` 在空目录导出已测试的五个包。CI 使用 `2.1.0-preview.<运行号>.<重跑序号>`，本地验证使用独立随机后缀，直接 `dotnet pack` 的 `preview.local` 只供开发。保留历史 `2.0.0` 包。正式版本尚未发布。默认 2.x 比较基线为 `5ad9591`，可用 `-V2Baseline 0741cbc` 复核更早的 2.0.0。保留基线提交的完整历史，若采用压缩合并，需先将基线保存在长期可达的引用中。
+
+先按商户执行沙箱支付、延迟通知、跨日核对、退款和轮换演练。回退先停新单，保留已创建的编号、预留和事件去重记录。旧程序不能处理新增状态时，由原版本继续服务在途订单。
 
 ## 从 1.x 升级到 2.0.0
 
-**需要修改源代码并重新编译所有网关调用方。** 把 Core、DI 和实际使用的渠道包一起升级到 `2.0.0`。目标框架仍为 `net462`、`netstandard2.0` 和 `net8.0`。可通过 [中文 README](README.zh-CN.md) 或 [English README](README.md) 获取可编译示例，完整 API 对照见[架构影响评审](docs/payment-gateway-v2-impact.md)。
+**需要修改源代码并重新编译所有网关调用方。** 把 Core、DI 和实际使用的渠道包一起升级到相同的 2.x 版本。目标框架仍为 `net462`、`netstandard2.0` 和 `net8.0`。可通过 [中文 README](README.zh-CN.md) 或 [English README](README.md) 获取可编译示例，完整 API 对照见[架构影响评审](docs/payment-gateway-v2-impact.md)。
 
 | 1.x 场景 | 2.0 操作 |
 | --- | --- |

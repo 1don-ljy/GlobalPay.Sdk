@@ -1,6 +1,12 @@
-# GlobalPay SDK 2.0
+# GlobalPay SDK 2.1 Preview
 
-Use the same major version of GlobalPay.Core, GlobalPay.Extensions.DependencyInjection and the channel packages you install.
+Use the same package version of GlobalPay.Core, GlobalPay.Extensions.DependencyInjection and the channel packages you install.
+
+## Upgrading from 2.0
+
+Keep using `IPaymentGateway`. For a known merchant, call `ResolveBindingAsync(scope, key, request, ct)`, commit the returned binding, revision, identifiers, effective product and terms, then call `CreatePaymentAsync(choice, ct)`. Use each channel's `Describe` in the store projection. ZaloPay prepares the order ID during selection. Call `PrepareZaloPayRefundAsync` before reserving a refund. Reconcile ambiguous outcomes under the original binding and IDs.
+
+MoMo request errors carry the numeric provider code. Unknown transaction outcomes remain pending. Airwallex rejects order-level `NotifyUrl`. Administration-only and verification-only hosts can use their own credentials without a payment API key. Keep private response fields out of logs.
 
 ## Migrating from 1.x
 

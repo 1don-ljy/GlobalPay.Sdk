@@ -1,4 +1,4 @@
-# GlobalPay SDK 2.0
+# GlobalPay SDK 2.1 Preview
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -14,7 +14,7 @@ Inject **`IPaymentGateway`** to use Airwallex, MoMo and ZaloPay. Register mercha
 | GlobalPay.Providers.Momo | MoMo v2 payments, refunds and IPN verification |
 | GlobalPay.Providers.ZaloPay | Orders, callbacks, refund validation and reconciliation |
 
-Reference the channels you use and keep all GlobalPay packages at the same version. Subscription management requires a build containing the new Airwallex extensions. To keep the original 2.0.0 packages intact, use a distinct local version, e.g. `dotnet pack GlobalPay.sln -c Release -p:PackageVersion=2.1.0-preview.1 -o artifacts/sdk`. The seven C# snippets below compile together with all three channels and DI.
+Reference the channels you use and keep every GlobalPay package at the same version. This branch builds `2.1.0-preview` packages. Run `./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` with a fresh output directory to export the five verified packages at one unique version. The snippets in each language compile together.
 
 ## Register several Airwallex merchants at startup
 
@@ -66,7 +66,11 @@ public static partial class Examples
             .AddAirwallex()
             .AddMomo()
             .AddZaloPay()
-            .UseConfigurationStore<TStore>();
+            .UseConfigurationStore<TStore>(new PaymentResolverOptions
+            {
+                MaxConcurrentMetadataReads = 16, MaxConcurrentLoads = 16,
+                LoadTimeout = TimeSpan.FromSeconds(10)
+            });
     }
 
     public static IPaymentGateway Mixed(IPaymentConfigurationStore store, AirwallexOptions hk)
@@ -92,6 +96,18 @@ Resolve the gateway and run `await gateway.ValidateConfigurationAsync(ct)` at st
 
 See the [SQLite Airwallex store](samples/Host/SqliteAirwallexStore.cs) and [two-node test](tests/GlobalPay.UnitTests/SqliteMerchantStoreTests.cs). The sample stores versioned secret references and disables webhooks. By default, each external operation checks the current revision and reuses the provider and token for the same revision. Increment the revision on changes and call `IMerchantCacheInvalidator.Invalidate(address, revision)` on every node after commit. A positive `MetadataLifetime` permits temporary staleness. `Draining` stops new payments while keeping existing orders serviceable. `Revoked` blocks use of the credentials.
 
+Build each descriptor with the channel's `Describe(options)`. Project the effective products, limits and callback settings from non-secret data. Resolve credentials only inside `LoadAsync`. Migrate handwritten descriptors to `Describe` first. By-key reservation reports `MERCHANT_CONFIG_INVALID` if preparation rules are missing.
+
+With the default `MetadataLifetime = 0`, an explicit key and no retries or concurrent changes, expect the following Store calls per gateway. The host determines how many SQL statements each call requires.
+
+| Operation | Metadata reads | Full loads |
+| --- | ---: | --- |
+| Select and submit a MoMo or ZaloPay payment | 2 | 1 cold, 0 on a same-revision hit |
+| Query by original binding or submit a MoMo refund | 1 | 0 on a hit |
+| Prepare and submit a ZaloPay refund | 2 | 0 on a hit |
+
+`MaxConcurrentMetadataReads` covers point reads and directory pages. `MaxConcurrentLoads` independently limits full reads. Each defaults to 16 per gateway. `LoadTimeout` includes queueing. Use `OnStoreReadCompleted` to track the read kind, whether it started, queue time, total elapsed time and error code.
+
 ## Select, reserve, submit and query
 
 Derive a `PaymentScope` from server-side authorization, for example `new PaymentScope(PaymentScope.DefaultTenant, true, new[] { new PaymentProviderKey("awx-hk") })`. An empty allowlist grants no keys. Omitting it allows the entire tenant and environment. Never accept executable bindings from clients.
@@ -109,17 +125,10 @@ public static partial class Examples
         {
             MerchantOrderId = order, PaymentAttemptId = savedAttempt, Amount = amount
         };
-        var choice = await gateway.ResolveBindingAsync(scope,
-            new PaymentRouteCriteria { ProviderKey = authorizedKey }, request, ct);
-
-        if (choice.Binding.ChannelKey == PaymentProviders.ZaloPay)
-        {
-            var id = await gateway.GenerateZaloPayOrderIdAsync(choice.Binding, savedAttempt, ct);
-            choice = choice with { Request = choice.Request with { ProviderOrderId = id } };
-        }
+        var choice = await gateway.ResolveBindingAsync(scope, authorizedKey, request, ct);
         if (!await tryReserve(choice, ct))
             throw new InvalidOperationException("Reconcile the existing payment attempt.");
-        return await gateway.CreatePaymentAsync(choice.Binding, choice.Request, ct);
+        return await gateway.CreatePaymentAsync(choice, ct);
     }
 
     public static Task<PaymentResult> QueryAsync(IPaymentGateway gateway, PaymentBinding saved,
@@ -132,6 +141,46 @@ public static partial class Examples
 ```
 
 Persist the returned `Identifiers`. Recover the original binding for queries and refunds. Keep the reservation after a timeout or cancellation and reconcile on that merchant. Store the Airwallex request ID separately from the PaymentIntent ID. For MoMo distinguish the business order, `orderId`, `requestId` and confirmed `transId`.
+
+The prepared `choice.Request` contains the effective product and all IDs known before submission, including ZaloPay's `app_trans_id`. Persist the `SelectedRoute` criteria and `SelectionFingerprint` with the reservation. The fingerprint compares terms. Authorization stays on the server. The gateway checks the merchant, product, amount, IDs and configured endpoints before sending. Credential-only rotation is supported. Handle `PAYMENT_ROUTE_CHANGED` if the product is disabled or an endpoint changes. Never pay again under a new ID to resolve an uncertain outcome.
+
+### Recover an order from stored fields
+
+This example saves `PaymentIdentifiers` linked to the business order and the expected amount as scalar fields. After restart, use `var query = row.Restore();` and `gateway.QueryPaymentAsync(query.Payment!.Binding!, query, ct)`. Retain the original reservation. Preserve known IDs when a query or notification omits one. Save `RefundIdentifiers` for refunds in the same way. Avoid serializing entire SDK objects and log only explicitly approved fields.
+
+```csharp
+public sealed record SavedPayment(
+    string Tenant, bool Sandbox, string Key, string Registration, string Channel,
+    string Merchant, string? Account, string Order, string? Attempt, string? Product,
+    string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits)
+{
+    public static SavedPayment Save(PaymentIdentifiers ids, Money expected)
+    {
+        var b = ids.Binding ?? throw new InvalidOperationException("Missing payment binding.");
+        return new SavedPayment(b.Address.TenantId, b.Address.UseSandbox, b.ProviderKey.Value,
+            b.RegistrationId, b.ChannelKey.Value, b.MerchantId, b.AccountId,
+            ids.MerchantOrderId ?? throw new InvalidOperationException("Missing order."),
+            ids.PaymentAttemptId, ids.PaymentMethodCode, ids.ProviderOrderId, ids.ProviderRequestId,
+            ids.ProviderTransactionId, expected.Amount, expected.Currency.Code, expected.Currency.DecimalDigits);
+    }
+
+    public QueryPaymentRequest Restore()
+    {
+        var address = new PaymentAddress(Tenant, Sandbox, new PaymentProviderKey(Key));
+        var b = new PaymentBinding(address, Registration, new PaymentProviderKey(Channel), Merchant, Account);
+        return new QueryPaymentRequest
+        {
+            MerchantOrderId = Order, ExpectedAmount = Money.FromMajorExact(Amount, new Currency(CurrencyCode, Digits)),
+            Payment = new PaymentIdentifiers
+            {
+                Binding = b, ProviderKey = b.ProviderKey, AccountId = Account,
+                MerchantOrderId = Order, PaymentAttemptId = Attempt, PaymentMethodCode = Product,
+                ProviderOrderId = OrderId, ProviderRequestId = RequestId, ProviderTransactionId = TransactionId
+            }
+        };
+    }
+}
+```
 
 ## Refunds and reconciliation across dates
 
@@ -149,11 +198,9 @@ public static partial class Examples
         {
             Binding = saved, MerchantOrderId = order, MerchantRefundId = refund,
             Payment = paid, RefundAmount = amount,
-            ProviderRefundRequestId = zalo
-                ? await gateway.GenerateZaloPayRefundRequestIdAsync(saved, refund, ct)
-                : refund
+            ProviderRefundRequestId = zalo ? null : refund
         };
-        if (zalo) await gateway.ValidateZaloPayRefundAsync(saved, request, ct);
+        if (zalo) request = await gateway.PrepareZaloPayRefundAsync(saved, request, ct);
         if (!await tryReserve(request, ct))
             throw new InvalidOperationException("Reconcile the existing refund.");
         return await gateway.RefundAsync(saved, request, ct);
@@ -214,12 +261,15 @@ Existing subscriptions work without management access. In an authorized administ
 ```csharp
 public static partial class Examples
 {
-    public static void RegisterAdmin(IServiceCollection services, AirwallexOptions adminMerchant,
+    public static void RegisterAdmin(IServiceCollection services, PaymentBinding binding,
         AirwallexWebhookCredentials credentials)
     {
-        // Register only in the authorized administrative host.
-        adminMerchant.WebhookManagement = credentials;
-        services.AddGlobalPay().AddAirwallex(adminMerchant).AddAirwallexWebhookManagement();
+        var options = new AirwallexOptions
+        {
+            ProviderKey = binding.ProviderKey, UseSandbox = binding.Address.UseSandbox,
+            OnBehalfOfAccountId = binding.AccountId, WebhookManagement = credentials
+        };
+        services.AddGlobalPay().AddAirwallex(binding, options).AddAirwallexWebhookManagement();
     }
 
     public static Task<AirwallexWebhook> CreateSubscriptionAsync(IPaymentGateway gateway,
@@ -235,6 +285,8 @@ public static partial class Examples
     }
 }
 ```
+
+An administrative host can omit the payment `ApiKey`. A verification-only host can also omit payment credentials. Supply the original binding, `EnableWebhooks = true`, signing secret, expected account and a positive timestamp tolerance. The example uses an explicit binding for identity. Shorthand registration still requires `ClientId`. Both roles are excluded from checkout routing when payment credentials are absent.
 
 Management requires an `Active` binding. For database merchants, set `WebhookManagement` in the administrative host’s configuration snapshot and call `AddAirwallexWebhookManagement()` once after `AddAirwallex()`. Standalone and DI builders use the same extensions. Authorize the remote subscription ID and HTTPS destination in the host. Startup, payment and verification never provision a subscription.
 
@@ -262,6 +314,8 @@ public static partial class Examples
 ```
 
 Inspect `IsComplete` and `BindingFailures`. `GetAllAvailablePaymentMethodsAsync` stops at the first channel error. Use the selected registration's `Category` and `MethodCode` as `PreferredMethod` and `PaymentMethodCode`. Pass `NextAction.PaymentMethodCode` and the client secret to Airwallex checkout. Keep secrets and raw callbacks out of logs.
+
+With no Airwallex `CheckoutMethodCodes` configured, automatic routing defaults to cards. For live products marked `RequiresExplicitProvider`, specify the registration key and product code. The provider checks current availability before creating the intent. An explicit allowlist remains binding. Order-level `NotifyUrl` is rejected before login. MoMo request errors such as `10` and `42` surface through `GlobalPayException.ProviderErrorCode`. Reconcile codes `40`, `41`, `43` and unknown outcomes against the original order.
 
 ## Verify on Windows x64
 

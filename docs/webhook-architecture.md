@@ -91,9 +91,9 @@ flowchart TB
 
 ## 3. 调用方示例
 
-### 3.1 新订单 · 可用 2.0.0 编译
+### 3.1 新订单 · 2.1 预览版
 
-默认约定为每个商户预先配置受控入口。Airwallex 先确认订阅可用，MoMo 配 `DefaultIpnUrl`，ZaloPay 配 `DefaultCallbackUrl`。下单服务仍然只注入交易网关。下面的 `tryReserve` 是宿主的数据库操作，示例中的拒绝任意 `NotifyUrl` 属于该宿主策略。
+默认约定为每个商户预先配置受控入口。Airwallex 先确认订阅可用，MoMo 配 `DefaultIpnUrl`，ZaloPay 配 `DefaultCallbackUrl`。下单服务仍然只注入交易网关。下面的 `tryReserve` 是宿主的数据库操作，该宿主统一使用预设入口。Airwallex 建单拒绝 `NotifyUrl`。外部 MoMo、ZaloPay 需要与注册一致的 HTTPS 通知地址。
 
 ```csharp
 using System;
@@ -113,25 +113,16 @@ public static class Checkout
         if (request.NotifyUrl != null || string.IsNullOrWhiteSpace(request.PaymentAttemptId))
             throw new ArgumentException("Use a configured endpoint and a stable attempt ID.");
 
-        var choice = await gateway.ResolveBindingAsync(scope,
-            new PaymentRouteCriteria { ProviderKey = key }, request, ct);
-
-        if (choice.Binding.ChannelKey == PaymentProviders.ZaloPay)
-        {
-            var id = await gateway.GenerateZaloPayOrderIdAsync(
-                choice.Binding, request.PaymentAttemptId, ct);
-            choice = choice with { Request = choice.Request with { ProviderOrderId = id } };
-        }
-
+        var choice = await gateway.ResolveBindingAsync(scope, key, request, ct);
         if (!await tryReserve(choice, destinationId, ct))
             throw new InvalidOperationException("Reconcile the existing attempt.");
 
-        return await gateway.CreatePaymentAsync(choice.Binding, choice.Request, ct);
+        return await gateway.CreatePaymentAsync(choice, ct);
     }
 }
 ```
 
-调用前先按租户和尝试号查重。授权 `destinationId`，按渠道规则预生成稳定请求号。`tryReserve` 在事务中保存完整绑定、选择版本、订单与渠道编号、有效产品、金额币种和接收方，只有首次预留已提交才返回真。并发冲突或提交超时后按原记录对账。示例中的 ZaloPay 分支仅负责预生成渠道编号。
+调用前先按租户和尝试号查重。授权 `destinationId`，按渠道规则预生成稳定请求号。`tryReserve` 在事务中保存完整绑定、选择版本、订单与渠道编号、有效产品、金额币种和接收方，只有首次预留已提交才返回真。并发冲突或提交超时后按原记录对账。ZaloPay 的编号已在选择时生成。保存原 `SelectionFingerprint` 和路由条件，提交时校验有效交易条件。
 
 确有按单选择外部通知入口的场景，宿主可以另存经授权的 `EndpointId`，从白名单生成地址并随尝试冻结。仅允许渠道支持、宿主明确放开且请求能保持同一绑定的组合。2.0 的动态 MoMo、ZaloPay 仍固定地址。建议优先用 `DestinationId` 在内部按订单分发，无需放宽这个限制。
 
@@ -166,7 +157,7 @@ HTTP 层保留原始字节，拒绝重复的关键签名头，使用端点配置
 
 [管理扩展](../src/GlobalPay.Providers.Airwallex/AirwallexWebhookOperations.cs)和[请求、结果模型](../src/GlobalPay.Providers.Airwallex/AirwallexWebhookContracts.cs)位于 Airwallex 包。仍通过 `IPaymentGateway` 调用，无需改变交易网关契约。MoMo 和 ZaloPay 继续使用订单通知参数。
 
-1. 在**授权管理服务**的固定或外部商户配置中，设置 `AirwallexOptions.WebhookManagement = new AirwallexWebhookCredentials(clientId, apiKey, loginAsAccountId)`。为此使用独立的 [Scoped API Key](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys)。付款和管理凭据各有自己的 Client ID、Key、缓存与刷新锁。普通收银台和回调服务不需要载入管理凭据。
+1. 在**授权管理服务**的固定或外部商户配置中，设置 `AirwallexOptions.WebhookManagement = new AirwallexWebhookCredentials(clientId, apiKey, loginAsAccountId)`。为此使用独立的 [Scoped API Key](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys)。付款和管理凭据各有自己的 Client ID、Key、缓存与刷新锁。普通收银台和回调服务不需要载入管理凭据。2.1 预览版中，独立管理和验签服务也可省略支付密钥。使用显式绑定保留身份，验签时还需期望账户和正时间容差。
 2. 在管理服务的构建器上显式调用一次 `AddAirwallexWebhookManagement()`，见[可编译示例](../README.zh-CN.md)。需要同时注册 Airwallex 并提供有效的 `Active` 绑定。未启用操作时返回 `UNSUPPORTED_OPERATION`，绑定未配置管理凭据时返回 `WEBHOOK_MANAGEMENT_DISABLED`。已有订阅可以直接用原有的验签流程。
 3. 检查操作者、目标账户、订阅 ID 和通知地址的授权。可选的 `loginAsAccountId` 只用于管理登录的 `x-login-as`。已绑定的代收账户沿用 `x-on-behalf-of`。两者与入站通知的 `WebhookAccountId` 分开。平台实际授权范围由管理密钥和渠道权限决定。不能仅凭绑定或同一个 URL 推断某条远程订阅属于本商户。
 4. 管理调用使用标准沙箱或生产环境，设置管理凭据时不接受 `CustomBaseUrl`。调用方负责配置版本发布、存储和故障恢复。应用启动、普通支付和验签均不会触发远程订阅的创建或修改。

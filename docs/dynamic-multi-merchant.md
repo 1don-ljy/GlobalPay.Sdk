@@ -1,8 +1,8 @@
-# GlobalPay.Sdk 2.0 | 统一支付网关与动态多商户
+# GlobalPay.Sdk 2.1 预览版 | 统一支付网关与动态多商户
 
 **本仓库已实现单网关架构。** 业务系统只注入 `IPaymentGateway`。固定配置、数据库和配置中心共用商户绑定、路由、实例解析和渠道执行流程。商户配置来源由应用启动时配置，业务代码按订单绑定调用。
 
-本文替代 `b209635` 中的双网关提案。`2.0.0` 是破坏性主版本。当前代码支持固定、外部和混合配置。验证范围为本地构建、数据库样例与模拟渠道，实际商户沙箱验证及切流由部署方执行。具体破坏性变更、隔离实验、迁移步骤和上线条件见[现有架构影响与兼容性评审](payment-gateway-v2-impact.md)。
+本文替代 `b209635` 中的双网关提案。`2.0.0` 是破坏性主版本。当前代码支持固定、外部和混合配置。已有 2.0 调用方请先读[迁移指南](../MIGRATION.md)。验证范围为本地构建、数据库样例与模拟渠道，实际商户沙箱验证及切流由部署方执行。具体破坏性变更、隔离实验、迁移步骤和上线条件见[现有架构影响与兼容性评审](payment-gateway-v2-impact.md)。
 
 | 最重要的判断 | 结论 |
 | --- | --- |
@@ -53,7 +53,7 @@ public static class MerchantSetup
 
 ### 业务调用顺序
 
-[中英文接入示例](../README.zh-CN.md)包含可编译代码。以下片段说明与宿主订单服务的协作顺序，`orders` 由应用实现。`scope` 来自服务端授权，`request` 已包含稳定尝试号与该渠道所需的请求号。ZaloPay 的 `app_trans_id` 在选择绑定之后、预留之前通过网关生成。
+[中英文接入示例](../README.zh-CN.md)包含可编译代码。以下片段说明与宿主订单服务的协作顺序，`orders` 由应用实现。`scope` 来自服务端授权，`request` 已包含稳定尝试号与该渠道所需的请求号。ZaloPay 的 `app_trans_id` 由渠道在选择时直接生成并校验。
 
 ```csharp
 // 支付服务只注入一个 IPaymentGateway gateway。
@@ -61,21 +61,14 @@ var saved = await orders.FindAuthorizedAttemptAsync(scope, request, ct);
 if (saved != null)
     return await orders.ReconcileAsync(saved, ct);
 
-var selection = await gateway.ResolveBindingAsync(scope,
-    new PaymentRouteCriteria { ProviderKey = authorizedKey }, request, ct);
-
-if (selection.Binding.ChannelKey == PaymentProviders.ZaloPay)
-{
-    var id = await gateway.GenerateZaloPayOrderIdAsync(selection.Binding, request.PaymentAttemptId!, ct);
-    selection = selection with { Request = selection.Request with { ProviderOrderId = id } };
-}
+var selection = await gateway.ResolveBindingAsync(scope, authorizedKey, request, ct);
 
 // 唯一约束保证同一次尝试只预留一次，提交事务后才调用渠道。
 var attempt = await orders.ReserveAsync(scope, selection, ct);
 if (!attempt.IsNew)
     return await orders.ReconcileAsync(attempt, ct);
 
-return await gateway.CreatePaymentAsync(attempt.Binding, attempt.Request, ct);
+return await gateway.CreatePaymentAsync(selection, ct);
 ```
 
 ```csharp
@@ -87,7 +80,7 @@ var refund = await gateway.RefundAsync(order.Binding, reservedRefund, ct);
 var notification = await gateway.VerifyNotificationAsync(endpoint.Binding, raw, ct);
 ```
 
-`ResolveBindingAsync` 返回选定绑定、选定版本和经过产品约束校验的请求。宿主只持久化恢复交易所需的字段。已有可靠绑定时可以直接提交，网关仍核验身份和状态。自动路由与显式选择最终都产生相同的绑定。重试先读已保存的交易，不能按今天的默认商户重新选路。
+`ResolveBindingAsync` 返回选定绑定、选定版本和经过产品约束校验的请求。按键重载要求通过渠道 `Describe` 提供无密钥准备规则。保存 `SelectedRoute` 条件、`SelectionFingerprint`、稳定标识及金额。发送前复核产品和回调摘要。指纹只用于检测变化，宿主仍须校验业务归属。已有可靠绑定时可以直接提交，网关仍核验身份和状态。自动路由与显式选择最终都产生相同的绑定。重试先读已保存的交易，不能按今天的默认商户重新选路。
 
 ## 3. 组件与依赖
 
@@ -144,8 +137,9 @@ flowchart TB
 
 ### 4.3 选择、执行与扩展契约
 
-| 2.0 契约 | 行为 |
+| 2.x 契约 | 行为 |
 | --- | --- |
+| `ResolveBindingAsync(scope, key, request, ct)` 和 `CreatePaymentAsync(selection, ct)` | 复用原接口的扩展方法。先准备有效产品与编号，预留完成后提交选定请求 |
 | `ResolveBindingAsync(scope, criteria, request, ct)` | 显式键按地址读取。自动路由先合并金额、币种、产品和渠道约束，再异步读取授权范围内的完整候选快照。两种选择都返回 `PaymentSelection`，不创建渠道订单 |
 | `CreatePaymentAsync / QueryPaymentAsync / RefundAsync / QueryRefundAsync` | 接受原绑定、对应请求和取消令牌。执行前对照注册身份、状态、交易标识和能力。新支付复核选定产品，历史操作按原产品与渠道约束处理。冲突时不重新选路 |
 | `VerifyNotificationAsync(binding, raw, ct)` | 指定绑定验签，保留[支付、退款与未知通知](../src/GlobalPay.Core/Models/WebhookNotification.cs)。只有支付回调能力的渠道将已验证事件包装为 `PaymentNotification` |
@@ -162,7 +156,7 @@ flowchart TB
 
 ### 每次请求是否查库
 
-固定来源每次读取进程内快照，原进程不会自动感知配置文件被编辑。**外部来源默认逐次校验，按版本缓存 Provider。** 宿主 Store 可直接查配置库的元数据。同版本实例命中时只读身份、状态、版本，复用现有配置和仍有效的 Airwallex 令牌。新支付的绑定选择与提交是两次独立检查，默认策略下，提交校验开始前已生效的停用会阻止创建。冷启动时只加载所选商户。
+固定来源每次读取进程内快照，原进程不会自动感知配置文件被编辑。**外部来源默认逐次校验，按版本缓存 Provider。** 宿主 Store 可直接查配置库的元数据。同版本实例命中时只读身份、状态、版本和无密钥描述，复用现有配置和仍有效的 Airwallex 令牌。新支付的绑定选择与提交是两次独立检查，默认策略下，提交校验开始前已生效的停用会阻止创建。冷启动时只加载所选商户。
 
 | 读取策略 | 热路径成本 | 变更可见性与适用条件 |
 | --- | --- | --- |
@@ -170,6 +164,10 @@ flowchart TB
 | 限时缓存，显式选择 | 有效期内可免读库，过期或失效后重新校验 | 仅适用于允许短暂旧配置的业务。宿主明确最长可接受延迟 `T`，按读取开始时间设置绝对过期，命中不续期。收到事件立即失效，丢失事件靠到期补查 |
 
 若要求停用后所有节点立即拒绝新操作，选逐次校验并使用权威读源。两种策略均无法撤销已经发往渠道的请求。严格限制外发时，宿主还要在切换时暂停受理、等待在途请求结束并核对结果。如无法满足允许的停用延迟，禁止启用限时缓存。
+
+默认按键流程中，MoMo 和 ZaloPay 的选择与提交各读一次元数据。ZaloPay 退款准备和发送各读一次，按原绑定查单只读一次。首次加载完整配置一次，同版本命中不再加载。目录分页、混合启动冲突检查和配置并发更新产生的额外读取单独统计。
+
+每个网关用 `MaxConcurrentMetadataReads` 限制点查与分页，`MaxConcurrentLoads` 单独限制完整读取，默认分别为 16。排队计入 `LoadTimeout`。调用方超时后，尚未结束的 Store 操作继续占用名额。`OnStoreReadCompleted` 报告调用方可见的读取种类、是否已开始、排队时间、总耗时和错误码，不传配置对象。
 
 ### 缓存与并发约束
 
@@ -201,7 +199,7 @@ flowchart TB
 | --- | --- | --- |
 | [Airwallex](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentProvider.cs) 与 [通知验证](../src/GlobalPay.Providers.Airwallex/AirwallexWebhooks.cs) | 实例独立缓存 Bearer Token。支付、查单、退款保持同一 `OnBehalfOfAccountId`。验签按 `WebhookAccountId ?? OnBehalfOfAccountId` 绑定订阅账户 | 首期试点仅允许绑定内已授权的固定账户或明确的自营账户，拒绝请求切换账户。启用回调时显式配置订阅身份、密钥和时间容差。退款通知走 `VerifyNotificationAsync`，未知通知不触发履约 |
 | [MoMo](../src/GlobalPay.Providers.Momo/MomoPaymentProvider.cs) | IPN 验签后核对 `PartnerCode`。业务订单、`orderId`、`requestId` 与已确认的 `transId` 含义不同 | 每个注册绑定商户编号和 IPN 路径，退款使用原交易号与支付产品，不能将回调里的渠道订单号直接视为业务单号 |
-| [ZaloPay](../src/GlobalPay.Providers.ZaloPay/ZaloPayPaymentProvider.cs) | 请求用 Key1，回调用 Key2 并核对 AppId。创建、退款和查询对日期及标识的要求不同 | 使用 `GenerateZaloPayOrderIdAsync`、`GenerateZaloPayRefundRequestIdAsync`、`ValidateZaloPayRefundAsync` 和 `QueryRefundAsync`。预留前生成和校验 ID，随预留一起持久化，退款受理保留 `Pending`，跨日仍用原 `m_refund_id` 查询 |
+| [ZaloPay](../src/GlobalPay.Providers.ZaloPay/ZaloPayPaymentProvider.cs) | 请求用 Key1，回调用 Key2 并核对 AppId。创建、退款和查询对日期及标识的要求不同 | 使用 `ResolveBindingAsync`、`PrepareZaloPayRefundAsync` 和 `QueryRefundAsync`。预留前生成和校验 ID，随预留一起持久化，退款受理保留 `Pending`，跨日仍用原 `m_refund_id` 查询 |
 
 **密钥轮换。** 首期每个端点仅接受当前有效的验签配置。换密钥时要安排延迟通知的查单与人工复核。若渠道接入要求新旧签名重叠，应先完成同一注册内限定密钥版本及有效期的验签支持再迁移该商户。旧验签材料不能用于支付或退款，紧急撤销不得保留宽限期。
 

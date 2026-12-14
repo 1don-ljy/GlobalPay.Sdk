@@ -1,4 +1,4 @@
-# GlobalPay SDK 2.0
+# GlobalPay SDK 2.1 预览版
 
 [English](README.md) | **简体中文**
 
@@ -14,7 +14,7 @@
 | GlobalPay.Providers.Momo | MoMo v2 支付、退款和 IPN 验签 |
 | GlobalPay.Providers.ZaloPay | 建单、回调、退款预校验和结果核对 |
 
-按需引用渠道包，所有 GlobalPay 包使用相同版本。订阅管理需要包含新 Airwallex 扩展的构建。为保留原有 2.0.0 包，本地打包可使用独立预览版本，例如 `dotnet pack GlobalPay.sln -c Release -p:PackageVersion=2.1.0-preview.1 -o artifacts/sdk`。以下七段 C# 示例可以合并编译，使用了三个渠道和 DI 包。
+按需引用渠道包，所有 GlobalPay 包使用同一版本。当前为 `2.1.0-preview` 系列。`./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` 会生成唯一版本并导出通过验证的五个包，每次使用新的空目录。下列中英文示例各自合并编译。
 
 ## 一次注册多个 Airwallex
 
@@ -66,7 +66,11 @@ public static partial class Examples
             .AddAirwallex()
             .AddMomo()
             .AddZaloPay()
-            .UseConfigurationStore<TStore>();
+            .UseConfigurationStore<TStore>(new PaymentResolverOptions
+            {
+                MaxConcurrentMetadataReads = 16, MaxConcurrentLoads = 16,
+                LoadTimeout = TimeSpan.FromSeconds(10)
+            });
     }
 
     public static IPaymentGateway Mixed(IPaymentConfigurationStore store, AirwallexOptions hk)
@@ -92,6 +96,18 @@ public static partial class Examples
 
 参考 [Airwallex SQLite 实现](samples/Host/SqliteAirwallexStore.cs)和[双节点测试](tests/GlobalPay.UnitTests/SqliteMerchantStoreTests.cs)。样例只存版本化密钥引用，默认关闭回调。外部来源默认每次操作核验元数据，同版本复用实例和令牌。变更后递增版本，提交后在各节点调用 `IMerchantCacheInvalidator.Invalidate(address, revision)`。设置正数 `MetadataLifetime` 会允许短暂使用旧配置。`Draining` 拒绝新支付，仍可核对原单。`Revoked` 拒绝使用这份配置。
 
+用渠道的 `Describe(options)` 生成描述符。元数据包含生效的产品、限额和回调配置摘要，保留生成描述符所需的非密钥配置，密钥只在 `LoadAsync` 中解析。旧 Store 手写描述符时，请先迁移到 `Describe`。按键预留缺少准备规则时会返回 `MERCHANT_CONFIG_INVALID`。
+
+默认 `MetadataLifetime = 0`。同一网关按键操作、配置版本稳定且没有重试时，可按下表估算 Store 调用次数。具体 SQL 次数取决于宿主实现。
+
+| 操作 | 元数据读取 | 完整配置加载 |
+| --- | ---: | --- |
+| MoMo 或 ZaloPay 选择并下单 | 2 | 首次 1，同版本命中 0 |
+| 按原绑定查单，或 MoMo 退款 | 1 | 同版本命中 0 |
+| ZaloPay 准备并提交退款 | 2 | 同版本命中 0 |
+
+`MaxConcurrentMetadataReads` 限制点查和目录分页，`MaxConcurrentLoads` 单独限制完整读取，每个网关默认各 16。`LoadTimeout` 包含排队时间。可通过 `OnStoreReadCompleted` 统计读取类型、是否开始、等待时间、总耗时和错误码。
+
 ## 选商户、预留、下单和查单
 
 服务端授权后构造 `PaymentScope`，例如 `new PaymentScope(PaymentScope.DefaultTenant, true, new[] { new PaymentProviderKey("awx-hk") })`。允许列表为空时禁止所有键，省略时允许整个租户和环境。不要从客户端接收可直接执行的绑定。
@@ -109,17 +125,10 @@ public static partial class Examples
         {
             MerchantOrderId = order, PaymentAttemptId = savedAttempt, Amount = amount
         };
-        var choice = await gateway.ResolveBindingAsync(scope,
-            new PaymentRouteCriteria { ProviderKey = authorizedKey }, request, ct);
-
-        if (choice.Binding.ChannelKey == PaymentProviders.ZaloPay)
-        {
-            var id = await gateway.GenerateZaloPayOrderIdAsync(choice.Binding, savedAttempt, ct);
-            choice = choice with { Request = choice.Request with { ProviderOrderId = id } };
-        }
+        var choice = await gateway.ResolveBindingAsync(scope, authorizedKey, request, ct);
         if (!await tryReserve(choice, ct))
             throw new InvalidOperationException("Reconcile the existing payment attempt.");
-        return await gateway.CreatePaymentAsync(choice.Binding, choice.Request, ct);
+        return await gateway.CreatePaymentAsync(choice, ct);
     }
 
     public static Task<PaymentResult> QueryAsync(IPaymentGateway gateway, PaymentBinding saved,
@@ -132,6 +141,46 @@ public static partial class Examples
 ```
 
 保存返回的 `Identifiers`。查单和退款都从原单恢复绑定。超时或取消后保留预留并对账，不能改走其他商户。Airwallex 请求号和 PaymentIntent ID 要分开保存。MoMo 也要区分业务订单号、`orderId`、`requestId` 和成功交易的 `transId`。
+
+`choice.Request` 已包含有效产品和可提前确定的渠道编号，包括 ZaloPay 的 `app_trans_id`。将 `SelectedRoute` 的条件和 `SelectionFingerprint` 与预留一起保存。指纹仅用于对比交易条件，授权始终由服务端完成。发送前会复核商户、产品、金额、标识和配置端点。只轮换密钥可继续提交。原产品停用或端点变更时，处理 `PAYMENT_ROUTE_CHANGED`，不要改号重付。
+
+### 按字段恢复原单
+
+以下示例将已关联业务订单的 `PaymentIdentifiers` 和原单金额保存为标量。重启后用 `var query = row.Restore();` 恢复，再调用 `gateway.QueryPaymentAsync(query.Payment!.Binding!, query, ct)`。保留原预留，后续查单或回调缺少某个编号时不要用空值覆盖它。退款同样保存 `RefundIdentifiers`。避免整体序列化 SDK 对象，日志只记录允许的字段。
+
+```csharp
+public sealed record SavedPayment(
+    string Tenant, bool Sandbox, string Key, string Registration, string Channel,
+    string Merchant, string? Account, string Order, string? Attempt, string? Product,
+    string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits)
+{
+    public static SavedPayment Save(PaymentIdentifiers ids, Money expected)
+    {
+        var b = ids.Binding ?? throw new InvalidOperationException("Missing payment binding.");
+        return new SavedPayment(b.Address.TenantId, b.Address.UseSandbox, b.ProviderKey.Value,
+            b.RegistrationId, b.ChannelKey.Value, b.MerchantId, b.AccountId,
+            ids.MerchantOrderId ?? throw new InvalidOperationException("Missing order."),
+            ids.PaymentAttemptId, ids.PaymentMethodCode, ids.ProviderOrderId, ids.ProviderRequestId,
+            ids.ProviderTransactionId, expected.Amount, expected.Currency.Code, expected.Currency.DecimalDigits);
+    }
+
+    public QueryPaymentRequest Restore()
+    {
+        var address = new PaymentAddress(Tenant, Sandbox, new PaymentProviderKey(Key));
+        var b = new PaymentBinding(address, Registration, new PaymentProviderKey(Channel), Merchant, Account);
+        return new QueryPaymentRequest
+        {
+            MerchantOrderId = Order, ExpectedAmount = Money.FromMajorExact(Amount, new Currency(CurrencyCode, Digits)),
+            Payment = new PaymentIdentifiers
+            {
+                Binding = b, ProviderKey = b.ProviderKey, AccountId = Account,
+                MerchantOrderId = Order, PaymentAttemptId = Attempt, PaymentMethodCode = Product,
+                ProviderOrderId = OrderId, ProviderRequestId = RequestId, ProviderTransactionId = TransactionId
+            }
+        };
+    }
+}
+```
 
 ## 退款与跨日查询
 
@@ -149,11 +198,9 @@ public static partial class Examples
         {
             Binding = saved, MerchantOrderId = order, MerchantRefundId = refund,
             Payment = paid, RefundAmount = amount,
-            ProviderRefundRequestId = zalo
-                ? await gateway.GenerateZaloPayRefundRequestIdAsync(saved, refund, ct)
-                : refund
+            ProviderRefundRequestId = zalo ? null : refund
         };
-        if (zalo) await gateway.ValidateZaloPayRefundAsync(saved, request, ct);
+        if (zalo) request = await gateway.PrepareZaloPayRefundAsync(saved, request, ct);
         if (!await tryReserve(request, ct))
             throw new InvalidOperationException("Reconcile the existing refund.");
         return await gateway.RefundAsync(saved, request, ct);
@@ -214,12 +261,15 @@ public static partial class Examples
 ```csharp
 public static partial class Examples
 {
-    public static void RegisterAdmin(IServiceCollection services, AirwallexOptions adminMerchant,
+    public static void RegisterAdmin(IServiceCollection services, PaymentBinding binding,
         AirwallexWebhookCredentials credentials)
     {
-        // 仅在已授权的管理服务中注册。
-        adminMerchant.WebhookManagement = credentials;
-        services.AddGlobalPay().AddAirwallex(adminMerchant).AddAirwallexWebhookManagement();
+        var options = new AirwallexOptions
+        {
+            ProviderKey = binding.ProviderKey, UseSandbox = binding.Address.UseSandbox,
+            OnBehalfOfAccountId = binding.AccountId, WebhookManagement = credentials
+        };
+        services.AddGlobalPay().AddAirwallex(binding, options).AddAirwallexWebhookManagement();
     }
 
     public static Task<AirwallexWebhook> CreateSubscriptionAsync(IPaymentGateway gateway,
@@ -235,6 +285,8 @@ public static partial class Examples
     }
 }
 ```
+
+独立管理服务可以省略支付 `ApiKey`。独立验签服务也可省略支付凭据，只配置原绑定、`EnableWebhooks = true`、签名密钥、期望账户和正数时间容差。以下示例从显式绑定取得身份。简写注册仍需 `ClientId`。这两类注册均不参与支付路由。
 
 固定配置和数据库配置都使用 `Active` 绑定。动态商户在管理服务的配置快照中设置 `WebhookManagement`，并在现有 `AddAirwallex()` 后调用一次 `AddAirwallexWebhookManagement()`。独立构建器和 DI 使用相同的扩展。请验证调用者有权操作对应的远程订阅，并审核 HTTPS 地址。SDK 不会在启动、支付或验签时注册订阅。
 
@@ -262,6 +314,8 @@ public static partial class Examples
 ```
 
 用 `IsComplete` 和 `BindingFailures` 判断结果是否完整。`GetAllAvailablePaymentMethodsAsync` 遇到首个渠道错误就抛出异常。按选中的注册把 `Category` 和 `MethodCode` 分别传给 `PreferredMethod` 和 `PaymentMethodCode`。Airwallex 收银台还需使用 `NextAction.PaymentMethodCode` 和客户端密钥。避免记录密钥或原始回调。
+
+Airwallex 未配置 `CheckoutMethodCodes` 时，自动路由默认仅使用卡。实时返回的 `RequiresExplicitProvider` 产品需指定注册键和产品代码，提交前会再查有效性。显式白名单仍生效。建单传 `NotifyUrl` 将在登录前被拒绝。MoMo 请求错误（如 `10`、`42`）通过 `GlobalPayException.ProviderErrorCode` 返回，`40`、`41`、`43` 及未知结果需保留原单核对。
 
 ## 在 Windows x64 上验证
 
