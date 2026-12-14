@@ -92,6 +92,9 @@ public sealed record CreatePaymentRequest
 /// </summary>
 public sealed record PaymentResult
 {
+    // Legacy transaction fields may also carry client tokens. Only format normalized values.
+    public override string ToString() => $"PaymentResult({ProviderKey}, {Status})";
+
     public PaymentIdentifiers? Identifiers { get; init; }
     public string? RawSubStatusCode { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }

@@ -5,6 +5,26 @@ namespace GlobalPay.UnitTests;
 public sealed class ContractTests
 {
     [Fact]
+    public void FormattingAResultNeverPrintsCheckoutSecretsOrUntrustedFields()
+    {
+        var action = new PaymentNextAction
+        {
+            ActionType = NextActionType.ClientSdk, ClientSecret = "private-secret",
+            RedirectUrl = "https://pay.example/private-token", QrCodeContent = "private-qr", DeepLinkUrl = "private-link"
+        };
+        var payment = new PaymentResult
+        {
+            ProviderKey = PaymentProviders.Airwallex, MerchantOrderId = "private-order",
+            ProviderTransactionId = "private-legacy-token", NextAction = action,
+            Amount = Money.Usd(10), Status = PaymentStatus.RequiresAction, StatusMessage = "private-message"
+        };
+        Assert.DoesNotContain("private", action.ToString());
+        Assert.DoesNotContain("private", $"{payment}");
+        Assert.Contains("RequiresAction", payment.ToString());
+        Assert.Equal("private-secret", payment.NextAction.ClientSecret);
+    }
+
+    [Fact]
     public void CannotReuseAnotherRegistrationOrOrderOrOverrideThePersistedId()
     {
         var payment = new PaymentIdentifiers

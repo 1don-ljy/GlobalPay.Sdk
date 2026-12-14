@@ -56,6 +56,9 @@ public enum NextActionType
 /// </summary>
 public sealed record PaymentNextAction
 {
+    // Payment actions can contain tokens in every flow, including QR codes and redirect URLs.
+    public override string ToString() => $"PaymentNextAction({ActionType})";
+
     /// <summary>Native method to pass to the client checkout when selection happens after intent creation.</summary>
     public string? PaymentMethodCode { get; init; }
     public NextActionType ActionType { get; init; } = NextActionType.None;
