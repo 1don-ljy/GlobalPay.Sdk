@@ -8,6 +8,34 @@ namespace GlobalPay.UnitTests;
 public sealed class DynamicMomoTests
 {
     [Fact]
+    public async Task PreparedCheckoutRequiresRulesAndATrustedEndpointBeforeReservation()
+    {
+        var scope = GatewayScenarios.Sandbox;
+        var key = PaymentProviders.Momo;
+        var binding = new PaymentBinding(scope.Address(key), "reg", key, "p");
+        var store = new TestMerchantStore();
+        var gateway = new PaymentGatewayBuilder().AddMomo().UseConfigurationStore(store).Build();
+        var request = new CreatePaymentRequest { MerchantOrderId = "o", PaymentAttemptId = "a", Amount = Money.Vnd(50000) };
+        var descriptor = MomoPaymentProvider.Describe(new MomoOptions());
+        int revision = 0;
+        void Set(PaymentProviderDescriptor current) =>
+            store.Set(new PaymentRegistration(binding, ++revision, MerchantState.Active, current),
+                () => throw new InvalidOperationException("Selection must not load credentials."));
+        Set(descriptor with { Preparation = null });
+        var error = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.ResolveBindingAsync(scope, key, request));
+        Assert.Equal("MERCHANT_CONFIG_INVALID", error.ProviderErrorCode);
+        var legacy = await gateway.ResolveBindingAsync(scope, new PaymentRouteCriteria { ProviderKey = key }, request);
+        Assert.Null(legacy.Request.SelectionFingerprint);
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(legacy));
+        foreach (var url in new[] { "", "http://merchant.example/ipn", "https://user@merchant.example/ipn" })
+        {
+            Set(MomoPaymentProvider.Describe(new MomoOptions { DefaultIpnUrl = url }));
+            await Assert.ThrowsAsync<ArgumentException>(() => gateway.ResolveBindingAsync(scope, key, request));
+        }
+        Assert.Equal(0, store.Loads);
+    }
+
+    [Fact]
     public async Task SelectionPinsProductAndEndpointWhilePermittingKeyRotation()
     {
         var scope = GatewayScenarios.Sandbox;

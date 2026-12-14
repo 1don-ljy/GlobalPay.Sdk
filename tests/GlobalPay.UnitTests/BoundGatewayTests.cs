@@ -31,7 +31,8 @@ public sealed class BoundGatewayTests
         {
             selected.Request with { MerchantOrderId = "other" }, selected.Request with { ProviderOrderId = "other" },
             selected.Request with { ProviderRequestId = "other" }, selected.Request with { PaymentAttemptId = "other" },
-            selected.Request with { NotifyUrl = "https://example.test/changed" }
+            selected.Request with { NotifyUrl = "https://example.test/changed" },
+            selected.Request with { SelectionFingerprint = null }, selected.Request with { SelectedRoute = null }
         })
         {
             var error = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(selected with { Request = changed }));

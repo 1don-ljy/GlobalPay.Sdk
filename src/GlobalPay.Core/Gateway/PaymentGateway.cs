@@ -103,7 +103,9 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
         prepared = prepared with { SelectedRoute = finalRoute };
         return new PaymentSelection(selected.Binding, selected.Revision, prepared with
         {
-            SelectionFingerprint = SelectedPayment.Fingerprint(selected.Binding, prepared, rules)
+            // A legacy descriptor cannot attest to defaults or callback settings. Preserve the
+            // old criteria/binding path without advertising a prepared reservation to new callers.
+            SelectionFingerprint = rules == null ? null : SelectedPayment.Fingerprint(selected.Binding, prepared, rules)
         });
     }
 

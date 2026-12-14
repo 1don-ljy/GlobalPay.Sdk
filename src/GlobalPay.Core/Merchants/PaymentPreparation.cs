@@ -11,18 +11,21 @@ public abstract class PaymentPreparation
 {
     internal string? NotificationVersion { get; }
     internal string? ReturnVersion { get; }
+    private readonly bool _trustedEndpoint;
     protected bool RequiresExternalCallback { get; init; }
 
     internal void CheckExternalCallback(string? supplied)
     {
-        if (RequiresExternalCallback && (NotificationVersion == null ||
+        if (RequiresExternalCallback && (!_trustedEndpoint ||
             (supplied != null && EndpointVersion(supplied) != NotificationVersion)))
-            throw new ArgumentException("External registrations require their configured notification endpoint.");
+            throw new ArgumentException("External registrations require their configured HTTPS notification endpoint.");
     }
 
     protected PaymentPreparation(string? defaultNotifyUrl = null, string? defaultReturnUrl = null)
     {
         NotificationVersion = EndpointVersion(defaultNotifyUrl);
+        _trustedEndpoint = Uri.TryCreate(defaultNotifyUrl, UriKind.Absolute, out var endpoint) &&
+            endpoint.Scheme == Uri.UriSchemeHttps && string.IsNullOrEmpty(endpoint.UserInfo);
         ReturnVersion = EndpointVersion(defaultReturnUrl);
     }
 
@@ -87,13 +90,17 @@ internal static class SelectedPayment
 /// <summary>Convenience calls on the existing gateway. The application owns the durable reservation.</summary>
 public static class PaymentSelectionExtensions
 {
-    public static Task<PaymentSelection> ResolveBindingAsync(this IPaymentGateway gateway,
+    public static async Task<PaymentSelection> ResolveBindingAsync(this IPaymentGateway gateway,
         PaymentScope scope, PaymentProviderKey merchantKey, CreatePaymentRequest request,
         CancellationToken cancellationToken = default)
     {
         if (gateway == null) throw new ArgumentNullException(nameof(gateway));
-        return gateway.ResolveBindingAsync(scope, new PaymentRouteCriteria { ProviderKey = merchantKey },
-            request, cancellationToken);
+        var selection = await gateway.ResolveBindingAsync(scope, new PaymentRouteCriteria { ProviderKey = merchantKey },
+            request, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(selection.Request.SelectionFingerprint))
+            throw new GlobalPayException("Use the channel's Describe method to supply checkout rules before reservation.",
+                merchantKey, "MERCHANT_CONFIG_INVALID");
+        return selection;
     }
 
     public static Task<PaymentResult> CreatePaymentAsync(this IPaymentGateway gateway,
@@ -103,6 +110,8 @@ public static class PaymentSelectionExtensions
         if (selection == null) throw new ArgumentNullException(nameof(selection));
         if (selection.Request.Binding != selection.Binding)
             throw MerchantErrors.Mismatch(selection.Binding.ProviderKey);
+        if (string.IsNullOrEmpty(selection.Request.SelectionFingerprint) || selection.Request.SelectedRoute == null)
+            throw new GlobalPayException("Missing reserved payment terms.", selection.Binding.ProviderKey, "PAYMENT_ROUTE_CHANGED");
         return gateway.CreatePaymentAsync(selection.Binding, selection.Request, cancellationToken);
     }
 }
