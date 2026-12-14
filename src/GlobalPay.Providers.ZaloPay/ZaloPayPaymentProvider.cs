@@ -37,6 +37,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         {
             ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.ZaloPay,
+            Preparation = new Checkout(options),
             UseSandbox = options.UseSandbox,
             DisplayName = "ZaloPay E-Wallet (Vietnam)",
             Priority = options.Priority,
@@ -75,7 +76,8 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         string appUser = string.IsNullOrWhiteSpace(request.CustomerId) ? _options.DefaultAppUser : request.CustomerId!;
         string itemsJson = string.IsNullOrWhiteSpace(zpOptions?.ItemsJson) ? "[]" : zpOptions!.ItemsJson!;
 
-        var (bankCode, embedDataJson, methodCode) = SelectMethod(request, zpOptions);
+        var (bankCode, embedDataJson, methodCode) = SelectMethod(request, zpOptions, Descriptor,
+            _options.DefaultBankCode, _options.EnableLegacyCardBankCodes);
         string callbackUrl = !string.IsNullOrWhiteSpace(request.NotifyUrl)
             ? request.NotifyUrl!
             : _options.DefaultCallbackUrl;

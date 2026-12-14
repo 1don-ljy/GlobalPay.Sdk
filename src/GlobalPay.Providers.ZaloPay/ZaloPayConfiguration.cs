@@ -64,12 +64,25 @@ public static partial class ZaloPayGatewayBuilderExtensions
             ((ZaloPayPaymentProvider)provider).ValidateRefundRequest(request);
             return Task.FromResult(true);
         });
+    private static readonly PaymentOperation<RefundRequest, RefundRequest> PrepareRefund =
+        new(PaymentProviders.ZaloPay, false, (provider, request, _) =>
+        {
+            var zalo = (ZaloPayPaymentProvider)provider;
+            var prepared = request with
+            {
+                ProviderRefundRequestId = request.ProviderRefundRequestId ?? request.IdempotencyKey
+                    ?? zalo.GenerateRefundRequestId(request.MerchantRefundId)
+            };
+            zalo.ValidateRefundRequest(prepared);
+            return Task.FromResult(prepared);
+        });
 
     private static void RegisterOperations(IPaymentRegistrationBuilder builder)
     {
         builder.AddOperation(OrderId);
         builder.AddOperation(RefundId);
         builder.AddOperation(ValidateRefund);
+        builder.AddOperation(PrepareRefund);
     }
 
     public static Task<string> GenerateZaloPayOrderIdAsync(this IPaymentGateway gateway, PaymentBinding binding,
@@ -80,13 +93,21 @@ public static partial class ZaloPayGatewayBuilderExtensions
         string merchantRefundId, CancellationToken cancellationToken = default) =>
         gateway.ExecuteAsync(binding, RefundId, merchantRefundId, cancellationToken);
 
-    public static async Task ValidateZaloPayRefundAsync(this IPaymentGateway gateway, PaymentBinding binding,
-        RefundRequest request, CancellationToken cancellationToken = default)
+    /// <summary>Generate or retain m_refund_id and validate the reservation with a single merchant read.</summary>
+    public static Task<RefundRequest> PrepareZaloPayRefundAsync(this IPaymentGateway gateway, PaymentBinding binding,
+        RefundRequest request, CancellationToken cancellationToken = default) =>
+        gateway.ExecuteAsync(binding, PrepareRefund, BindRefund(binding, request), cancellationToken);
+
+    public static Task ValidateZaloPayRefundAsync(this IPaymentGateway gateway, PaymentBinding binding,
+        RefundRequest request, CancellationToken cancellationToken = default) =>
+        gateway.ExecuteAsync(binding, ValidateRefund, BindRefund(binding, request), cancellationToken);
+
+    private static RefundRequest BindRefund(PaymentBinding binding, RefundRequest request)
     {
         if (request == null) throw new ArgumentNullException(nameof(request));
         if ((request.Binding != null && request.Binding != binding) ||
             (request.Payment?.Binding is { } original && original != binding))
             throw new ArgumentException("The payment belongs to another registration.", nameof(request));
-        await gateway.ExecuteAsync(binding, ValidateRefund, request with { Binding = binding }, cancellationToken).ConfigureAwait(false);
+        return request with { Binding = binding };
     }
 }

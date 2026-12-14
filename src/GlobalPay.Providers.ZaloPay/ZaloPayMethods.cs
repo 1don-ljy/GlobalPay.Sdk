@@ -39,7 +39,38 @@ public sealed partial class ZaloPayPaymentProvider
         _ => Array.Empty<string>()
     };
 
-    private (string Bank, string Json, string Code) SelectMethod(CreatePaymentRequest request, ZaloPayPaymentOptions? options)
+    private sealed class Checkout : PaymentPreparation
+    {
+        private readonly string _defaultBank;
+        private readonly bool _legacyCards;
+        private readonly Func<DateTimeOffset> _clock;
+
+        public Checkout(ZaloPayOptions options) : base(options.DefaultCallbackUrl)
+        {
+            _defaultBank = options.DefaultBankCode;
+            _legacyCards = options.EnableLegacyCardBankCodes;
+            _clock = options.UtcNow;
+            RequiresExternalCallback = true;
+        }
+
+        public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request)
+        {
+            if (request.ProviderOptions is not (null or ZaloPayPaymentOptions))
+                throw new ArgumentException("Expected ZaloPay options.");
+            var options = request.ProviderOptions as ZaloPayPaymentOptions;
+            long time = options?.ExplicitAppTimeMs ?? _clock().ToUnixTimeMilliseconds();
+            var id = request.ProviderOrderId ?? FormatAppTransId(request.PaymentAttemptId ?? request.ResolveRequestId()
+                ?? throw new ArgumentException("Reserve a stable payment attempt ID."), time);
+            ValidateOrderId(id, time);
+            var (bank, _, code) = SelectMethod(request, options, descriptor, _defaultBank, _legacyCards);
+            if (bank is "CC" or "ATM")
+                options = (options ?? new ZaloPayPaymentOptions()) with { BankCode = bank };
+            return request with { PaymentMethodCode = code, ProviderOrderId = id, ProviderOptions = options };
+        }
+    }
+
+    private static (string Bank, string Json, string Code) SelectMethod(CreatePaymentRequest request,
+        ZaloPayPaymentOptions? options, PaymentProviderDescriptor descriptor, string defaultBank, bool legacyCards)
     {
         // Preserve the merchant's extension fields. Build and sign the exact JSON sent on the wire.
         using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(options?.EmbedDataJson) ? "{}" : options!.EmbedDataJson!);
@@ -51,13 +82,13 @@ public sealed partial class ZaloPayPaymentProvider
 
         string? bank = options?.BankCode;
         if (bank == null && request.PreferredMethod == PaymentMethodType.Any && request.PaymentMethodCode == null &&
-            !keys.Contains("preferred_payment_method")) bank = _options.DefaultBankCode;
+            !keys.Contains("preferred_payment_method")) bank = defaultBank;
         string? bankProduct = bank switch
         {
             null or "" => null,
             "zalopayapp" => "zalopayapp",
-            "CC" when _options.EnableLegacyCardBankCodes => "international_card",
-            "ATM" when _options.EnableLegacyCardBankCodes => "domestic_card",
+            "CC" when legacyCards => "international_card",
+            "ATM" when legacyCards => "domestic_card",
             _ => throw new ArgumentException("Unsupported or disabled ZaloPay bank code.")
         };
 
@@ -68,7 +99,7 @@ public sealed partial class ZaloPayPaymentProvider
                 throw new ArgumentException("Invalid preferred_payment_method.");
             supplied = preferred.EnumerateArray().Select(x => x.GetString()).ToArray();
         }
-        var method = Descriptor.Methods.FirstOrDefault(m =>
+        var method = descriptor.Methods.FirstOrDefault(m =>
             (request.PreferredMethod == PaymentMethodType.Any || request.PreferredMethod == m.Category) &&
             (request.PaymentMethodCode == null || request.PaymentMethodCode == m.MethodCode) &&
             (bankProduct == null || bankProduct == m.MethodCode) && (bank != "" || m.MethodCode != "zalopayapp") &&

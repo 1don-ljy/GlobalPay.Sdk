@@ -6,6 +6,7 @@ internal sealed class TestMerchantStore : IPaymentConfigurationStore, IPaymentRe
     private readonly Dictionary<PaymentAddress, (PaymentRegistration Metadata, Func<PaymentConfiguration> Load)> _rows = new();
     private long _version;
     public int Loads;
+    public int Reads;
 
     public void Set(PaymentRegistration registration, Func<PaymentConfiguration> load)
     {
@@ -18,6 +19,7 @@ internal sealed class TestMerchantStore : IPaymentConfigurationStore, IPaymentRe
 
     public Task<PaymentRegistration?> GetRevisionAsync(PaymentAddress address, CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref Reads);
         lock (_rows) return Task.FromResult(_rows.TryGetValue(address, out var row) ? row.Metadata : null);
     }
 
