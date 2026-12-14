@@ -68,6 +68,8 @@ public static partial class Examples
             .AddZaloPay()
             .UseConfigurationStore<TStore>(new PaymentResolverOptions
             {
+                // 示例启用 5 分钟缓存。省略此项时每次操作独立读取。
+                MetadataLifetime = TimeSpan.FromMinutes(5),
                 MaxConcurrentMetadataReads = 16, MaxConcurrentLoads = 16,
                 LoadTimeout = TimeSpan.FromSeconds(10)
             });
@@ -97,6 +99,8 @@ public static partial class Examples
 参考 [Airwallex SQLite 实现](samples/Host/SqliteAirwallexStore.cs)和[双节点测试](tests/GlobalPay.UnitTests/SqliteMerchantStoreTests.cs)。样例只存版本化密钥引用，默认关闭回调。外部来源默认每次操作核验元数据，同版本复用实例和令牌。变更后递增版本，提交后在各节点调用 `IMerchantCacheInvalidator.Invalidate(address, revision)`。设置正数 `MetadataLifetime` 会允许短暂使用旧配置。`Draining` 拒绝新支付，仍可核对原单。`Revoked` 拒绝使用这份配置。
 
 用渠道的 `Describe(options)` 生成描述符。元数据包含生效的产品、限额和回调配置摘要，保留生成描述符所需的非密钥配置，密钥只在 `LoadAsync` 中解析。旧 Store 手写描述符时，请先迁移到 `Describe`。按键预留缺少准备规则时会返回 `MERCHANT_CONFIG_INVALID`。
+
+**缓存时间由调用方配置。** 上面的 DI 示例选择 5 分钟。`MetadataLifetime` 大于零时，同一网关内对同一租户、环境和注册键的并发首次读取或到期刷新共用一次 `GetRevisionAsync`。命中不续期，到期后由下次访问触发刷新。版本没变且实例仍在缓存时，继续使用原实例。目录分页独立读取。若不能接受停用或换密钥延迟，保留默认值 `TimeSpan.Zero`。
 
 默认 `MetadataLifetime = 0`。同一网关按键操作、配置版本稳定且没有重试时，可按下表估算 Store 调用次数。具体 SQL 次数取决于宿主实现。
 

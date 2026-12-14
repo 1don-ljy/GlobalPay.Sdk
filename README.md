@@ -68,6 +68,8 @@ public static partial class Examples
             .AddZaloPay()
             .UseConfigurationStore<TStore>(new PaymentResolverOptions
             {
+                // Opt in to five minutes of caching. Omit for independent reads on every operation.
+                MetadataLifetime = TimeSpan.FromMinutes(5),
                 MaxConcurrentMetadataReads = 16, MaxConcurrentLoads = 16,
                 LoadTimeout = TimeSpan.FromSeconds(10)
             });
@@ -97,6 +99,8 @@ Resolve the gateway and run `await gateway.ValidateConfigurationAsync(ct)` at st
 See the [SQLite Airwallex store](samples/Host/SqliteAirwallexStore.cs) and [two-node test](tests/GlobalPay.UnitTests/SqliteMerchantStoreTests.cs). The sample stores versioned secret references and disables webhooks. By default, each external operation checks the current revision and reuses the provider and token for the same revision. Increment the revision on changes and call `IMerchantCacheInvalidator.Invalidate(address, revision)` on every node after commit. A positive `MetadataLifetime` permits temporary staleness. `Draining` stops new payments while keeping existing orders serviceable. `Revoked` blocks use of the credentials.
 
 Build each descriptor with the channel's `Describe(options)`. Project the effective products, limits and callback settings from non-secret data. Resolve credentials only inside `LoadAsync`. Migrate handwritten descriptors to `Describe` first. By-key reservation reports `MERCHANT_CONFIG_INVALID` if preparation rules are missing.
+
+**The host sets the cache duration.** The DI example opts into five minutes. With a positive `MetadataLifetime`, concurrent point lookups on the same gateway, tenant, environment and registration key share one `GetRevisionAsync` on a cold start or refresh. Hits do not extend the interval. The next access after expiry checks the revision and reuses the cached provider if the revision is unchanged. Directory pages are read independently. Keep `TimeSpan.Zero` if revocation or key rotation must be visible immediately.
 
 With the default `MetadataLifetime = 0`, an explicit key and no retries or concurrent changes, expect the following Store calls per gateway. The host determines how many SQL statements each call requires.
 
