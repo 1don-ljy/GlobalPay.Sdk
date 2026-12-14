@@ -41,6 +41,7 @@ public sealed class AirwallexOptions
     public Func<DateTimeOffset> UtcNow { get; set; } = () => DateTimeOffset.UtcNow;
 
     internal bool CanVerify => EnableWebhooks != false && !string.IsNullOrWhiteSpace(WebhookSecret);
+    internal bool WebhookOnly => string.IsNullOrWhiteSpace(ApiKey) && (CanVerify || WebhookManagement != null);
 
     /// <summary>
     /// Whether to use the sandbox environment (api-demo.airwallex.com).
@@ -73,6 +74,14 @@ public sealed class AirwallexOptions
         return copy;
     }
 
+    internal AirwallexOptions Snapshot(PaymentBinding binding)
+    {
+        var copy = Snapshot();
+        if (copy.WebhookOnly && string.IsNullOrEmpty(copy.ClientId))
+            copy.ClientId = binding.MerchantId;
+        return copy;
+    }
+
     public void Validate()
     {
         if (CheckoutMethodCodes != null && (CheckoutMethodCodes.Count == 0 ||
@@ -92,8 +101,11 @@ public sealed class AirwallexOptions
             throw new ArgumentException("Webhook account cannot be blank.", nameof(WebhookAccountId));
         if (string.IsNullOrWhiteSpace(ClientId))
             throw new ArgumentException("Airwallex ClientId is required.", nameof(ClientId));
-        if (string.IsNullOrWhiteSpace(ApiKey))
+        if (string.IsNullOrWhiteSpace(ApiKey) && !WebhookOnly)
             throw new ArgumentException("Airwallex ApiKey is required.", nameof(ApiKey));
+        if (WebhookOnly && CanVerify && (WebhookTimestampTolerance == null ||
+            (WebhookAccountId ?? OnBehalfOfAccountId) == null))
+            throw new ArgumentException("Verification-only registrations require a bound account and timestamp tolerance.");
         if (WebhookManagement != null)
         {
             if (WebhookManagement.ClientId == ClientId || WebhookManagement.ApiKey == ApiKey)

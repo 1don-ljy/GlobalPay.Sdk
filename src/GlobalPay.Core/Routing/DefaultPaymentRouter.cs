@@ -19,6 +19,7 @@ public sealed class DefaultPaymentRouter : IPaymentRouter
 
     internal static bool Matches(PaymentRouteCriteria criteria, PaymentProviderDescriptor desc)
     {
+        if (!desc.SupportsPayments) return false;
         if (criteria.ProviderKey.HasValue && criteria.ProviderKey != desc.ProviderKey) return false;
         if (criteria.ChannelKey.HasValue && criteria.ChannelKey != (desc.ChannelKey ?? desc.ProviderKey)) return false;
         if (criteria.UseSandbox.HasValue && criteria.UseSandbox != desc.UseSandbox) return false;

@@ -57,6 +57,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.Airwallex,
             Preparation = new Checkout(options.CheckoutMethodCodes == null),
+            SupportsPayments = !options.WebhookOnly,
             UseSandbox = options.UseSandbox,
             DisplayName = "Airwallex Global Payments",
             Priority = options.Priority,
@@ -66,7 +67,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
                 Currency.USD, Currency.EUR, Currency.GBP, Currency.HKD,
                 Currency.SGD, Currency.AUD, Currency.CNY, Currency.VND, Currency.JPY
             },
-            Methods = checkout,
+            Methods = options.WebhookOnly ? Array.Empty<AvailablePaymentMethod>() : checkout,
             SupportedWalletBrands = checkout.Where(m => m.Category == PaymentMethodType.Wallet).Select(m => m.MethodCode).ToArray()
         };
     }
@@ -204,6 +205,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         CancellationToken cancellationToken = default)
     {
         query ??= new AvailablePaymentMethodsQuery();
+        if (_options.WebhookOnly) return Array.Empty<AvailablePaymentMethod>();
         if (query.UseSandbox.HasValue && query.UseSandbox != _options.UseSandbox) return Array.Empty<AvailablePaymentMethod>();
         if (query.Amount is { } amount)
         {
@@ -363,6 +365,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             throw new ArgumentException("relativePathAndQuery cannot be null or whitespace.", nameof(relativePathAndQuery));
         }
 
+        if (_options.WebhookOnly)
+            throw new GlobalPayException("Payment API credentials are not configured.", ProviderKey, "PAYMENT_API_DISABLED");
         onBehalfOfAccountId = ValidateAccount(onBehalfOfAccountId);
         string token = await GetValidBearerTokenAsync(_paymentTokens, _options.GetEffectiveBaseUrl(),
             _options.ClientId, _options.ApiKey, null, cancellationToken).ConfigureAwait(false);

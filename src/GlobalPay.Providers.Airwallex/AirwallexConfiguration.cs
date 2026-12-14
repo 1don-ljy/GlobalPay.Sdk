@@ -10,7 +10,7 @@ public sealed class AirwallexConfiguration : PaymentConfiguration
     public AirwallexConfiguration(PaymentBinding binding, long revision, AirwallexOptions options)
         : base(binding, revision)
     {
-        _options = (options ?? throw new ArgumentNullException(nameof(options))).Snapshot();
+        _options = (options ?? throw new ArgumentNullException(nameof(options))).Snapshot(binding);
         _options.Validate();
         if (binding.ChannelKey != PaymentProviders.Airwallex || binding.ProviderKey != _options.ProviderKey ||
             binding.Address.UseSandbox != _options.UseSandbox || binding.MerchantId != _options.ClientId ||
@@ -54,7 +54,8 @@ public static partial class AirwallexGatewayBuilderExtensions
     {
         if (builder == null) throw new ArgumentNullException(nameof(builder));
         RegisterOperations(builder);
-        var snapshot = (options ?? throw new ArgumentNullException(nameof(options))).Snapshot();
+        if (binding == null) throw new ArgumentNullException(nameof(binding));
+        var snapshot = (options ?? throw new ArgumentNullException(nameof(options))).Snapshot(binding);
         builder.AddFixedProvider(binding, transport => new AirwallexPaymentProvider(transport, snapshot), state, revision);
         return builder;
     }

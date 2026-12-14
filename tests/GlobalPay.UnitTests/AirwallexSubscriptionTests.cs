@@ -117,6 +117,41 @@ public sealed class AirwallexSubscriptionTests
     }
 
     [Fact]
+    public async Task ManagementAndInboundHostsRunWithoutCheckoutKeysAndCannotPay()
+    {
+        var handler = new RecordedHttpMessageHandler((req, _, _) =>
+            req.RequestUri!.AbsolutePath.EndsWith("/login") ? Login(req) : JsonResponse(Subscription));
+        using var http = new HttpClient(handler);
+        var options = Options(Shop);
+        options.ClientId = options.ApiKey = string.Empty;
+        var admin = Gateway(http, options);
+        var scope = new PaymentScope(Shop.Address.TenantId, true);
+        Assert.Equal(Id, (await admin.GetAirwallexWebhookAsync(Shop, Id)).Id);
+        Assert.Equal("admin-key-one-1", handler.Requests[0].Headers["x-api-key"]);
+        Assert.Empty(await admin.GetAllAvailablePaymentMethodsAsync(scope));
+        await Assert.ThrowsAsync<GlobalPayException>(() => admin.ResolveBindingAsync(scope, Shop.ProviderKey,
+            new CreatePaymentRequest { MerchantOrderId = "o", PaymentAttemptId = "a", Amount = Money.Usd(10) }));
+        var error = await Assert.ThrowsAsync<GlobalPayException>(() => admin.QueryPaymentAsync(Shop,
+            new QueryPaymentRequest { MerchantOrderId = "o", ProviderOrderId = "pi" }));
+        Assert.Equal("PAYMENT_API_DISABLED", error.ProviderErrorCode);
+
+        options.WebhookManagement = null;
+        options.WebhookSecret = "test";
+        options.WebhookTimestampTolerance = TimeSpan.FromMinutes(2);
+        var store = new TestMerchantStore();
+        store.Set(new PaymentRegistration(Shop, 1, MerchantState.Active, AirwallexPaymentProvider.Describe(options)),
+            () => new AirwallexConfiguration(Shop, 1, options));
+        var inbound = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(http))
+            .UseConfigurationStore(store).AddAirwallex().Build();
+        const string body = """{"id":"e","name":"account.updated","account_id":"connected-one"}""";
+        var raw = AirwallexWebhookTests.Sign(body, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), "test");
+        Assert.IsType<UnsupportedNotification>(await inbound.VerifyNotificationAsync(Shop, raw));
+        Assert.Equal(2, handler.Requests.Count);
+        options.WebhookTimestampTolerance = null;
+        Assert.Throws<ArgumentException>(() => Gateway(http, options));
+    }
+
+    [Fact]
     public async Task BothHostOptInAndIndependentCredentialsAreRequired()
     {
         var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
