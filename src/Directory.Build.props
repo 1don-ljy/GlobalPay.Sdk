@@ -1,7 +1,9 @@
 <Project>
   <Import Project="../Directory.Build.props" />
   <PropertyGroup>
-    <VersionPrefix>2.0.0</VersionPrefix>
+    <VersionPrefix>2.1.0</VersionPrefix>
+    <VersionSuffix Condition="'$(VersionSuffix)' == ''">preview.local</VersionSuffix>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
     <PackageReadmeFile>PACKAGE.md</PackageReadmeFile>
   </PropertyGroup>
   <ItemGroup>

@@ -2,7 +2,8 @@
 param(
     [string]$Baseline = "6fd5c4f",
     [string]$V1Baseline = "b209635",
-    [string]$V2Baseline = "4c7b4c2"
+    [string]$V2Baseline = "5ad9591f8a28b598998520136145f2fb5f657590",
+    [string]$OutputDirectory
 )
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
@@ -16,7 +17,24 @@ if ($projects.Count -ne 5) { throw "Expected five SDK packages" }
 $legacy = "1.0.0-legacy.$run"
 $v1 = "1.0.0-stable.$run"
 $v2 = "2.0.0-baseline.$run"
-$current = "2.0.0-candidate.$run"
+$head = git -C $root rev-parse HEAD
+$prefix = ([xml](Get-Content -Raw -LiteralPath "$root/src/Directory.Build.props")).Project.PropertyGroup.VersionPrefix
+if ($prefix -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid SDK version prefix" }
+if ($env:GITHUB_ACTIONS -eq 'true') {
+    if ($env:GITHUB_RUN_ID -notmatch '^[1-9]\d*$' -or $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9]\d*$') {
+        throw "Expected a GitHub run ID and attempt number"
+    }
+    $current = "$prefix-preview.$env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT"
+} else {
+    $current = "$prefix-preview.local.$run"
+}
+if ($OutputDirectory) {
+    $OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+    if ((Test-Path -LiteralPath $OutputDirectory) -and (Get-ChildItem -LiteralPath $OutputDirectory -Filter '*.nupkg')) {
+        throw "Use a fresh output directory to avoid mixing packages or overwriting a previous candidate."
+    }
+}
+Write-Output "Checking GlobalPay $current from $head"
 New-Item -ItemType Directory -Path $feed -Force | Out-Null
 
 function Build-PackageSnapshot([string]$name, [string]$commit, [string]$version) {
@@ -39,7 +57,10 @@ function Test-PackageContents([string]$id, [string]$version) {
         if (!$archive.GetEntry("PACKAGE.md")) { throw "Missing package README in $id" }
         $reader = [System.IO.StreamReader]::new($archive.GetEntry("$id.nuspec").Open())
         try { $metadata = ([xml]$reader.ReadToEnd()).package.metadata } finally { $reader.Dispose() }
-        if ($metadata.version -cne $version) { throw "Unexpected version for $id" }
+        if ($metadata.id -cne $id -or $metadata.version -cne $version -or $metadata.repository.commit -cne $head) {
+            throw "Unexpected package identity, version or Git commit for $id"
+        }
+        if (@($metadata.dependencies.group).Count -ne 3) { throw "Missing dependency groups in $id" }
         foreach ($group in $metadata.dependencies.group) {
             $sdk = @($group.dependency | Where-Object { $_.id -like 'GlobalPay.*' })
             if ($id -eq 'GlobalPay.Core') {
@@ -107,7 +128,7 @@ function Test-AssemblyReplacement([string]$old, [string]$new) {
 Build-PackageSnapshot "legacy" $Baseline $legacy
 Build-PackageSnapshot "v1" $V1Baseline $v1
 Build-PackageSnapshot "v2" $V2Baseline $v2
-dotnet pack "$root/GlobalPay.sln" -c Release "-p:PackageVersion=$current" -o $feed
+dotnet pack "$root/GlobalPay.sln" -c Release "-p:Version=$current" -o $feed
 if (!(Test-Path "$tools/apicompat.exe")) {
     dotnet tool install Microsoft.DotNet.ApiCompat.Tool --version 11.0.101 --tool-path $tools
 }
@@ -130,4 +151,12 @@ Test-AssemblyReplacement "app-legacy" "app-v1"
 Build-Consumer "app-v2" "$work/v2" $v2
 Build-Consumer "app-current" $root $current
 Test-AssemblyReplacement "app-v2" "app-current"
+if ($OutputDirectory) {
+    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    foreach ($project in $projects) {
+        $file = "$($project.BaseName).$current.nupkg"
+        [IO.File]::Copy("$feed/$file", (Join-Path $OutputDirectory $file), $false)
+    }
+    Write-Output "PASS exported five verified $current packages from $head to $OutputDirectory"
+}
 Write-Output "PASS 1.x ($Baseline to $V1Baseline), migration and 2.x ($V2Baseline to candidate) in $work"
