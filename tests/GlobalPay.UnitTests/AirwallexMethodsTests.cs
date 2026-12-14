@@ -7,6 +7,26 @@ namespace GlobalPay.UnitTests;
 public sealed class AirwallexMethodsTests
 {
     [Fact]
+    public async Task CheckoutListingHonorsRegistrationScopeAndRequestedTransactionMode()
+    {
+        var handler = new RecordedHttpMessageHandler((req, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            req.RequestUri!.AbsolutePath.EndsWith("/login") ? """{"token":"t"}""" :
+                """{"has_more":false,"items":[{"name":"card"},{"name":"alipay","transaction_mode":"recurring"}]}"""));
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddAirwallex(new AirwallexOptions { ClientId = "c", ApiKey = "k" }).Build();
+        var binding = await gateway.BindingAsync(PaymentProviders.Airwallex);
+        Assert.Empty(await gateway.GetAvailablePaymentMethodsAsync(binding,
+            new AvailablePaymentMethodsQuery { CountryCode = "ZZ" }));
+        Assert.Empty(await gateway.GetAvailablePaymentMethodsAsync(binding,
+            new AvailablePaymentMethodsQuery { TransactionCurrency = Currency.KRW }));
+        Assert.Empty(handler.Requests);
+        Assert.Equal("card", Assert.Single(await gateway.GetAvailablePaymentMethodsAsync(binding)).MethodCode);
+        Assert.Equal("alipay", Assert.Single(await gateway.GetAvailablePaymentMethodsAsync(binding,
+            new AvailablePaymentMethodsQuery { TransactionMode = "recurring" })).MethodCode);
+    }
+
+    [Fact]
     public async Task ExplicitMerchantCanSubmitAnActiveDynamicMethodButCannotBypassItsLimits()
     {
         bool enabled = true;

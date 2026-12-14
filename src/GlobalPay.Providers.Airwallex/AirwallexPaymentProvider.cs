@@ -214,6 +214,11 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
                 throw new ArgumentException("Inconsistent transaction currency.");
             query = query with { TransactionCurrency = amount.Currency };
         }
+        // A live method cannot widen the registration's routing limits.
+        if ((query.TransactionCurrency is { } currency && !Descriptor.SupportedCurrencies.Contains(currency)) ||
+            (!string.IsNullOrWhiteSpace(query.CountryCode) &&
+             !Descriptor.SupportedCountries.Contains(query.CountryCode!, StringComparer.OrdinalIgnoreCase)))
+            return Array.Empty<AvailablePaymentMethod>();
 
         var sb = new StringBuilder("/api/v1/pa/config/payment_method_types?__resources=true");
         if (query.ActiveOnly)
@@ -241,7 +246,9 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         var list = new List<AvailablePaymentMethod>(items.Count);
         foreach (var item in items)
         {
+            var mode = string.IsNullOrWhiteSpace(item.TransactionMode) ? "oneoff" : item.TransactionMode!;
             if ((query.ActiveOnly && !item.Active) ||
+                (!string.IsNullOrWhiteSpace(query.TransactionMode) && query.TransactionMode != mode) ||
                 (_options.CheckoutMethodCodes != null && !_options.CheckoutMethodCodes.Contains(item.Name)))
             {
                 continue;
@@ -268,12 +275,10 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
                 ProviderKey = ProviderKey,
                 MethodCode = item.Name,
                 RequiresClientSelection = true,
-                RequiresExplicitProvider = !Descriptor.Methods.Any(m => m.MethodCode == item.Name) ||
-                    (query.TransactionCurrency.HasValue && !Descriptor.SupportedCurrencies.Contains(query.TransactionCurrency.Value)) ||
-                    (!string.IsNullOrWhiteSpace(query.CountryCode) && !Descriptor.SupportedCountries.Contains(query.CountryCode!, StringComparer.OrdinalIgnoreCase)),
+                RequiresExplicitProvider = !Descriptor.Methods.Any(m => m.MethodCode == item.Name),
                 DisplayName = string.IsNullOrWhiteSpace(item.DisplayName) ? item.Name : item.DisplayName!,
                 Category = InferMethodCategory(item.Name),
-                TransactionMode = string.IsNullOrWhiteSpace(item.TransactionMode) ? "oneoff" : item.TransactionMode!,
+                TransactionMode = mode,
                 Flows = item.Flows is not null ? item.Flows.ToArray() : Array.Empty<string>(),
                 SupportedCurrencies = currencies,
                 SupportedCountries = item.CountryCodes is not null ? item.CountryCodes.ToArray() : Array.Empty<string>(),

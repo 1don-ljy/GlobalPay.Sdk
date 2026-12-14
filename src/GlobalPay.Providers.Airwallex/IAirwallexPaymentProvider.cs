@@ -14,9 +14,8 @@ public sealed record AirwallexBankInfo
 }
 
 /// <summary>
-/// Airwallex-specific extended provider interface accessible via
-/// <c>gateway.GetProvider&lt;IAirwallexPaymentProvider&gt;(PaymentProviders.Airwallex)</c>.
-/// Demonstrates how channel-exclusive capabilities and raw authenticated calls are exposed without polluting <c>GlobalPay.Core</c>.
+/// Low-level provider contract. Application code should use the bound gateway extensions,
+/// such as <c>gateway.GetAirwallexBanksAsync(binding, method)</c>.
 /// </summary>
 public interface IAirwallexPaymentProvider :
     IPaymentProvider,
