@@ -8,6 +8,56 @@ namespace GlobalPay.UnitTests;
 public sealed class DynamicMomoTests
 {
     [Fact]
+    public async Task SelectionPinsProductAndEndpointWhilePermittingKeyRotation()
+    {
+        var scope = GatewayScenarios.Sandbox;
+        var b = new PaymentBinding(scope.Address(PaymentProviders.Momo), "reg", PaymentProviders.Momo, "p");
+        var store = new TestMerchantStore();
+        void Set(int revision, string product, string endpoint, bool allowCc = true)
+        {
+            var options = new MomoOptions
+            {
+                PartnerCode = "p", AccessKey = "a", SecretKey = "s" + revision,
+                DefaultRequestType = product, EnableInternationalCard = allowCc, EnableDomesticCard = true,
+                DefaultIpnUrl = endpoint
+            };
+            store.Set(new PaymentRegistration(b, revision, MerchantState.Active, MomoPaymentProvider.Describe(options)),
+                () => new MomoConfiguration(b, revision, options));
+        }
+        const string first = "https://merchant.example/first";
+        Set(1, "payWithCC", first);
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            """{"orderId":"a","requestId":"a","amount":50000,"resultCode":0,"payUrl":"https://pay.example"}"""));
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().AddMomo().UseConfigurationStore(store)
+            .UseHttpTransport(new DefaultPaymentHttpTransport(client)).Build();
+        var request = new CreatePaymentRequest
+        {
+            MerchantOrderId = "business", PaymentAttemptId = "a", Amount = Money.Vnd(50000),
+            PreferredMethod = PaymentMethodType.Card
+        };
+        var choice = await gateway.ResolveBindingAsync(scope, b.ProviderKey, request);
+        Assert.Equal("payWithCC", choice.Request.PaymentMethodCode);
+        Assert.Equal("a", choice.Request.ProviderOrderId);
+        Assert.Equal("a", choice.Request.ProviderRequestId);
+        Assert.DoesNotContain(first, choice.ToString());
+        Assert.Equal(0, store.Loads);
+        Set(2, "payWithATM", first);
+        await gateway.CreatePaymentAsync(choice);
+        Assert.Contains("\"requestType\":\"payWithCC\"", Assert.Single(handler.Requests).Body);
+        Set(3, "payWithATM", "https://merchant.example/second");
+        var changed = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(choice));
+        Assert.Equal("PAYMENT_ROUTE_CHANGED", changed.ProviderErrorCode);
+        Set(4, "payWithATM", first, false);
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(choice));
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.ResolveBindingAsync(scope, b.ProviderKey,
+            request with { PreferredMethod = PaymentMethodType.Any, Amount = Money.Vnd(5000) }));
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.ResolveBindingAsync(scope, b.ProviderKey,
+            request with { NotifyUrl = "https://merchant.example/other" }));
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
     public async Task ExternalMomoPinsCallbackAndUsesOriginalProductAndSettlementForRefunds()
     {
         var binding = new PaymentBinding(new PaymentAddress("tenant", true, new PaymentProviderKey("shop")),

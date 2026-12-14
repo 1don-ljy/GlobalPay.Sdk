@@ -90,6 +90,7 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
         var rules = selected.Descriptor.Preparation;
         if (rules != null)
         {
+            if (_resolver.IsExternal(selected.Binding.Address)) rules.CheckExternalCallback(request.NotifyUrl);
             prepared = rules.Prepare(selected.Descriptor, prepared);
             if (prepared.Binding != selected.Binding || prepared.Amount != request.Amount ||
                 prepared.MerchantOrderId != request.MerchantOrderId || prepared.PaymentAttemptId != request.PaymentAttemptId ||

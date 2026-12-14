@@ -38,6 +38,7 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
     private readonly SemaphoreSlim _startup = new(1, 1);
     private volatile bool _validated;
     internal PaymentResolverOptions Options { get; }
+    internal bool IsExternal(PaymentAddress address) => !_fixed.ContainsKey(address);
 
     internal PaymentProviderResolver(IEnumerable<FixedRegistration> registrations,
         IEnumerable<IPaymentProviderFactory> factories, IPaymentHttpTransport? transport,

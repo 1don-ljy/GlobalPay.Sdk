@@ -37,6 +37,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         {
             ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.Momo,
+            Preparation = new Checkout(options),
             UseSandbox = options.UseSandbox,
             DisplayName = "MoMo E-Wallet (Vietnam)",
             Priority = options.Priority,
@@ -74,7 +75,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         string ipnUrl = !string.IsNullOrWhiteSpace(request.NotifyUrl)
             ? request.NotifyUrl!
             : _options.DefaultIpnUrl;
-        string requestType = SelectRequestType(request, momoExt);
+        string requestType = SelectRequestType(request, momoExt, Descriptor, _options.DefaultRequestType);
         string extraData = momoExt?.ExtraData ?? string.Empty;
         string orderInfo = string.IsNullOrWhiteSpace(request.Description)
             ? $"Payment for order {request.MerchantOrderId}"
@@ -327,16 +328,39 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
     private static MomoPaymentOptions? GetOptions(IProviderPaymentOptions? options) =>
         options == null ? null : options as MomoPaymentOptions ?? throw new ArgumentException("Expected MoMo options.");
 
-    private string SelectRequestType(CreatePaymentRequest request, MomoPaymentOptions? options)
+    private sealed class Checkout : PaymentPreparation
+    {
+        private readonly string _defaultProduct;
+        public Checkout(MomoOptions options) : base(options.DefaultIpnUrl, options.DefaultRedirectUrl)
+        {
+            _defaultProduct = options.DefaultRequestType;
+            RequiresExternalCallback = true;
+        }
+
+        public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request)
+        {
+            string product = SelectRequestType(request, GetOptions(request.ProviderOptions), descriptor, _defaultProduct);
+            string order = request.ProviderOrderId ?? request.PaymentAttemptId ?? request.MerchantOrderId;
+            if (string.IsNullOrWhiteSpace(order)) throw new ArgumentException("MoMo orderId is required.");
+            return request with
+            {
+                PaymentMethodCode = product, ProviderOrderId = order,
+                ProviderRequestId = request.ResolveRequestId() ?? order
+            };
+        }
+    }
+
+    private static string SelectRequestType(CreatePaymentRequest request, MomoPaymentOptions? options,
+        PaymentProviderDescriptor descriptor, string defaultProduct)
     {
         if (options?.RequestType != null && request.PaymentMethodCode != null && options.RequestType != request.PaymentMethodCode)
             throw new ArgumentException("Conflicting MoMo products.");
         string? code = options?.RequestType ?? request.PaymentMethodCode;
-        if (code == null && request.PreferredMethod == PaymentMethodType.Any) code = _options.DefaultRequestType;
-        var methods = Descriptor.Methods.Where(m =>
+        if (code == null && request.PreferredMethod == PaymentMethodType.Any) code = defaultProduct;
+        var methods = descriptor.Methods.Where(m =>
             (code == null || m.MethodCode == code) && m.SupportsAmount(request.Amount) &&
             (request.PreferredMethod == PaymentMethodType.Any || m.Category == request.PreferredMethod));
-        var selected = methods.OrderByDescending(m => m.MethodCode == _options.DefaultRequestType).FirstOrDefault();
+        var selected = methods.OrderByDescending(m => m.MethodCode == defaultProduct).FirstOrDefault();
         return selected?.MethodCode ?? throw new ArgumentException("MoMo product is disabled, conflicting or outside its limits.");
     }
 

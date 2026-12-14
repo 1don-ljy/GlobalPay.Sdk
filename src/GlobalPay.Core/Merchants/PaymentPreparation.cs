@@ -11,6 +11,14 @@ public abstract class PaymentPreparation
 {
     internal string? NotificationVersion { get; }
     internal string? ReturnVersion { get; }
+    protected bool RequiresExternalCallback { get; init; }
+
+    internal void CheckExternalCallback(string? supplied)
+    {
+        if (RequiresExternalCallback && (NotificationVersion == null ||
+            (supplied != null && EndpointVersion(supplied) != NotificationVersion)))
+            throw new ArgumentException("External registrations require their configured notification endpoint.");
+    }
 
     protected PaymentPreparation(string? defaultNotifyUrl = null, string? defaultReturnUrl = null)
     {
