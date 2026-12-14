@@ -56,6 +56,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         {
             ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.Airwallex,
+            Preparation = new Checkout(options.CheckoutMethodCodes == null),
             UseSandbox = options.UseSandbox,
             DisplayName = "Airwallex Global Payments",
             Priority = options.Priority,
@@ -80,10 +81,19 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         string requestId = request.ResolveRequestId() ?? (request.Binding == null
             ? Guid.NewGuid().ToString("D")
             : throw new ArgumentException("Reserve an Airwallex request ID before gateway submission.", nameof(request)));
-        if (request.ProviderOrderId != null) throw new ArgumentException("Airwallex assigns the intent ID.");
-        string? selection = ResolveCheckoutMethod(request);
+        string? selection = ResolveCheckoutMethod(request, Descriptor, _options.CheckoutMethodCodes == null);
         string? account = ResolveAccount(request.ProviderOptions, null);
         var awxOptions = request.ProviderOptions as AirwallexPaymentOptions;
+        if (selection != null && !Descriptor.Methods.Any(m => m.MethodCode == selection))
+        {
+            // The static descriptor cannot vouch for a live, merchant-specific checkout product.
+            var active = await GetAvailablePaymentMethodsAsync(new AvailablePaymentMethodsQuery
+            {
+                CountryCode = request.SelectedRoute?.CountryCode, Amount = request.Amount
+            }, cancellationToken).ConfigureAwait(false);
+            if (!active.Any(m => m.IsActive && m.MethodCode == selection && m.TransactionMode == "oneoff"))
+                throw new GlobalPayException("This checkout method is unavailable.", ProviderKey, "PAYMENT_ROUTE_CHANGED");
+        }
 
         var payload = new AirwallexCreateIntentRequest
         {
@@ -392,15 +402,37 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         return _options.OnBehalfOfAccountId ?? account;
     }
 
-    private string? ResolveCheckoutMethod(CreatePaymentRequest request)
+    private sealed class Checkout : PaymentPreparation
     {
+        private readonly bool _dynamic;
+        public Checkout(bool dynamicMethods) => _dynamic = dynamicMethods;
+
+        public override bool SupportsExplicitProduct(PaymentRouteCriteria criteria) =>
+            _dynamic && !string.IsNullOrWhiteSpace(criteria.PaymentMethodCode) &&
+            (criteria.PaymentMethod == PaymentMethodType.Any ||
+                InferMethodCategory(criteria.PaymentMethodCode!) == criteria.PaymentMethod);
+
+        public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request) =>
+            request with
+            {
+                ProviderRequestId = request.ResolveRequestId() ?? throw new ArgumentException("Reserve a stable Airwallex request ID."),
+                PaymentMethodCode = ResolveCheckoutMethod(request, descriptor, _dynamic)
+            };
+    }
+
+    private static string? ResolveCheckoutMethod(CreatePaymentRequest request, PaymentProviderDescriptor descriptor,
+        bool dynamicMethods)
+    {
+        if (request.ProviderOrderId != null) throw new ArgumentException("Airwallex assigns the intent ID.");
+        if (!string.IsNullOrWhiteSpace(request.NotifyUrl))
+            throw new ArgumentException("Airwallex requires a webhook subscription. Order-level NotifyUrl is unsupported.", nameof(request));
         string? code = request.PaymentMethodCode;
         if (code == null && request.PreferredMethod == PaymentMethodType.Any) return null;
-        var available = Descriptor.Methods.Where(m =>
+        var available = descriptor.Methods.Where(m =>
             (code == null || m.MethodCode == code) &&
             (request.PreferredMethod == PaymentMethodType.Any || request.PreferredMethod == m.Category)).ToArray();
         if (available.Length == 1) return available[0].MethodCode;
-        if (_options.CheckoutMethodCodes == null && !string.IsNullOrWhiteSpace(code) &&
+        if (dynamicMethods && !string.IsNullOrWhiteSpace(code) &&
             (request.PreferredMethod == PaymentMethodType.Any || InferMethodCategory(code!) == request.PreferredMethod))
             return code;
         throw new ArgumentException("Select a single enabled Airwallex method code matching the request.");
