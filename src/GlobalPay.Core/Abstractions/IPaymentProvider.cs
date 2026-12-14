@@ -6,6 +6,8 @@ namespace GlobalPay;
 /// </summary>
 public sealed record PaymentProviderDescriptor
 {
+    /// <summary>Optional immutable checkout rules supplied by the channel's Describe method.</summary>
+    public PaymentPreparation? Preparation { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
     public PaymentProviderKey? ChannelKey { get; init; }
     public bool? UseSandbox { get; init; }

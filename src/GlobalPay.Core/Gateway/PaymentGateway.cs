@@ -81,10 +81,28 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
         if (request.Binding != null && request.Binding != selected.Binding)
             throw MerchantErrors.Mismatch(key);
         ValidateIdentity(selected.Binding, request.ProviderOptions);
-        return new PaymentSelection(selected.Binding, selected.Revision, request with
+        request.ResolveRequestId();
+        var prepared = request with
         {
             Binding = selected.Binding, SelectedRoute = effective with { PaymentMethodCode = code },
             PreferredMethod = DefaultPaymentRouter.EffectiveMethod(effective), PaymentMethodCode = code
+        };
+        var rules = selected.Descriptor.Preparation;
+        if (rules != null)
+        {
+            prepared = rules.Prepare(selected.Descriptor, prepared);
+            if (prepared.Binding != selected.Binding || prepared.Amount != request.Amount ||
+                prepared.MerchantOrderId != request.MerchantOrderId || prepared.PaymentAttemptId != request.PaymentAttemptId ||
+                (code != null && prepared.PaymentMethodCode != code))
+                throw MerchantErrors.Invalid(key);
+        }
+        var finalRoute = effective with { PaymentMethodCode = prepared.PaymentMethodCode };
+        if (!DefaultPaymentRouter.Matches(finalRoute, selected.Descriptor))
+            throw new GlobalPayException("Prepared payment product is unavailable.", key);
+        prepared = prepared with { SelectedRoute = finalRoute };
+        return new PaymentSelection(selected.Binding, selected.Revision, prepared with
+        {
+            SelectionFingerprint = SelectedPayment.Fingerprint(selected.Binding, prepared, rules)
         });
     }
 
@@ -97,6 +115,9 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
         request.Amount.EnsurePositive();
         request.ResolveRequestId();
         var provider = await _resolver.GetAsync(binding, true, cancellationToken).ConfigureAwait(false);
+        if (request.SelectionFingerprint is { } fingerprint &&
+            fingerprint != SelectedPayment.Fingerprint(binding, request, provider.Descriptor.Preparation))
+            throw new GlobalPayException("The reserved payment terms have changed.", binding.ProviderKey, "PAYMENT_ROUTE_CHANGED");
         var route = new PaymentRouteCriteria
         {
             ProviderKey = binding.ProviderKey, ChannelKey = binding.ChannelKey, UseSandbox = binding.Address.UseSandbox,

@@ -17,6 +17,31 @@ public sealed class BoundGatewayTests
     };
 
     [Fact]
+    public async Task SelectedPaymentPreservesTheExactReservationWithBothOverloads()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            """{"orderId":"attempt","requestId":"attempt","amount":50000,"resultCode":0,"payUrl":"https://pay.example"}"""));
+        using var client = new HttpClient(handler);
+        var builder = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client));
+        builder.AddFixedProvider(Binding(), Momo);
+        var gateway = builder.Build();
+        var selected = await gateway.ResolveBindingAsync(new PaymentScope("a", true), Shop, Request);
+        Assert.NotNull(selected.Request.SelectionFingerprint);
+        foreach (var changed in new[]
+        {
+            selected.Request with { MerchantOrderId = "other" }, selected.Request with { ProviderOrderId = "other" },
+            selected.Request with { ProviderRequestId = "other" }, selected.Request with { PaymentAttemptId = "other" },
+            selected.Request with { NotifyUrl = "https://example.test/changed" }
+        })
+        {
+            var error = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(selected with { Request = changed }));
+            Assert.Equal("PAYMENT_ROUTE_CHANGED", error.ProviderErrorCode);
+        }
+        Assert.Empty(handler.Requests);
+        Assert.Equal(Binding(), (await gateway.CreatePaymentAsync(selected)).Identifiers!.Binding);
+    }
+
+    [Fact]
     public async Task SameKeyAcrossTenantsUsesTheOriginalBoundRegistration()
     {
         var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(

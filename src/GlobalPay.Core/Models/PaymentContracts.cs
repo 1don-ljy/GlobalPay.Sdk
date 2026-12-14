@@ -19,6 +19,8 @@ public sealed record CreatePaymentRequest
     /// <summary>Set during selection. Persist with the attempt to prevent rebinding at submission.</summary>
     public PaymentBinding? Binding { get; init; }
     public PaymentRouteCriteria? SelectedRoute { get; init; }
+    /// <summary>Save with the selected request. Checks for changes to IDs, product, amount and endpoints.</summary>
+    public string? SelectionFingerprint { get; init; }
 
     /// <summary>Optional provider-native selection from AvailablePaymentMethod.MethodCode.</summary>
     public string? PaymentMethodCode { get; init; }

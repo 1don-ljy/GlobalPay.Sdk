@@ -34,6 +34,9 @@ public sealed class DefaultPaymentRouter : IPaymentRouter
             (criteria.PaymentMethod is not (PaymentMethodType.Any or PaymentMethodType.Wallet or PaymentMethodType.QrCode) ||
              !desc.SupportedWalletBrands.Contains(criteria.WalletBrand!, StringComparer.OrdinalIgnoreCase))) return false;
         var method = EffectiveMethod(criteria);
+        if (criteria.ProviderKey == desc.ProviderKey && !string.IsNullOrWhiteSpace(criteria.PaymentMethodCode) &&
+            !desc.Methods.Any(m => m.MethodCode == criteria.PaymentMethodCode) &&
+            desc.Preparation?.SupportsExplicitProduct(criteria) == true) return true;
         if (desc.Methods.Count != 0)
             return desc.Methods.Any(m => m.IsActive && m.SupportsAmount(criteria.Amount) &&
                 (method == PaymentMethodType.Any || m.Category == method) &&

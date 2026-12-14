@@ -1,0 +1,100 @@
+using System.Security.Cryptography;
+using System.Text;
+
+namespace GlobalPay;
+
+/// <summary>
+/// Channel-local rules projected by Describe. Keep only non-secret settings here.
+/// Selection cannot access the transport, credential snapshot or a live provider.
+/// </summary>
+public abstract class PaymentPreparation
+{
+    internal string? NotificationVersion { get; }
+    internal string? ReturnVersion { get; }
+
+    protected PaymentPreparation(string? defaultNotifyUrl = null, string? defaultReturnUrl = null)
+    {
+        NotificationVersion = EndpointVersion(defaultNotifyUrl);
+        ReturnVersion = EndpointVersion(defaultReturnUrl);
+    }
+
+    protected static string? EndpointVersion(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        using var hash = SHA256.Create();
+        return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(url)));
+    }
+
+    /// <summary>Resolve provider defaults and IDs without any I/O. Never substitute another binding.</summary>
+    public abstract CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request);
+
+    /// <summary>Only consulted for a named merchant and product after the scope and currency checks.</summary>
+    public virtual bool SupportsExplicitProduct(PaymentRouteCriteria criteria) => false;
+}
+
+internal static class SelectedPayment
+{
+    // A stable comparison of terms, not an authentication token. Use length-delimited fields
+    // so embedded separators cannot alias different IDs. Never persist a configured URL here.
+    internal static string Fingerprint(PaymentBinding binding, CreatePaymentRequest request, PaymentPreparation? rules)
+    {
+        using var bytes = new MemoryStream();
+        using var writer = new BinaryWriter(bytes, Encoding.UTF8, leaveOpen: true);
+        void Field(string? value)
+        {
+            writer.Write(value != null);
+            if (value != null) writer.Write(value);
+        }
+
+        writer.Write(1); // encoding version
+        Field(binding.Address.TenantId);
+        writer.Write(binding.Address.UseSandbox);
+        Field(binding.ProviderKey.Value);
+        Field(binding.ChannelKey.Value);
+        Field(binding.RegistrationId);
+        Field(binding.MerchantId);
+        Field(binding.AccountId);
+        Field(request.MerchantOrderId);
+        Field(request.PaymentAttemptId);
+        Field(request.ProviderOrderId);
+        Field(request.ResolveRequestId());
+        Field(request.Amount.ToMajorString());
+        Field(request.Amount.Currency.Code);
+        writer.Write(request.Amount.Currency.DecimalDigits);
+        writer.Write((int)request.PreferredMethod);
+        Field(request.PaymentMethodCode);
+        Field(request.SelectedRoute?.CountryCode);
+        Field(request.SelectedRoute?.WalletBrand);
+        Field(request.NotifyUrl);
+        Field(request.ReturnUrl);
+        writer.Write(rules != null);
+        Field(rules?.NotificationVersion);
+        if (string.IsNullOrWhiteSpace(request.ReturnUrl)) Field(rules?.ReturnVersion);
+        writer.Flush();
+        using var hash = SHA256.Create();
+        return Convert.ToBase64String(hash.ComputeHash(bytes.ToArray()));
+    }
+}
+
+/// <summary>Convenience calls on the existing gateway. The application owns the durable reservation.</summary>
+public static class PaymentSelectionExtensions
+{
+    public static Task<PaymentSelection> ResolveBindingAsync(this IPaymentGateway gateway,
+        PaymentScope scope, PaymentProviderKey merchantKey, CreatePaymentRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (gateway == null) throw new ArgumentNullException(nameof(gateway));
+        return gateway.ResolveBindingAsync(scope, new PaymentRouteCriteria { ProviderKey = merchantKey },
+            request, cancellationToken);
+    }
+
+    public static Task<PaymentResult> CreatePaymentAsync(this IPaymentGateway gateway,
+        PaymentSelection selection, CancellationToken cancellationToken = default)
+    {
+        if (gateway == null) throw new ArgumentNullException(nameof(gateway));
+        if (selection == null) throw new ArgumentNullException(nameof(selection));
+        if (selection.Request.Binding != selection.Binding)
+            throw MerchantErrors.Mismatch(selection.Binding.ProviderKey);
+        return gateway.CreatePaymentAsync(selection.Binding, selection.Request, cancellationToken);
+    }
+}
