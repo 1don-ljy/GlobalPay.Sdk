@@ -121,6 +121,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         ValidateEcho(response.PartnerCode, response.OrderId, orderId, response.RequestId, requestId);
+        CheckRequestResult(response.ResultCode);
         var status = response.ResultCode == 0 ? PaymentStatus.RequiresAction : MapResultCodeToStatus(response.ResultCode);
         var nextAction = PaymentNextAction.None;
         if (response.ResultCode == 0)
@@ -196,6 +197,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         ValidateEcho(response.PartnerCode, response.OrderId, orderId, response.RequestId, requestId);
+        CheckRequestResult(response.ResultCode);
         var status = MapResultCodeToStatus(response.ResultCode);
         string? transaction = response.TransId > 0
             ? response.TransId.ToString(CultureInfo.InvariantCulture) : null;
@@ -281,6 +283,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         ValidateEcho(response.PartnerCode, response.OrderId, request.MerchantRefundId, response.RequestId, requestId);
+        CheckRequestResult(response.ResultCode);
         if (response.ResultCode == 0 && (response.OrderId != request.MerchantRefundId || response.RequestId != requestId ||
             response.TransId <= 0 || response.Amount != amount))
             throw new PaymentProtocolException("MoMo refund does not match the request or has no transaction.", ProviderKey);
@@ -301,8 +304,8 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             Status = response.ResultCode switch
             {
                 0 => RefundStatus.Succeeded,
-                1000 or 7000 or 7002 or 9000 => RefundStatus.Pending,
-                _ => RefundStatus.Failed
+                _ when IsFinalRejection(response.ResultCode) => RefundStatus.Failed,
+                _ => RefundStatus.Pending
             },
             RawStatusCode = response.ResultCode.ToString(CultureInfo.InvariantCulture),
             StatusMessage = response.Message
@@ -544,14 +547,27 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         return CryptoHelper.ComputeHmacSha256Hex(secretKey, rawHash);
     }
 
+    // A failed API request does not establish the state of a payment or a refund.
+    private void CheckRequestResult(int code)
+    {
+        if (code is 10 or 11 or 12 or 13 or 20 or 21 or 22 or 42 or 45 or 47)
+            throw new GlobalPayException("MoMo could not process this request. Reconcile the original transaction.",
+                ProviderKey, code.ToString(CultureInfo.InvariantCulture));
+    }
+
+    // https://developers.momo.vn/v3/docs/payment/api/result-handling/resultcode/
+    // Duplicate IDs (40/41), concurrent operations (43), and unknown responses stay unresolved.
+    private static bool IsFinalRejection(int code) => code is 98 or 99 or 1001 or 1002 or 1003 or 1004
+        or 1005 or 1006 or 1007 or 1017 or 1026 or 1080 or 1081 or 1088 or 2019 or 4001 or 4002 or 4100;
+
     private static PaymentStatus MapResultCodeToStatus(int resultCode) => resultCode switch
     {
         0 => PaymentStatus.Succeeded,
         9000 => PaymentStatus.Authorized,
-        1000 or 7000 or 7002 => PaymentStatus.Pending,
-        1003 or 1006 => PaymentStatus.Cancelled,
+        1003 or 1006 or 1017 => PaymentStatus.Cancelled,
         1005 => PaymentStatus.Expired,
-        _ => PaymentStatus.Failed
+        _ when IsFinalRejection(resultCode) => PaymentStatus.Failed,
+        _ => PaymentStatus.Pending
     };
 }
 

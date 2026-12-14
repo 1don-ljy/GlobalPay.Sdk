@@ -126,6 +126,39 @@ public sealed class MomoProtocolTests
         if (code != 9000) Assert.Equal(refund, (await provider.RefundAsync(Refund)).Status);
     }
 
+    [Theory]
+    [InlineData(10)]
+    [InlineData(40)]
+    [InlineData(41)]
+    [InlineData(42)]
+    [InlineData(43)]
+    [InlineData(887766)]
+    public async Task InconclusiveResponseNeverClosesAnExistingOrderOrRefund(int code)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) =>
+            RecordedHttpMessageHandler.JsonResponse($$"""{"resultCode":{{code}}}"""));
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        var query = new QueryPaymentRequest { MerchantOrderId = "o" };
+        if (code is 10 or 42)
+        {
+            var error = await Assert.ThrowsAsync<GlobalPayException>(() => provider.QueryPaymentAsync(query));
+            Assert.Equal(code.ToString(), error.ProviderErrorCode);
+            await Assert.ThrowsAsync<GlobalPayException>(() => provider.CreatePaymentAsync(Order));
+            await Assert.ThrowsAsync<GlobalPayException>(() => provider.RefundAsync(Refund));
+        }
+        else
+        {
+            var result = await provider.QueryPaymentAsync(query);
+            Assert.Equal(PaymentStatus.Pending, result.Status);
+            Assert.Equal(code.ToString(), result.RawStatusCode);
+            Assert.Equal(PaymentStatus.Pending, (await provider.CreatePaymentAsync(Order)).Status);
+            Assert.Equal(RefundStatus.Pending, (await provider.RefundAsync(Refund)).Status);
+        }
+        Assert.Equal(PaymentStatus.Pending, (await provider.VerifyAndParseWebhookAsync(Ipn(code))).PaymentStatus);
+        Assert.Equal(3, handler.Requests.Count);
+    }
+
     internal static WebhookRawContext Ipn(int code, string partner = "p")
     {
         string sig = MomoPaymentProvider.ComputeIpnSignature("a", "s", 50000, "", "ok", "o", "info", "wallet", partner, "qr", "id", 123, code, 77);
