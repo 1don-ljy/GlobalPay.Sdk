@@ -13,13 +13,16 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         public long MinimumRevision;
         public long ValidatedAt;
         public PaymentRegistration? Registration;
+        public TaskCompletionSource<PaymentRegistration?>? Refreshing;
         public IPaymentProvider? Provider;
         public TaskCompletionSource<IPaymentProvider?>? Loading;
+        public bool CanEvict => Users == 0 && Refreshing == null && Loading == null;
 
         public void Advance(long revision)
         {
             MinimumRevision = revision;
             Registration = null;
+            Refreshing = null;
             Provider = null;
             Loading = null;
         }
@@ -60,6 +63,10 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     private static bool Fresh(long now, long since, TimeSpan limit) =>
         limit > TimeSpan.Zero && since != 0 && now >= since && now - since < limit.TotalSeconds * Stopwatch.Frequency;
 
+    // A shared read can start before or after the caller reaches the cache.
+    private bool ValidFor(Slot slot, long requestedAt) =>
+        slot.ValidatedAt >= requestedAt || Fresh(requestedAt, slot.ValidatedAt, _options.MetadataLifetime);
+
     private Slot Acquire(PaymentAddress address)
     {
         lock (_gate)
@@ -68,7 +75,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
             if (!Fresh(now, _lastSweep, _options.IdleLifetime))
             {
                 _lastSweep = now;
-                foreach (var key in _slots.Where(p => p.Value.Users == 0 && p.Value.Loading == null &&
+                foreach (var key in _slots.Where(p => p.Value.CanEvict &&
                     !Fresh(now, p.Value.LastUse, _options.IdleLifetime)).Select(p => p.Key).ToArray())
                     _slots.Remove(key);
             }
@@ -77,7 +84,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
             {
                 if (_slots.Count >= _options.MaxEntries)
                 {
-                    var oldest = _slots.Where(p => p.Value.Users == 0 && p.Value.Loading == null)
+                    var oldest = _slots.Where(p => p.Value.CanEvict)
                         .OrderBy(p => p.Value.LastUse).FirstOrDefault();
                     if (oldest.Key == null) throw MerchantErrors.Unavailable(address.ProviderKey);
                     _slots.Remove(oldest.Key);
@@ -101,26 +108,92 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         return result.Provider!;
     }
 
+    // Called under _gate. Only the actual read can set the freshness timestamp.
+    private static bool TryPublish(Slot slot, PaymentRegistration metadata, long started)
+    {
+        if (metadata.Revision < slot.MinimumRevision) return false;
+        if (slot.Registration is { } prior && (prior.Binding != metadata.Binding ||
+            (prior.Revision == metadata.Revision && prior.State != metadata.State)))
+            throw MerchantErrors.Mismatch(metadata.Binding.ProviderKey);
+        if (metadata.Revision > slot.MinimumRevision) slot.Advance(metadata.Revision);
+        slot.Registration = metadata;
+        slot.ValidatedAt = started;
+        return true;
+    }
+
+    private async Task<PaymentRegistration?> ReadCachedAsync(Slot slot, PaymentAddress address, long requestedAt,
+        CancellationToken ct)
+    {
+        TaskCompletionSource<PaymentRegistration?> refresh;
+        bool owner;
+        lock (_gate)
+        {
+            if (slot.Registration is { } current && ValidFor(slot, requestedAt))
+                return current;
+            owner = slot.Refreshing == null;
+            refresh = slot.Refreshing ??= new TaskCompletionSource<PaymentRegistration?>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        if (owner)
+        {
+            StoreRead.ObserveFailure(refresh.Task);
+            _ = RefreshAsync(slot, address, refresh);
+        }
+        return await StoreRead.WaitAsync(refresh.Task, ct).ConfigureAwait(false);
+    }
+
+    private async Task RefreshAsync(Slot slot, PaymentAddress address, TaskCompletionSource<PaymentRegistration?> refresh)
+    {
+        var started = Stopwatch.GetTimestamp();
+        PaymentRegistration? metadata = null;
+        GlobalPayException? failure = null;
+        try
+        {
+            metadata = await Reads.RunAsync(token => _store.GetRevisionAsync(address, token),
+                PaymentStoreReadKind.Metadata, address.ProviderKey, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (GlobalPayException ex) { failure = ex; }
+        catch (Exception) { failure = MerchantErrors.Unavailable(address.ProviderKey); }
+
+        lock (_gate)
+        {
+            // Invalidation detached this read. Its waiters must use the newer revision.
+            if (slot.Refreshing != refresh)
+            {
+                refresh.TrySetResult(null);
+                return;
+            }
+            slot.Refreshing = null;
+            if (failure != null) refresh.TrySetException(failure);
+            else if (metadata == null) refresh.TrySetException(MerchantErrors.NotFound(address.ProviderKey));
+            else if (metadata.Binding.Address != address) refresh.TrySetException(MerchantErrors.Mismatch(address.ProviderKey));
+            else
+            {
+                try { refresh.TrySetResult(TryPublish(slot, metadata, started) ? metadata : null); }
+                catch (GlobalPayException ex) { refresh.TrySetException(ex); }
+            }
+        }
+    }
+
     private async Task<(PaymentRegistration Registration, IPaymentProvider? Provider)> ResolveAsync(
         PaymentAddress address, PaymentBinding? expected, bool activeOnly, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var key = address.ProviderKey;
+        bool cacheMetadata = _options.MetadataLifetime > TimeSpan.Zero;
         var slot = Acquire(address);
         try
         {
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
-                var started = Stopwatch.GetTimestamp();
-                PaymentRegistration? metadata;
-                lock (_gate)
-                    metadata = Fresh(started, slot.ValidatedAt, _options.MetadataLifetime) ? slot.Registration : null;
-
-                bool cached = metadata != null;
-                metadata ??= await Reads.RunAsync(token => _store.GetRevisionAsync(address, token),
-                    PaymentStoreReadKind.Metadata, key, ct).ConfigureAwait(false);
-                if (metadata == null) throw MerchantErrors.NotFound(key);
+                // Strict mode must never join a read started before this caller arrived.
+                var requestedAt = cacheMetadata ? Stopwatch.GetTimestamp() : 0;
+                var metadata = cacheMetadata
+                    ? await ReadCachedAsync(slot, address, requestedAt, ct).ConfigureAwait(false)
+                    : await Reads.RunAsync(token => _store.GetRevisionAsync(address, token),
+                        PaymentStoreReadKind.Metadata, key, ct).ConfigureAwait(false) ?? throw MerchantErrors.NotFound(key);
+                if (metadata == null) continue;
                 var binding = metadata.Binding;
                 if (binding.Address != address || (expected != null && expected != binding))
                     throw MerchantErrors.Mismatch(key);
@@ -130,13 +203,12 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                 lock (_gate)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (metadata.Revision < slot.MinimumRevision) continue;
-                    if (slot.Registration is { } prior && (prior.Binding != binding ||
-                        (prior.Revision == metadata.Revision && prior.State != metadata.State)))
-                        throw MerchantErrors.Mismatch(key);
-                    if (metadata.Revision > slot.MinimumRevision) slot.Advance(metadata.Revision);
-                    slot.Registration = metadata;
-                    if (!cached) slot.ValidatedAt = started;
+                    if (cacheMetadata)
+                    {
+                        // A slow shared read may already have been too old when this caller joined.
+                        if (!ReferenceEquals(slot.Registration, metadata) || !ValidFor(slot, requestedAt)) continue;
+                    }
+                    else if (!TryPublish(slot, metadata, 0)) continue;
                     if (metadata.State == MerchantState.Revoked || (activeOnly && metadata.State != MerchantState.Active))
                         throw MerchantErrors.Disabled(key);
                     if (!_factories.ContainsKey(binding.ChannelKey)) throw MerchantErrors.Invalid(key);

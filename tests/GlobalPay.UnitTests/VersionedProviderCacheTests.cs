@@ -70,6 +70,119 @@ public sealed class VersionedProviderCacheTests
     }
 
     [Fact]
+    public async Task CachedPointReadsShareOneRefreshButKeepCancellationAndBindingChecksLocal()
+    {
+        var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store { PendingRead = pending.Task };
+        var cache = store.Cache(new PaymentResolverOptions { MetadataLifetime = TimeSpan.FromMinutes(5) });
+        var b = Binding();
+        using var cancel = new CancellationTokenSource();
+        var first = cache.ReadAsync(b.Address, cancel.Token);
+        var others = Enumerable.Range(0, 16).Select(_ => cache.GetAsync(b, true, default)).ToArray();
+        var wrong = cache.GetAsync(new PaymentBinding(b.Address, "old", Channel, b.MerchantId), true, default);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        pending.SetResult(new PaymentRegistration(b, 1, MerchantState.Active, Descriptor(b)));
+        var providers = await Task.WhenAll(others);
+        Assert.Equal("MERCHANT_BINDING_MISMATCH", (await Assert.ThrowsAsync<GlobalPayException>(() => wrong)).ProviderErrorCode);
+        Assert.All(providers, provider => Assert.Same(providers[0], provider));
+        Assert.Same(providers[0], await cache.GetAsync(b, true, default));
+        Assert.Equal((1, 1, 1), (store.Reads, store.Loads, store.Creates));
+    }
+
+    [Fact]
+    public async Task ConcurrentRefreshAfterExpiryReusesProviderAtSameRevision()
+    {
+        var store = new Store();
+        var cache = store.Cache(new PaymentResolverOptions { MetadataLifetime = TimeSpan.FromMilliseconds(200) });
+        var b = Binding();
+        var original = await cache.GetAsync(b, true, default);
+        await Task.Delay(260);
+        var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.PendingRead = pending.Task;
+        var group = Enumerable.Range(0, 16).Select(_ => cache.GetAsync(b, true, default)).ToArray();
+        pending.SetResult(new PaymentRegistration(b, 1, MerchantState.Active, Descriptor(b)));
+        Assert.All(await Task.WhenAll(group), provider => Assert.Same(original, provider));
+        Assert.Equal((2, 1, 1), (store.Reads, store.Loads, store.Creates));
+    }
+
+    [Fact]
+    public async Task LateCallerDoesNotUseAnInFlightReadOlderThanTheConfiguredLifetime()
+    {
+        var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store { PendingRead = pending.Task };
+        var cache = store.Cache(new PaymentResolverOptions { MetadataLifetime = TimeSpan.FromMilliseconds(60) });
+        var b = Binding();
+        using var cancel = new CancellationTokenSource();
+        var first = cache.ReadAsync(b.Address, cancel.Token);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        await Task.Delay(100);
+        store.PendingRead = null;
+        store.Revision = 2;
+        store.State = MerchantState.Revoked;
+        var late = cache.ReadAsync(b.Address, default);
+        pending.SetResult(new PaymentRegistration(b, 1, MerchantState.Active, Descriptor(b)));
+        Assert.Equal("MERCHANT_DISABLED", (await Assert.ThrowsAsync<GlobalPayException>(() => late)).ProviderErrorCode);
+        Assert.Equal(2, store.Reads);
+    }
+
+    [Fact]
+    public async Task SharedReadKeepsEachCallersMerchantStatePolicy()
+    {
+        var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store { PendingRead = pending.Task };
+        var cache = store.Cache(new PaymentResolverOptions { MetadataLifetime = TimeSpan.FromMinutes(5) });
+        var b = Binding();
+        var payment = cache.GetAsync(b, true, default);
+        var query = cache.GetAsync(b, false, default);
+        pending.SetResult(new PaymentRegistration(b, 1, MerchantState.Draining, Descriptor(b)));
+        Assert.Equal("MERCHANT_DISABLED", (await Assert.ThrowsAsync<GlobalPayException>(() => payment)).ProviderErrorCode);
+        Assert.IsType<Provider>(await query);
+        Assert.Equal((1, 1, 1), (store.Reads, store.Loads, store.Creates));
+    }
+
+    [Fact]
+    public async Task InvalidationDetachesOldMetadataReadersAndNeverReturnsTheOldRevision()
+    {
+        var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store { PendingRead = pending.Task };
+        var cache = store.Cache(new PaymentResolverOptions { MetadataLifetime = TimeSpan.FromMinutes(5) });
+        var b = Binding();
+        var slow = cache.ReadAsync(b.Address, default);
+        var waiting = cache.GetAsync(b, true, default);
+        store.PendingRead = null;
+        store.Revision = 2;
+        cache.Invalidate(b.Address, 2);
+        var current = await cache.GetAsync(b, true, default);
+        pending.SetResult(new PaymentRegistration(b, 1, MerchantState.Active, Descriptor(b)));
+        Assert.Equal(2, (await slow).Revision);
+        Assert.Same(current, await waiting);
+        Assert.Equal(2, Assert.IsType<Provider>(current).Revision);
+        Assert.Equal((2, 1, 1), (store.Reads, store.Loads, store.Creates));
+    }
+
+    [Fact]
+    public async Task FailedSharedMetadataReadDoesNotCacheErrorsOrMissingRegistrations()
+    {
+        var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store { PendingRead = pending.Task };
+        var cache = store.Cache(new PaymentResolverOptions { MetadataLifetime = TimeSpan.FromMinutes(5) });
+        var b = Binding();
+        var first = cache.ReadAsync(b.Address, default);
+        var second = cache.GetAsync(b, true, default);
+        pending.SetException(new Exception("store detail"));
+        foreach (Task call in new Task[] { first, second })
+            Assert.Equal("MERCHANT_STORE_UNAVAILABLE", (await Assert.ThrowsAsync<GlobalPayException>(() => call)).ProviderErrorCode);
+        Assert.Equal(1, store.Reads);
+        store.PendingRead = Task.FromResult<PaymentRegistration?>(null);
+        await Assert.ThrowsAsync<GlobalPayException>(() => cache.ReadAsync(b.Address, default));
+        store.PendingRead = null;
+        await cache.GetAsync(b, true, default);
+        Assert.Equal((3, 1, 1), (store.Reads, store.Loads, store.Creates));
+    }
+
+    [Fact]
     public async Task MetadataHasItsOwnBoundedQueueAndCancellationNeverCancelsOtherReaders()
     {
         var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);

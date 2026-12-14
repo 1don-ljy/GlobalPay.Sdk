@@ -78,7 +78,10 @@ public sealed record PaymentStoreReadTrace(PaymentStoreReadKind Kind, bool Start
 
 public sealed record PaymentResolverOptions
 {
-    /// <summary>Default zero rechecks metadata on every operation. A positive interval explicitly allows stale reads.</summary>
+    /// <summary>
+    /// Zero (default) reads independently on every operation. A positive interval shares concurrent
+    /// reads per address and allows stale metadata until expiry or explicit invalidation.
+    /// </summary>
     public TimeSpan MetadataLifetime { get; init; } = TimeSpan.Zero;
     public TimeSpan IdleLifetime { get; init; } = TimeSpan.FromMinutes(15);
     public TimeSpan LoadTimeout { get; init; } = TimeSpan.FromSeconds(10);
