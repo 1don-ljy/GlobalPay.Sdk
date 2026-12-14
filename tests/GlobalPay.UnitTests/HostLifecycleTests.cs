@@ -39,6 +39,20 @@ public sealed class HostLifecycleTests : IDisposable
     private ZaloPayHost Restart() => new(_gateway, Binding, _path);
 
     [Fact]
+    public async Task RestartRestoresTheReservedChannelOrderAndProductWithoutResubmission()
+    {
+        var first = await Restart().CheckoutAsync("order", "attempt", Money.Vnd(50000));
+        Assert.Equal("zalopayapp", Scalar("SELECT product FROM selected_terms"));
+        Assert.Equal(44L, Scalar("SELECT length(fingerprint) FROM selected_terms"));
+        _now = _now.AddDays(1);
+        var restored = await Restart().CheckoutAsync("order", "attempt", Money.Vnd(50000));
+        Assert.Equal(first.Identifiers, restored.Identifiers);
+        Assert.Equal(Binding, restored.Identifiers!.Binding);
+        Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/create");
+        Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/query");
+    }
+
+    [Fact]
     public async Task MigrationRequiresAnExplicitIdentityAndReusesReservationsAndDeduplication()
     {
         var host = await Paid();
@@ -72,7 +86,7 @@ public sealed class HostLifecycleTests : IDisposable
         var created = await host.CheckoutAsync("order", "attempt", Money.Vnd(50000));
         WebhookRawContext Signed(long amount)
         {
-            var data = $$"""{"app_id":42,"app_trans_id":"{{created.MerchantOrderId}}","amount":{{amount}},"zp_trans_id":777}""";
+            var data = $$"""{"app_id":42,"app_trans_id":"{{created.Identifiers!.ProviderOrderId}}","amount":{{amount}},"zp_trans_id":777}""";
             string mac = ZaloPayPaymentProvider.ComputeWebhookMac("k2", data);
             string json = System.Text.Json.JsonSerializer.Serialize(data, TestStringContext.Default.String);
             return WebhookRawContext.FromUtf8($$"""{"type":1,"data":{{json}},"mac":"{{mac}}"}""");
