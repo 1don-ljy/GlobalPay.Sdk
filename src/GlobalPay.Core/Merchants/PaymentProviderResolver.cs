@@ -92,8 +92,8 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
             if (_validated) return;
             foreach (var address in _fixed.Keys)
             {
-                var existing = await StoreRead.RunAsync(token => _store!.GetRevisionAsync(address, token),
-                    Options.LoadTimeout, address.ProviderKey, ct).ConfigureAwait(false);
+                var existing = await _cache!.Reads.RunAsync(token => _store!.GetRevisionAsync(address, token),
+                    PaymentStoreReadKind.Metadata, address.ProviderKey, ct).ConfigureAwait(false);
                 if (existing != null) throw MerchantErrors.Invalid(address.ProviderKey);
             }
             _validated = true;
@@ -158,8 +158,8 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
         var seen = new HashSet<string>(StringComparer.Ordinal);
         do
         {
-            var page = await StoreRead.RunAsync(token => directory.GetPageAsync(scope, cursor, Options.PageSize, token),
-                Options.LoadTimeout, null, ct).ConfigureAwait(false);
+            var page = await _cache!.Reads.RunAsync(token => directory.GetPageAsync(scope, cursor, Options.PageSize, token),
+                PaymentStoreReadKind.Directory, null, ct).ConfigureAwait(false);
             if (page == null || page.Items.Count > Options.PageSize ||
                 (snapshot != null && page.SnapshotId != snapshot) ||
                 (page.NextCursor != null && (page.Items.Count == 0 || !seen.Add(page.NextCursor))))

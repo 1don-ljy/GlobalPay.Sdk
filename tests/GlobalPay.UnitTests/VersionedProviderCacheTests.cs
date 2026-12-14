@@ -36,11 +36,13 @@ public sealed class VersionedProviderCacheTests
         internal MerchantState State = MerchantState.Active;
         internal Func<PaymentBinding, long, Task<PaymentConfiguration?>>? Load;
         internal bool Throw;
+        internal Task<PaymentRegistration?>? PendingRead;
         public PaymentProviderKey ChannelKey => Channel;
 
         public Task<PaymentRegistration?> GetRevisionAsync(PaymentAddress address, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref Reads);
+            if (PendingRead != null) return PendingRead;
             if (Throw) throw new Exception("sensitive store detail");
             var binding = Binding(address.TenantId, address.UseSandbox);
             return Task.FromResult<PaymentRegistration?>(new PaymentRegistration(binding, Revision, State, Descriptor(binding)));
@@ -65,6 +67,60 @@ public sealed class VersionedProviderCacheTests
             {
                 [Channel] = this
             }, options ?? new PaymentResolverOptions());
+    }
+
+    [Fact]
+    public async Task MetadataHasItsOwnBoundedQueueAndCancellationNeverCancelsOtherReaders()
+    {
+        var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var trace = new System.Collections.Concurrent.ConcurrentQueue<PaymentStoreReadTrace>();
+        var store = new Store { PendingRead = pending.Task };
+        var cache = store.Cache(new PaymentResolverOptions
+        {
+            MaxConcurrentMetadataReads = 2, MaxConcurrentLoads = 1,
+            OnStoreReadCompleted = row => { trace.Enqueue(row); throw new Exception("probe"); }
+        });
+        var binding = Binding();
+        var queries = Enumerable.Range(0, 16).Select(_ => cache.GetAsync(binding, true, default)).ToArray();
+        Assert.Equal(2, store.Reads);
+        using var cancel = new CancellationTokenSource();
+        var extra = cache.ReadAsync(binding.Address, cancel.Token);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extra);
+        Assert.Equal(2, store.Reads);
+        pending.SetResult(new PaymentRegistration(binding, 1, MerchantState.Active, Descriptor(binding)));
+        await Task.WhenAll(queries);
+        Assert.Equal(16, store.Reads);
+        Assert.Equal(1, store.Loads);
+        Assert.Single(trace, t => t.Kind == PaymentStoreReadKind.Configuration);
+        Assert.Single(trace, t => t.ErrorCode == "CANCELLED" && !t.Started);
+        Assert.Equal(16, trace.Count(t => t.Kind == PaymentStoreReadKind.Metadata && t.Started));
+        Assert.All(trace, t => Assert.InRange(t.QueueTime, TimeSpan.Zero, t.Elapsed));
+    }
+
+    [Fact]
+    public async Task AStoreIgnoringCancellationCannotExhaustConnectionsAfterTimeout()
+    {
+        var pending = new TaskCompletionSource<PaymentRegistration?>();
+        var store = new Store { PendingRead = pending.Task };
+        var trace = new System.Collections.Concurrent.ConcurrentQueue<PaymentStoreReadTrace>();
+        var cache = store.Cache(new PaymentResolverOptions
+        {
+            MaxConcurrentMetadataReads = 1, LoadTimeout = TimeSpan.FromMilliseconds(150),
+            OnStoreReadCompleted = trace.Enqueue
+        });
+        for (int i = 0; i < 2; i++)
+        {
+            var error = await Assert.ThrowsAsync<GlobalPayException>(() => cache.ReadAsync(Binding().Address, default));
+            Assert.Equal("MERCHANT_STORE_UNAVAILABLE", error.ProviderErrorCode);
+        }
+        Assert.Equal(1, store.Reads);
+        Assert.Equal(new[] { true, false }, trace.Select(t => t.Started));
+        Assert.All(trace, t => Assert.Equal("TIMEOUT", t.ErrorCode));
+        store.PendingRead = null;
+        pending.SetResult(null);
+        await cache.GetAsync(Binding(), true, default);
+        Assert.Equal(2, store.Reads);
     }
 
     [Fact]

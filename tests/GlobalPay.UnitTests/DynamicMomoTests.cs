@@ -42,8 +42,11 @@ public sealed class DynamicMomoTests
         Assert.Equal("a", choice.Request.ProviderRequestId);
         Assert.DoesNotContain(first, choice.ToString());
         Assert.Equal(0, store.Loads);
+        Assert.Equal(1, store.Reads);
         Set(2, "payWithATM", first);
         await gateway.CreatePaymentAsync(choice);
+        Assert.Equal(2, store.Reads);
+        Assert.Equal(1, store.Loads);
         Assert.Contains("\"requestType\":\"payWithCC\"", Assert.Single(handler.Requests).Body);
         Set(3, "payWithATM", "https://merchant.example/second");
         var changed = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(choice));

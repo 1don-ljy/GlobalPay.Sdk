@@ -31,7 +31,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     private readonly IPaymentHttpTransport _transport;
     private readonly IReadOnlyDictionary<PaymentProviderKey, IPaymentProviderFactory> _factories;
     private readonly PaymentResolverOptions _options;
-    private readonly SemaphoreSlim _loads;
+    internal StoreRead Reads { get; }
     private long _lastSweep;
 
     public VersionedProviderCache(IPaymentConfigurationStore store, IPaymentHttpTransport transport,
@@ -42,7 +42,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         _transport = transport;
         _factories = factories;
         _options = options;
-        _loads = new SemaphoreSlim(options.MaxConcurrentLoads);
+        Reads = new StoreRead(options);
     }
 
     public void Invalidate(PaymentAddress address, long minimumRevision)
@@ -118,8 +118,8 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                     metadata = Fresh(started, slot.ValidatedAt, _options.MetadataLifetime) ? slot.Registration : null;
 
                 bool cached = metadata != null;
-                metadata ??= await StoreRead.RunAsync(token => _store.GetRevisionAsync(address, token),
-                    _options.LoadTimeout, key, ct).ConfigureAwait(false);
+                metadata ??= await Reads.RunAsync(token => _store.GetRevisionAsync(address, token),
+                    PaymentStoreReadKind.Metadata, key, ct).ConfigureAwait(false);
                 if (metadata == null) throw MerchantErrors.NotFound(key);
                 var binding = metadata.Binding;
                 if (binding.Address != address || (expected != null && expected != binding))
@@ -182,30 +182,23 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         GlobalPayException? failure = null;
         try
         {
-            using var lifetime = new CancellationTokenSource(_options.LoadTimeout);
-            await _loads.WaitAsync(lifetime.Token).ConfigureAwait(false);
-            try
+            var snapshot = await Reads.RunAsync(
+                token => _store.LoadAsync(binding, registration.Revision, token), PaymentStoreReadKind.Configuration,
+                binding.ProviderKey, CancellationToken.None).ConfigureAwait(false);
+            if (snapshot != null)
             {
-                var snapshot = await StoreRead.RunAsync(
-                    token => _store.LoadAsync(binding, registration.Revision, token), _options.LoadTimeout,
-                    binding.ProviderKey, lifetime.Token).ConfigureAwait(false);
-                if (snapshot != null)
+                if (snapshot.Binding != binding || snapshot.Revision != registration.Revision)
+                    throw MerchantErrors.Mismatch(binding.ProviderKey);
+                try
                 {
-                    if (snapshot.Binding != binding || snapshot.Revision != registration.Revision)
-                        throw MerchantErrors.Mismatch(binding.ProviderKey);
-                    try
-                    {
-                        result = _factories[binding.ChannelKey].Create(snapshot, _transport);
-                        MerchantIdentity.Validate(binding, result, requireIdentity: true);
-                    }
-                    catch (Exception)
-                    {
-                        throw MerchantErrors.Invalid(binding.ProviderKey);
-                    }
-                    lifetime.Token.ThrowIfCancellationRequested();
+                    result = _factories[binding.ChannelKey].Create(snapshot, _transport);
+                    MerchantIdentity.Validate(binding, result, requireIdentity: true);
+                }
+                catch (Exception)
+                {
+                    throw MerchantErrors.Invalid(binding.ProviderKey);
                 }
             }
-            finally { _loads.Release(); }
         }
         catch (GlobalPayException ex) { failure = ex; }
         catch (Exception) { failure = MerchantErrors.Unavailable(binding.ProviderKey); }

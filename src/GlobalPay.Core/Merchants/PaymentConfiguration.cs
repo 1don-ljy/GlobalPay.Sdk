@@ -70,6 +70,12 @@ public interface IMerchantCacheInvalidator
     void Invalidate(PaymentAddress address, long minimumRevision);
 }
 
+public enum PaymentStoreReadKind { Metadata, Directory, Configuration }
+
+/// <summary>One caller-visible store read. Elapsed includes queue time. No credentials or payloads.</summary>
+public sealed record PaymentStoreReadTrace(PaymentStoreReadKind Kind, bool Started, TimeSpan QueueTime,
+    TimeSpan Elapsed, string? ErrorCode);
+
 public sealed record PaymentResolverOptions
 {
     /// <summary>Default zero rechecks metadata on every operation. A positive interval explicitly allows stale reads.</summary>
@@ -78,6 +84,9 @@ public sealed record PaymentResolverOptions
     public TimeSpan LoadTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public int MaxEntries { get; init; } = 1024;
     public int MaxConcurrentLoads { get; init; } = 16;
+    /// <summary>Shared by point reads and directory pages within this gateway, independent of full loads.</summary>
+    public int MaxConcurrentMetadataReads { get; init; } = 16;
+    public Action<PaymentStoreReadTrace>? OnStoreReadCompleted { get; init; }
     public int PageSize { get; init; } = 100;
     public int MaxCandidates { get; init; } = 1000;
     public int MaxConcurrentQueries { get; init; } = 4;
@@ -87,7 +96,7 @@ public sealed record PaymentResolverOptions
     {
         if (MetadataLifetime < TimeSpan.Zero || IdleLifetime <= TimeSpan.Zero ||
             LoadTimeout.TotalMilliseconds < 1 || LoadTimeout.TotalMilliseconds > int.MaxValue ||
-            MaxEntries < 1 || MaxConcurrentLoads < 1 || PageSize < 1 || MaxCandidates < 1 ||
+            MaxEntries < 1 || MaxConcurrentLoads < 1 || MaxConcurrentMetadataReads < 1 || PageSize < 1 || MaxCandidates < 1 ||
             MaxConcurrentQueries < 1 || MaxAggregatedMethods < 1)
             throw new ArgumentOutOfRangeException(nameof(PaymentResolverOptions));
     }
