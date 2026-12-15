@@ -21,6 +21,7 @@ try
         .ConfigurePrimaryHttpMessageHandler(() => new RecordedChannel());
     using var sp = services.BuildServiceProvider();
     await Exercise(sp.GetRequiredService<IPaymentGateway>());
+    await ExerciseCache(client);
     var standalone = new SmokeStore();
     var external = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
         .AddAirwallex().AddAirwallexWebhookManagement().AddMomo().AddZaloPay().UseConfigurationStore(standalone).Build();
@@ -35,7 +36,7 @@ try
         .ConfigurePrimaryHttpMessageHandler(() => new RecordedChannel());
     using var dynamicRoot = dynamicServices.BuildServiceProvider(validateScopes: true);
     await ExerciseExternal(dynamicRoot.GetRequiredService<IPaymentGateway>(), store);
-    Console.WriteLine("PASS standalone + DI, fixed + dynamic, three channels, rotation, capture and redirect recovery, payments, queries, refunds, signatures, configuration pages, subscriptions");
+    Console.WriteLine("PASS standalone + DI, cache diagnostics, prefilter, eviction, fixed + dynamic, three channels, rotation, capture and redirect recovery, payments, queries, refunds, signatures, configuration pages, subscriptions");
     return 0;
 }
 catch (Exception error)
@@ -67,6 +68,27 @@ static async Task RejectChange(IPaymentGateway gateway, PaymentSelection origina
         throw new InvalidOperationException("Modified payment terms were accepted.");
     }
     catch (GlobalPayException error) when (error.ProviderErrorCode == "PAYMENT_ROUTE_CHANGED") { }
+}
+
+static async Task ExerciseCache(HttpClient client)
+{
+    var store = new SmokeStore();
+    var traces = new List<PaymentCacheTrace>();
+    var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+        .AddAirwallex().AddMomo().AddZaloPay().UseConfigurationStore(store, new PaymentResolverOptions
+        {
+            MaxEntries = 1, MetadataLifetime = TimeSpan.FromMinutes(5), OnCacheResolved = traces.Add
+        }).Build();
+    var scope = new PaymentScope(PaymentScope.DefaultTenant, true, new[] { PaymentProviders.Momo, PaymentProviders.ZaloPay });
+    var report = await gateway.GetPaymentMethodsReportAsync(scope, new AvailablePaymentMethodsQuery { TransactionCurrency = Currency.USD });
+    Check(report.IsComplete && report.PrefilteredCount == 2 && report.Methods.Count == 0 && traces.Count == 0,
+        "static currency prefilter");
+    var row = await gateway.GetRegistrationAsync(scope, PaymentProviders.Momo);
+    await gateway.GetAvailablePaymentMethodsAsync(row.Binding);
+    await gateway.GetAvailablePaymentMethodsAsync(row.Binding);
+    Check(traces.Last().MetadataHit && traces.Last().ProviderHit && store.Loads == 1, "cache diagnostics");
+    await gateway.GetRegistrationAsync(scope, PaymentProviders.ZaloPay);
+    Check(traces.Last().CapacityEvictions == 1, "bounded eviction");
 }
 
 static async Task ExerciseExternal(IPaymentGateway gateway, SmokeStore store)
@@ -112,6 +134,8 @@ static async Task Exercise(IPaymentGateway gateway)
             PreferredMethod = key == PaymentProviders.ZaloPay ? PaymentMethodType.Card : PaymentMethodType.Any
         });
         Check(choice.Binding == binding && !string.IsNullOrEmpty(choice.Request.SelectionFingerprint), "prepared terms");
+        if (key == PaymentProviders.Airwallex || key == PaymentProviders.ZaloPay)
+            await RejectChange(gateway, choice, choice.Request with { CustomerId = "other" });
         if (key == PaymentProviders.ZaloPay)
         {
             Check(!string.IsNullOrEmpty(choice.Request.ProviderOrderId), "app_trans_id");
