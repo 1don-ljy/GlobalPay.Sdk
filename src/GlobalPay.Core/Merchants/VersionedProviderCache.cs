@@ -74,6 +74,10 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     private static bool Fresh(long now, long since, TimeSpan limit) =>
         limit > TimeSpan.Zero && since != 0 && now >= since && now - since < limit.TotalSeconds * Stopwatch.Frequency;
 
+    // A caller can release a slot after a sweep starts but before that sweep locks it.
+    internal static bool IdleAt(long sweepStarted, long lastUse, TimeSpan lifetime) =>
+        lastUse <= sweepStarted && !Fresh(sweepStarted, lastUse, lifetime);
+
     // A shared read can start before or after the caller reaches the cache.
     private bool ValidFor(Slot slot, long requestedAt) =>
         slot.ValidatedAt >= requestedAt || Fresh(requestedAt, slot.ValidatedAt, _options.MetadataLifetime);
@@ -108,7 +112,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                     var idle = _members[i];
                     lock (idle)
                     {
-                        if (idle.CanEvict && !Fresh(now, idle.LastUse, _options.IdleLifetime))
+                        if (idle.CanEvict && IdleAt(now, idle.LastUse, _options.IdleLifetime))
                         {
                             RemoveAt(i);
                             if (trace != null) trace.IdleEvictions++;

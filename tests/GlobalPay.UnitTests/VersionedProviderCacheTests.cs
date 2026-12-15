@@ -489,6 +489,16 @@ public sealed class VersionedProviderCacheTests
     }
 
     [Fact]
+    public void SweepCannotExpireASlotReleasedAfterTheSweepBegan()
+    {
+        long second = System.Diagnostics.Stopwatch.Frequency;
+        var limit = TimeSpan.FromSeconds(1);
+        Assert.True(VersionedProviderCache.IdleAt(2 * second, second, limit));
+        Assert.False(VersionedProviderCache.IdleAt(2 * second, second + 1, limit));
+        Assert.False(VersionedProviderCache.IdleAt(2 * second, 2 * second + 1, limit));
+    }
+
+    [Fact]
     public async Task FullIdleSweepRemovesAllOldMembersAndAllowsRefill()
     {
         var store = new Store();
