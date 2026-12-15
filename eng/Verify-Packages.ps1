@@ -151,6 +151,7 @@ Test-AssemblyReplacement "app-legacy" "app-v1"
 Build-Consumer "app-v2" "$work/v2" $v2
 Build-Consumer "app-current" $root $current
 Test-AssemblyReplacement "app-v2" "app-current"
+& "$PSScriptRoot/Verify-Readme.ps1" -PackageSource $feed -TestPackageVersion $current
 if ($OutputDirectory) {
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     foreach ($project in $projects) {

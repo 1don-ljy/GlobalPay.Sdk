@@ -22,7 +22,7 @@ jobs:
         run: dotnet build GlobalPay.sln -c Release
       - name: Test payments and host reconciliation
         run: dotnet test tests/GlobalPay.UnitTests/GlobalPay.UnitTests.csproj -c Release --logger trx --results-directory artifacts/results
-      - name: Compile README examples
+      - name: Compile README examples and run MoMo checkout across restarts
         run: ./eng/Verify-Readme.ps1
       - name: Pack once and verify 1.x migration and 2.x compatibility
         run: ./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk

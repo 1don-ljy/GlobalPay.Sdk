@@ -14,34 +14,48 @@
 | GlobalPay.Providers.Momo | MoMo v2 支付、退款和 IPN 验签 |
 | GlobalPay.Providers.ZaloPay | 建单、回调、退款预校验和结果核对 |
 
-按需引用渠道包，所有 GlobalPay 包使用同一版本。当前为 `2.1.0-preview` 系列。`./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` 会生成唯一版本并导出通过验证的五个包，每次使用新的空目录。下列中英文示例各自合并编译。
+按需引用渠道包，所有 GlobalPay 包使用同一版本。当前为 `2.1.0-preview` 系列。`./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` 会生成唯一版本并导出通过验证的五个包，每次使用新的空目录。CI 还会单独验证只安装 MoMo 包的中英文单商户示例。
 
 ## 单商户快速接入
 
-下面以一个 MoMo 沙箱商户为例。启动时构建一次网关，服务端提供密钥、IPN 地址和前端回跳地址。每次支付先按已授权的订单和尝试号查本地记录，传入 `existing`。新尝试才会下单，已有尝试直接查原单。
+只需直接引用 `GlobalPay.Providers.Momo`，NuGet 会自动引入 Core。先在仓库根目录运行[离线示例](samples/MomoQuickstart)。它使用 .NET 8 和模拟 HTTP，无需密钥，也不会连接支付平台。
+
+```powershell
+dotnet run --project samples/MomoQuickstart
+dotnet run --project samples/MomoQuickstart
+```
+
+首次运行先保存预留，再模拟建单，输出 `CREATE RequiresAction`。第二次启动读取同一份 `attempt.json`，只查原单，输出 `QUERY Succeeded`。后续运行仍只查单。记录在程序输出目录中，只演示单笔订单的核对，不能用于重发，也不能替代生产数据库事务。
+
+**接入自己的应用**时，将下面的代码和[按字段恢复原单](#按字段恢复原单)中的 `SavedPayment` 放入同一文件，或直接复制 [Checkout.cs](samples/MomoQuickstart/Checkout.cs)。启动时调用一次 `Examples.SingleMomo`，从服务端提供密钥、IPN 和回跳地址。示例使用默认商户键与沙箱环境。每次支付先按已授权的订单和尝试号查本地记录，再把结果作为 `existing` 传入 `CheckoutAsync`。
 
 ```csharp
 using System;
-using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using GlobalPay;
-using GlobalPay.DependencyInjection;
-using GlobalPay.Providers.Airwallex;
+using GlobalPay.Http;
 using GlobalPay.Providers.Momo;
-using GlobalPay.Providers.ZaloPay;
-using Microsoft.Extensions.DependencyInjection;
 
 public static partial class Examples
 {
+    private const bool Sandbox = true;
+    private static readonly PaymentProviderKey Key = PaymentProviders.Momo;
+    private static readonly PaymentScope Scope = new(PaymentScope.DefaultTenant, Sandbox, new[] { Key });
+
     // 启动时执行一次，后续复用网关。
-    public static IPaymentGateway SingleMomo(Func<string, string> secret, string ipn, string redirect) =>
-        new PaymentGatewayBuilder().AddMomo(new MomoOptions
+    public static IPaymentGateway SingleMomo(Func<string, string> secret, string ipn, string redirect,
+        IPaymentHttpTransport? transport = null)
+    {
+        var builder = new PaymentGatewayBuilder();
+        if (transport != null) builder.UseHttpTransport(transport);
+        return builder.AddMomo(new MomoOptions
         {
-            UseSandbox = true, PartnerCode = secret("partner-code"),
+            ProviderKey = Key, UseSandbox = Sandbox, PartnerCode = secret("partner-code"),
             AccessKey = secret("access-key"), SecretKey = secret("secret-key"),
             DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect
         }).Build();
+    }
 
     public static async Task<PaymentResult> CheckoutAsync(IPaymentGateway gateway,
         string order, string attempt, Money amount, SavedPayment? existing,
@@ -50,15 +64,14 @@ public static partial class Examples
     {
         if (existing != null)
         {
-            if (existing.Order != order || existing.Attempt != attempt ||
-                existing.Restore().ExpectedAmount != amount)
+            if (existing.Order != order || existing.Attempt != attempt || existing.OrderId != attempt ||
+                existing.Amount != amount.Amount || existing.CurrencyCode != amount.Currency.Code ||
+                existing.Digits != amount.Currency.DecimalDigits)
                 throw new InvalidOperationException("Attempt does not match this order.");
             return await RecoverAsync(gateway, existing, ct);
         }
 
-        var key = PaymentProviders.Momo;
-        var scope = new PaymentScope(PaymentScope.DefaultTenant, true, new[] { key });
-        var choice = await gateway.ResolveBindingAsync(scope, key, new CreatePaymentRequest
+        var choice = await gateway.ResolveBindingAsync(Scope, Key, new CreatePaymentRequest
         {
             MerchantOrderId = order, PaymentAttemptId = attempt, Amount = amount,
             ProviderOptions = new MomoPaymentOptions { AutoCapture = true }
@@ -86,9 +99,22 @@ public static partial class Examples
 
 ## 一次注册多个 Airwallex
 
+除 `SavedPayment` 外，后续示例共用第二个代码文件，请保留下方的 `using`。
+
 商户数少且随部署更新时，每个注册调用一次 `AddAirwallex(options)`。以下两个沙箱注册位于默认租户 `default`。从服务端的密钥存储读取两个商户各自的凭据。
 
 ```csharp
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using GlobalPay;
+using GlobalPay.DependencyInjection;
+using GlobalPay.Providers.Airwallex;
+using GlobalPay.Providers.Momo;
+using GlobalPay.Providers.ZaloPay;
+using Microsoft.Extensions.DependencyInjection;
+
 public static partial class Examples
 {
     public static void Fixed(IServiceCollection services, Func<string, string> secret)

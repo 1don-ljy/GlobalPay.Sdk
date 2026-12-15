@@ -14,34 +14,48 @@ Inject **`IPaymentGateway`** to use Airwallex, MoMo and ZaloPay. Register mercha
 | GlobalPay.Providers.Momo | MoMo v2 payments, refunds and IPN verification |
 | GlobalPay.Providers.ZaloPay | Orders, callbacks, refund validation and reconciliation |
 
-Reference the channels you use and keep every GlobalPay package at the same version. This branch builds `2.1.0-preview` packages. Run `./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` with a fresh output directory to export the five verified packages at one unique version. The snippets in each language compile together.
+Reference the channels you use and keep every GlobalPay package at the same version. This branch builds `2.1.0-preview` packages. Run `./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` with a fresh output directory to export the five verified packages at one unique version. CI also checks the single-merchant example with only the MoMo package installed.
 
 ## Start with one merchant
 
-This example uses a single MoMo sandbox merchant. Build the gateway once with server-side credentials, an IPN endpoint and a browser redirect URL. Look up `existing` by the authorized order and attempt before checkout. Only a new attempt can create a payment. An existing attempt queries the original order.
+Reference only `GlobalPay.Providers.Momo` directly. NuGet brings in Core. Run the [.NET 8 offline sample](samples/MomoQuickstart) from the repository root. It uses mock HTTP and needs no credentials or network access to a payment provider.
+
+```powershell
+dotnet run --project samples/MomoQuickstart
+dotnet run --project samples/MomoQuickstart
+```
+
+The first run saves a reservation before sending one simulated request and prints `CREATE RequiresAction`. A new process reads the same `attempt.json` and prints `QUERY Succeeded`. Later runs only query the original attempt. The file in the build output directory demonstrates reconciliation for one order. It cannot restore a submission or replace a production database transaction.
+
+**For your own application**, copy [Checkout.cs](samples/MomoQuickstart/Checkout.cs) or put the next snippet and [SavedPayment](#recover-an-order-from-stored-fields) in one file. Call `Examples.SingleMomo` once at startup with server-side credentials, an IPN endpoint and a browser redirect URL. This example uses the default key and sandbox. Look up the authorized order and attempt before each checkout and pass the row as `existing`.
 
 ```csharp
 using System;
-using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using GlobalPay;
-using GlobalPay.DependencyInjection;
-using GlobalPay.Providers.Airwallex;
+using GlobalPay.Http;
 using GlobalPay.Providers.Momo;
-using GlobalPay.Providers.ZaloPay;
-using Microsoft.Extensions.DependencyInjection;
 
 public static partial class Examples
 {
+    private const bool Sandbox = true;
+    private static readonly PaymentProviderKey Key = PaymentProviders.Momo;
+    private static readonly PaymentScope Scope = new(PaymentScope.DefaultTenant, Sandbox, new[] { Key });
+
     // Build once at startup and reuse the gateway.
-    public static IPaymentGateway SingleMomo(Func<string, string> secret, string ipn, string redirect) =>
-        new PaymentGatewayBuilder().AddMomo(new MomoOptions
+    public static IPaymentGateway SingleMomo(Func<string, string> secret, string ipn, string redirect,
+        IPaymentHttpTransport? transport = null)
+    {
+        var builder = new PaymentGatewayBuilder();
+        if (transport != null) builder.UseHttpTransport(transport);
+        return builder.AddMomo(new MomoOptions
         {
-            UseSandbox = true, PartnerCode = secret("partner-code"),
+            ProviderKey = Key, UseSandbox = Sandbox, PartnerCode = secret("partner-code"),
             AccessKey = secret("access-key"), SecretKey = secret("secret-key"),
             DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect
         }).Build();
+    }
 
     public static async Task<PaymentResult> CheckoutAsync(IPaymentGateway gateway,
         string order, string attempt, Money amount, SavedPayment? existing,
@@ -50,15 +64,14 @@ public static partial class Examples
     {
         if (existing != null)
         {
-            if (existing.Order != order || existing.Attempt != attempt ||
-                existing.Restore().ExpectedAmount != amount)
+            if (existing.Order != order || existing.Attempt != attempt || existing.OrderId != attempt ||
+                existing.Amount != amount.Amount || existing.CurrencyCode != amount.Currency.Code ||
+                existing.Digits != amount.Currency.DecimalDigits)
                 throw new InvalidOperationException("Attempt does not match this order.");
             return await RecoverAsync(gateway, existing, ct);
         }
 
-        var key = PaymentProviders.Momo;
-        var scope = new PaymentScope(PaymentScope.DefaultTenant, true, new[] { key });
-        var choice = await gateway.ResolveBindingAsync(scope, key, new CreatePaymentRequest
+        var choice = await gateway.ResolveBindingAsync(Scope, Key, new CreatePaymentRequest
         {
             MerchantOrderId = order, PaymentAttemptId = attempt, Amount = amount,
             ProviderOptions = new MomoPaymentOptions { AutoCapture = true }
@@ -86,9 +99,22 @@ For one merchant, skip the next two registration paths and continue with [reserv
 
 ## Register several Airwallex merchants at startup
 
+Place the remaining examples (except `SavedPayment`) in a second file with the imports below.
+
 For configurations that change with deployments, call `AddAirwallex(options)` once per registration. Both sandbox registrations below belong to the `default` tenant. Supply each merchant's credentials from a server-side secret store.
 
 ```csharp
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using GlobalPay;
+using GlobalPay.DependencyInjection;
+using GlobalPay.Providers.Airwallex;
+using GlobalPay.Providers.Momo;
+using GlobalPay.Providers.ZaloPay;
+using Microsoft.Extensions.DependencyInjection;
+
 public static partial class Examples
 {
     public static void Fixed(IServiceCollection services, Func<string, string> secret)
