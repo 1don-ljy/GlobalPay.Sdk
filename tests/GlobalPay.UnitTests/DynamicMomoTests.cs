@@ -66,6 +66,38 @@ public sealed class DynamicMomoTests
     }
 
     [Fact]
+    public async Task UnsealedRouteRequiresALegacyRegistrationEvenWhenFactorySuppliesRules()
+    {
+        var scope = GatewayScenarios.Sandbox;
+        var key = PaymentProviders.Momo;
+        var binding = new PaymentBinding(scope.Address(key), "reg", key, "p");
+        var store = new TestMerchantStore();
+        var options = new MomoOptions
+        {
+            PartnerCode = "p", AccessKey = "a", SecretKey = "s", DefaultIpnUrl = "https://merchant.test/ipn"
+        };
+        var descriptor = MomoPaymentProvider.Describe(options);
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            """{"orderId":"a","requestId":"a","amount":50000,"resultCode":0,"payUrl":"https://pay.example"}"""));
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddMomo().UseConfigurationStore(store).Build();
+        var order = new CreatePaymentRequest { MerchantOrderId = "o", PaymentAttemptId = "a", Amount = Money.Vnd(50000) };
+        store.Set(new PaymentRegistration(binding, 1, MerchantState.Active, descriptor with { Preparation = null }),
+            () => new MomoConfiguration(binding, 1, options));
+        var legacy = await gateway.ResolveBindingAsync(scope, new PaymentRouteCriteria { ProviderKey = key }, order);
+        await gateway.CreatePaymentAsync(binding, legacy.Request);
+        store.Set(new PaymentRegistration(binding, 2, MerchantState.Active, descriptor),
+            () => new MomoConfiguration(binding, 2, options));
+        var error = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(binding, legacy.Request));
+        Assert.Equal("PAYMENT_ROUTE_CHANGED", error.ProviderErrorCode);
+        Assert.Single(handler.Requests);
+        Assert.Equal(1, store.Loads);
+        await gateway.CreatePaymentAsync(binding, order);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
     public async Task SelectionPinsProductAndEndpointWhilePermittingKeyRotation()
     {
         var scope = GatewayScenarios.Sandbox;
