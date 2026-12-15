@@ -14,6 +14,7 @@ public sealed class HostLifecycleTests : IDisposable
     private readonly IPaymentGateway _gateway;
     private bool _timeout;
     private int _refundCode = -101;
+    private string _query = """{"return_code":3,"sub_return_code":-63}""";
     private DateTimeOffset _now = new(2026, 12, 12, 16, 59, 0, TimeSpan.Zero);
 
     public HostLifecycleTests()
@@ -21,7 +22,7 @@ public sealed class HostLifecycleTests : IDisposable
         _handler = new RecordedHttpMessageHandler((req, _, _) => RecordedHttpMessageHandler.JsonResponse(req.RequestUri!.AbsolutePath switch
         {
             "/v2/create" => """{"return_code":1,"order_url":"https://pay","zp_trans_token":"token"}""",
-            "/v2/query" => """{"return_code":3,"sub_return_code":-63}""",
+            "/v2/query" => _query,
             "/v2/refund" when _timeout => throw new TaskCanceledException(),
             "/v2/refund" => """{"return_code":1,"refund_id":100}""",
             "/v2/query_refund" when _refundCode == 1 => """{"return_code":1,"sub_return_code":1}""",
@@ -80,22 +81,111 @@ public sealed class HostLifecycleTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => new ZaloPayHost(_gateway, wrong, _path));
     }
 
+    [Theory]
+    [InlineData(-54, PaymentStatus.Expired)]
+    [InlineData(-332, PaymentStatus.Failed)]
+    public async Task LatePendingCannotReopenClosedAttemptsButConfirmedSuccessCanSettle(int code, PaymentStatus closed)
+    {
+        var host = Restart();
+        await host.CheckoutAsync("order", "attempt", Money.Vnd(50000));
+        _query = $$"""{"return_code":2,"sub_return_code":{{code}}}""";
+        Assert.Equal(closed, (await host.QueryAsync("attempt")).Status);
+        _query = """{"return_code":3,"sub_return_code":-63}""";
+        var stale = await Restart().QueryAsync("attempt");
+        Assert.Equal(closed, stale.Status);
+        Assert.Equal(closed.ToString(), Scalar("SELECT state FROM attempts"));
+        Assert.Null(stale.RawStatusCode);
+        Assert.Equal(3L, Scalar("SELECT count(*) FROM observations"));
+        _query = """{"return_code":1,"amount":50000,"zp_trans_id":777}""";
+        Assert.Equal(PaymentStatus.Succeeded, (await host.QueryAsync("attempt")).Status);
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM fulfillment_outbox"));
+    }
+
+    [Fact]
+    public async Task TwoSuccessfulAttemptsAreRecordedButOnlyOneIsFulfilled()
+    {
+        var host = await Paid();
+        await host.CheckoutAsync("order", "second", Money.Vnd(50000));
+        _query = """{"return_code":1,"amount":50000,"zp_trans_id":778}""";
+        await host.QueryAsync("second");
+        await Restart().QueryAsync("second");
+        Assert.Equal(2L, Scalar("SELECT count(*) FROM attempts WHERE state='Succeeded'"));
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM fulfillment_outbox"));
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM duplicate_payments"));
+        Assert.Equal("attempt/second", Scalar("SELECT first_attempt || '/' || extra_attempt FROM duplicate_payments"));
+    }
+
+    private sealed class DelayedCreate(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.RequestUri!.AbsolutePath == "/v2/create")
+            {
+                Started.TrySetResult();
+                await Release.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            }
+            return await base.SendAsync(request, token);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LateCreateReturnsCommittedStateAndNeverOffersAnotherPayment(bool callback)
+    {
+        var delay = new DelayedCreate(_handler);
+        using var client = new HttpClient(delay);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddZaloPay(o => { o.AppId = 42; o.Key1 = "k1"; o.Key2 = "k2"; o.UtcNow = () => _now; }).Build();
+        var first = new ZaloPayHost(gateway, Binding, _path);
+        var pending = first.CheckoutAsync("order", "attempt", Money.Vnd(50000));
+        await delay.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = Restart();
+        if (callback)
+        {
+            var evt = Signed((string)Scalar("SELECT channel_order FROM attempts"), 50000);
+            await second.HandleAsync(evt);
+            await second.HandleAsync(evt);
+        }
+        else
+        {
+            _query = """{"return_code":2,"sub_return_code":-54}""";
+            await second.QueryAsync("attempt");
+        }
+        delay.Release.SetResult();
+        var result = await pending;
+        Assert.Equal(callback ? PaymentStatus.Succeeded : PaymentStatus.Expired, result.Status);
+        Assert.Equal(result.Status.ToString(), Scalar("SELECT state FROM attempts"));
+        Assert.Equal(PaymentNextAction.None, result.NextAction);
+        Assert.Null(result.RawStatusCode);
+        Assert.Equal(callback ? "777" : null, result.Identifiers!.ProviderTransactionId);
+        Assert.Equal(callback ? "777" : "", result.ProviderTransactionId);
+        Assert.Equal(callback ? 1L : 0L, Scalar("SELECT count(*) FROM fulfillment_outbox"));
+        Assert.Equal(callback ? 1L : 0L, Scalar("SELECT count(*) FROM observations WHERE event='777'"));
+    }
+
+    private static WebhookRawContext Signed(string id, long amount)
+    {
+        var data = $$"""{"app_id":42,"app_trans_id":"{{id}}","amount":{{amount}},"zp_trans_id":777}""";
+        string mac = ZaloPayPaymentProvider.ComputeWebhookMac("k2", data);
+        string json = System.Text.Json.JsonSerializer.Serialize(data, TestStringContext.Default.String);
+        return WebhookRawContext.FromUtf8($$"""{"type":1,"data":{{json}},"mac":"{{mac}}"}""");
+    }
+
     private async Task<ZaloPayHost> Paid()
     {
         var host = Restart();
         var created = await host.CheckoutAsync("order", "attempt", Money.Vnd(50000));
-        WebhookRawContext Signed(long amount)
-        {
-            var data = $$"""{"app_id":42,"app_trans_id":"{{created.Identifiers!.ProviderOrderId}}","amount":{{amount}},"zp_trans_id":777}""";
-            string mac = ZaloPayPaymentProvider.ComputeWebhookMac("k2", data);
-            string json = System.Text.Json.JsonSerializer.Serialize(data, TestStringContext.Default.String);
-            return WebhookRawContext.FromUtf8($$"""{"type":1,"data":{{json}},"mac":"{{mac}}"}""");
-        }
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() => host.HandleAsync(Signed(1)));
-        await host.HandleAsync(Signed(50000));
-        await Restart().HandleAsync(Signed(50000));
-        await host.CheckoutAsync("order", "attempt", Money.Vnd(50000)); // stale query cannot roll back fulfillment
+        var id = created.Identifiers!.ProviderOrderId!;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.HandleAsync(Signed(id, 1)));
+        await host.HandleAsync(Signed(id, 50000));
+        await Restart().HandleAsync(Signed(id, 50000));
+        var stale = await host.CheckoutAsync("order", "attempt", Money.Vnd(50000));
+        Assert.Equal(PaymentStatus.Succeeded, stale.Status);
+        Assert.Equal("777", stale.Identifiers!.ProviderTransactionId);
         Assert.Equal(1L, Scalar("SELECT count(*) FROM fulfillment_outbox"));
         Assert.Equal("Succeeded", Scalar("SELECT state FROM attempts"));
         Assert.Equal(1L, Scalar("SELECT count(*) FROM observations WHERE event='777'"));

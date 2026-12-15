@@ -38,6 +38,9 @@ public sealed class ZaloPayHost
                 PRIMARY KEY(scope,refund), UNIQUE(scope,request));
             CREATE TABLE IF NOT EXISTS observations(
                 scope TEXT, event TEXT, reference TEXT, code TEXT, subcode TEXT, PRIMARY KEY(scope,event));
+            CREATE TABLE IF NOT EXISTS duplicate_payments(
+                scope TEXT, merchant TEXT, first_attempt TEXT, extra_attempt TEXT,
+                PRIMARY KEY(scope,extra_attempt));
             CREATE TABLE IF NOT EXISTS fulfillment_outbox(
                 scope TEXT, merchant TEXT, attempt TEXT, PRIMARY KEY(scope,merchant));
             """);
@@ -102,9 +105,7 @@ public sealed class ZaloPayHost
         }
         if (exists) return await QueryAsync(attempt);
         var result = await _gateway.CreatePaymentAsync(choice);
-        RecordPayment(id, null, result.Status, result.Amount, result.Identifiers?.ProviderTransactionId,
-            result.RawStatusCode, result.RawSubStatusCode);
-        return result;
+        return RecordResult(id, result);
     }
 
     public async Task<PaymentResult> QueryAsync(string attempt)
@@ -125,9 +126,7 @@ public sealed class ZaloPayHost
                 ProviderTransactionId = row[3] as string, PaymentMethodCode = row[4] as string
             }
         });
-        RecordPayment((string)row[1], null, result.Status, result.Amount, result.Identifiers?.ProviderTransactionId,
-            result.RawStatusCode, result.RawSubStatusCode);
-        return result;
+        return RecordResult((string)row[1], result);
     }
 
     public async Task<WebhookEvent> HandleAsync(WebhookRawContext input)
@@ -140,14 +139,35 @@ public sealed class ZaloPayHost
         return evt;
     }
 
-    private void RecordPayment(string id, string? eventId, PaymentStatus state, Money amount, string? settlement, string? code, string? sub)
+    private PaymentResult RecordResult(string id, PaymentResult result)
+    {
+        var saved = RecordPayment(id, null, result.Status, result.Amount, result.Identifiers?.ProviderTransactionId,
+            result.RawStatusCode, result.RawSubStatusCode);
+        if (saved.State == result.Status) return result;
+
+        // A callback or newer query won the race. Do not offer a second checkout or
+        // expose the token and raw status of a stale response as the settled result.
+        return result with
+        {
+            Status = saved.State, Amount = saved.Amount, NextAction = PaymentNextAction.None,
+            RawStatusCode = null, RawSubStatusCode = null, StatusMessage = null, ExtraData = null,
+            ProviderTransactionId = saved.Settlement ?? string.Empty,
+            Identifiers = result.Identifiers is { } ids ? ids with { ProviderTransactionId = saved.Settlement } : null
+        };
+    }
+
+    private (PaymentStatus State, Money Amount, string? Settlement) RecordPayment(
+        string id, string? eventId, PaymentStatus state, Money amount, string? settlement, string? code, string? sub)
     {
         using var db = Open();
         var row = db.Required("""
             SELECT attempt,merchant,amount,state,settlement FROM attempts
             WHERE scope=$scope AND channel_order=$p0 AND currency='VND'
             """, id);
-        if ((state == PaymentStatus.Succeeded && (string.IsNullOrWhiteSpace(settlement) || amount != Money.Vnd((long)row[2]))) ||
+        var current = Enum.Parse<PaymentStatus>((string)row[3]);
+        var reserved = Money.Vnd((long)row[2]);
+        var priorSettlement = row[4] as string;
+        if ((state == PaymentStatus.Succeeded && (string.IsNullOrWhiteSpace(settlement) || amount != reserved)) ||
             (settlement != null && row[4] is string original && settlement != original))
             throw new InvalidOperationException("Unexpected amount or transaction. Review before fulfillment.");
         if (eventId != null)
@@ -156,18 +176,33 @@ public sealed class ZaloPayHost
             if (prior != null)
             {
                 if ((string)prior[0] != id) throw new InvalidOperationException("Event already belongs to another order.");
-                return;
+                return (current, reserved, priorSettlement);
             }
         }
         db.Log(eventId, id, code, sub);
-        if ((string)row[3] != "Succeeded")
+        // ZaloPay success is evidenced by a verified callback or a matching query.
+        // Keep weaker observations for reconciliation without reopening a closed attempt.
+        bool closed = current is PaymentStatus.Expired or PaymentStatus.Failed or PaymentStatus.Cancelled;
+        if (current == PaymentStatus.Succeeded || (closed && state != PaymentStatus.Succeeded))
         {
-            db.Execute("UPDATE attempts SET state=$p1,settlement=$p2 WHERE scope=$scope AND channel_order=$p0",
-                id, state.ToString(), settlement);
-            if (state == PaymentStatus.Succeeded)
-                db.Execute("INSERT OR IGNORE INTO fulfillment_outbox VALUES($scope,$p0,$p1)", row[1], row[0]);
+            db.Commit();
+            return (current, reserved, priorSettlement);
+        }
+
+        db.Execute("UPDATE attempts SET state=$p1,settlement=COALESCE($p2,settlement) WHERE scope=$scope AND channel_order=$p0",
+            id, state.ToString(), settlement);
+        if (state == PaymentStatus.Succeeded)
+        {
+            db.Execute("INSERT OR IGNORE INTO fulfillment_outbox VALUES($scope,$p0,$p1)", row[1], row[0]);
+            // A second paid attempt requires review, never a second fulfillment.
+            db.Execute("""
+                INSERT OR IGNORE INTO duplicate_payments(scope,merchant,first_attempt,extra_attempt)
+                SELECT scope,merchant,attempt,$p1 FROM fulfillment_outbox
+                WHERE scope=$scope AND merchant=$p0 AND attempt<>$p1
+                """, row[1], row[0]);
         }
         db.Commit();
+        return (state, reserved, settlement ?? priorSettlement);
     }
 
     public async Task<RefundStatus> RefundAsync(string attempt, string refund, Money value)
