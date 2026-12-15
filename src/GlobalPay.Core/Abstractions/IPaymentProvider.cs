@@ -41,6 +41,10 @@ public sealed record PaymentProviderDescriptor
         get => _supportedCountries;
         init => _supportedCountries = Array.AsReadOnly(value.ToArray());
     }
+    /// <summary>Opt in only when SupportedCurrencies is an exhaustive channel limit across
+    /// products and configuration revisions. Dynamic or incomplete catalogs must leave this false.</summary>
+    public bool HasFixedPaymentCurrencies { get; init; }
+
     private IReadOnlyCollection<Currency> _supportedCurrencies = Array.Empty<Currency>();
     public IReadOnlyCollection<Currency> SupportedCurrencies
     {

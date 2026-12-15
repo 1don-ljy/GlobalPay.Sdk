@@ -7,6 +7,7 @@ public sealed partial class PaymentGateway
     public async Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(PaymentBinding binding,
         AvailablePaymentMethodsQuery? query = null, CancellationToken cancellationToken = default)
     {
+        ValidateQuery(query);
         var source = await RequireAsync<IPaymentMethodQueryProvider>(binding, true, cancellationToken).ConfigureAwait(false);
         return await ReadMethodsAsync(source, binding, query, cancellationToken).ConfigureAwait(false);
     }
@@ -18,6 +19,23 @@ public sealed partial class PaymentGateway
     public Task<PaymentMethodReport> GetPaymentMethodsReportAsync(PaymentScope scope,
         AvailablePaymentMethodsQuery? query = null, CancellationToken cancellationToken = default) =>
         AggregateAsync(scope, query, true, cancellationToken);
+
+    private static void ValidateQuery(AvailablePaymentMethodsQuery? query)
+    {
+        if (query?.Amount is not { } amount) return;
+        amount.EnsurePositive();
+        if (query.TransactionCurrency.HasValue && query.TransactionCurrency != amount.Currency)
+            throw new ArgumentException("Payment method currency conflicts with the amount.", nameof(query));
+    }
+
+    private static bool MaySupport(PaymentRegistration registration, AvailablePaymentMethodsQuery query)
+    {
+        if (query.UseSandbox is { } sandbox && sandbox != registration.Binding.Address.UseSandbox) return false;
+        var descriptor = registration.Descriptor;
+        var currency = query.TransactionCurrency ?? query.Amount?.Currency;
+        return !currency.HasValue || !descriptor.HasFixedPaymentCurrencies || descriptor.SupportedCurrencies.Count == 0 ||
+            descriptor.SupportedCurrencies.Contains(currency.Value);
+    }
 
     private static async Task<IReadOnlyList<AvailablePaymentMethod>> ReadMethodsAsync(
         IPaymentMethodQueryProvider source, PaymentBinding binding, AvailablePaymentMethodsQuery? query, CancellationToken ct)
@@ -32,7 +50,12 @@ public sealed partial class PaymentGateway
     private async Task<PaymentMethodReport> AggregateAsync(PaymentScope scope,
         AvailablePaymentMethodsQuery? query, bool partial, CancellationToken ct)
     {
+        ValidateQuery(query);
+        // Validate the full authorized snapshot (including revocations and page limits) first.
+        // Never answer a positive match from a directory descriptor.
         var registrations = await _resolver.ListAsync(scope, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (query != null) registrations = registrations.Where(r => MaySupport(r, query)).ToArray();
         var results = new List<AvailablePaymentMethod>();
         var errors = new Dictionary<PaymentBinding, GlobalPayException>();
         // The strict operation preserves fail-fast semantics. Partial batches maintain directory order.

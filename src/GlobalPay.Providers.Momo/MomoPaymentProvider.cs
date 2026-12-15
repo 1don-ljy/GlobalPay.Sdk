@@ -42,6 +42,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             DisplayName = "MoMo E-Wallet (Vietnam)",
             Priority = options.Priority,
             SupportedCountries = new[] { "VN" },
+            HasFixedPaymentCurrencies = true,
             SupportedCurrencies = new[] { Currency.VND },
             Methods = BuildMethods(options),
             SupportedWalletBrands = new[] { "momo" }
