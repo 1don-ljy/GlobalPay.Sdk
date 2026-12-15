@@ -63,6 +63,33 @@ public sealed class DynamicZaloPayTests
     }
 
     [Fact]
+    public async Task ExplicitAppTimeCannotBackdateANewOrderOrPreventHistoricalQueries()
+    {
+        var now = new DateTimeOffset(2026, 12, 12, 16, 59, 0, TimeSpan.Zero);
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            """{"return_code":1,"amount":50000,"zp_trans_id":222}"""));
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddZaloPay(new ZaloPayOptions { AppId = 42, Key1 = "x", Key2 = "y", UtcNow = () => now }).Build();
+        var order = new CreatePaymentRequest
+        {
+            MerchantOrderId = "o", PaymentAttemptId = "id", Amount = Money.Vnd(50000),
+            ProviderOptions = new ZaloPayPaymentOptions { ExplicitAppTimeMs = now.ToUnixTimeMilliseconds() }
+        };
+        var selected = await gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.ZaloPay, order);
+        now = now.AddMinutes(1);
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.CreatePaymentAsync(selected));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.ZaloPay, order));
+        Assert.Empty(handler.Requests);
+        await gateway.QueryPaymentAsync(selected.Binding, new QueryPaymentRequest
+        {
+            MerchantOrderId = "o", ProviderOrderId = selected.Request.ProviderOrderId, ExpectedAmount = order.Amount
+        });
+        Assert.Contains("app_trans_id=261212_id", Assert.Single(handler.Requests).Body);
+    }
+
+    [Fact]
     public async Task APreparedOrderCrossingMidnightCannotAcquireANewChannelId()
     {
         var now = new DateTimeOffset(2026, 12, 12, 16, 59, 0, TimeSpan.Zero);

@@ -69,7 +69,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         var requestId = request.ResolveRequestId();
         if (request.Binding != null && string.IsNullOrWhiteSpace(request.ProviderOrderId))
             throw new ArgumentException("Reserve app_trans_id before gateway submission.", nameof(request));
-        long appTime = zpOptions?.ExplicitAppTimeMs ?? _options.UtcNow().ToUnixTimeMilliseconds();
+        long appTime = ResolveCreateTime(_options.UtcNow(), zpOptions?.ExplicitAppTimeMs);
         long amount = request.Amount.ToMinorUnits();
         string appTransId = request.ProviderOrderId ?? FormatAppTransId(requestId ?? request.MerchantOrderId, appTime);
         ValidateOrderId(appTransId, appTime);
@@ -174,6 +174,15 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         string id = FormatAppTransId(paymentAttemptId, time);
         ValidateOrderId(id, time);
         return id;
+    }
+
+    private static long ResolveCreateTime(DateTimeOffset now, long? supplied)
+    {
+        var current = now.ToUnixTimeMilliseconds();
+        if (supplied.HasValue && VietnamDate(supplied.Value) != VietnamDate(current))
+            throw new ArgumentException("Explicit app_time must fall on the current Vietnam date.",
+                nameof(ZaloPayPaymentOptions.ExplicitAppTimeMs));
+        return supplied ?? current;
     }
 
     private static void ValidateOrderId(string id, long time)

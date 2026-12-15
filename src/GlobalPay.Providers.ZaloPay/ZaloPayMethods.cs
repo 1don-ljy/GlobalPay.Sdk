@@ -68,7 +68,7 @@ public sealed partial class ZaloPayPaymentProvider
             if (request.ProviderOptions is not (null or ZaloPayPaymentOptions))
                 throw new ArgumentException("Expected ZaloPay options.");
             var options = request.ProviderOptions as ZaloPayPaymentOptions;
-            long time = options?.ExplicitAppTimeMs ?? _clock().ToUnixTimeMilliseconds();
+            long time = ResolveCreateTime(_clock(), options?.ExplicitAppTimeMs);
             var id = request.ProviderOrderId ?? FormatAppTransId(request.PaymentAttemptId ?? request.ResolveRequestId()
                 ?? throw new ArgumentException("Reserve a stable payment attempt ID."), time);
             ValidateOrderId(id, time);
