@@ -553,9 +553,13 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         if (string.IsNullOrWhiteSpace(response.Id) || response.MerchantOrderId != order || string.IsNullOrWhiteSpace(response.Status) ||
             (expected.HasValue && amount != expected.Value))
             throw new PaymentProtocolException("Airwallex payment does not match the order.", ProviderKey);
+        var status = MapPaymentStatus(response.Status);
         PaymentNextAction nextAction;
-
-        if (response.NextAction is not null && (!string.IsNullOrWhiteSpace(response.NextAction.Url) ||
+        if (status is PaymentStatus.Succeeded or PaymentStatus.Cancelled or PaymentStatus.Failed)
+        {
+            nextAction = PaymentNextAction.None;
+        }
+        else if (response.NextAction is not null && (!string.IsNullOrWhiteSpace(response.NextAction.Url) ||
             !string.IsNullOrWhiteSpace(response.NextAction.QrCode)))
         {
             nextAction = new PaymentNextAction
@@ -582,7 +586,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             Identifiers = identifiers,
             ProviderTransactionId = response.Id,
             Status = response.Status == "REQUIRES_PAYMENT_METHOD" && nextAction.ActionType != NextActionType.None
-                ? PaymentStatus.RequiresAction : MapPaymentStatus(response.Status),
+                ? PaymentStatus.RequiresAction : status,
             Amount = amount,
             NextAction = identifiers.PaymentMethodCode == null || nextAction.ActionType == NextActionType.None
                 ? nextAction : nextAction with { PaymentMethodCode = identifiers.PaymentMethodCode },
