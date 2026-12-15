@@ -76,7 +76,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         string appUser = string.IsNullOrWhiteSpace(request.CustomerId) ? _options.DefaultAppUser : request.CustomerId!;
         string itemsJson = string.IsNullOrWhiteSpace(zpOptions?.ItemsJson) ? "[]" : zpOptions!.ItemsJson!;
 
-        var (bankCode, embedDataJson, methodCode) = SelectMethod(request, zpOptions, Descriptor,
+        var (bankCode, embedDataJson, methodCode, _) = SelectMethod(request, zpOptions, Descriptor,
             _options.DefaultBankCode, _options.EnableLegacyCardBankCodes);
         string callbackUrl = !string.IsNullOrWhiteSpace(request.NotifyUrl)
             ? request.NotifyUrl!

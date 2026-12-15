@@ -39,6 +39,12 @@ public abstract class PaymentPreparation
     /// <summary>Resolve provider defaults and IDs without any I/O. Never substitute another binding.</summary>
     public abstract CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request);
 
+    /// <summary>
+    /// Additional non-secret terms for a prepared request. Use the same effective values as
+    /// dispatch. Null preserves the original encoding for channels without additional terms.
+    /// </summary>
+    protected internal virtual string? GetChannelTerms(CreatePaymentRequest request) => null;
+
     /// <summary>Only consulted for a named merchant and product after the scope and currency checks.</summary>
     public virtual bool SupportsExplicitProduct(PaymentRouteCriteria criteria) => false;
 }
@@ -57,7 +63,9 @@ internal static class SelectedPayment
             if (value != null) writer.Write(value);
         }
 
-        writer.Write(1); // encoding version
+        var channelTerms = rules?.GetChannelTerms(request);
+        const byte channelVersion = 2;
+        writer.Write(channelTerms == null ? 1 : (int)channelVersion);
         Field(binding.Address.TenantId);
         writer.Write(binding.Address.UseSandbox);
         Field(binding.ProviderKey.Value);
@@ -81,9 +89,18 @@ internal static class SelectedPayment
         writer.Write(rules != null);
         Field(rules?.NotificationVersion);
         if (string.IsNullOrWhiteSpace(request.ReturnUrl)) Field(rules?.ReturnVersion);
+        if (channelTerms != null) Field(channelTerms);
         writer.Flush();
         using var hash = SHA256.Create();
-        return Convert.ToBase64String(hash.ComputeHash(bytes.ToArray()));
+        var digest = hash.ComputeHash(bytes.ToArray());
+        if (channelTerms == null) return Convert.ToBase64String(digest);
+
+        // v1 has 32 bytes. A version byte + the full digest still occupies 44 Base64
+        // characters. Never retry a mismatch with v1, which cannot attest to these terms.
+        var versioned = new byte[1 + digest.Length];
+        versioned[0] = channelVersion;
+        digest.CopyTo(versioned, 1);
+        return Convert.ToBase64String(versioned);
     }
 }
 

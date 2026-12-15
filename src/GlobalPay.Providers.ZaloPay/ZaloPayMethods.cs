@@ -53,6 +53,11 @@ public sealed partial class ZaloPayPaymentProvider
             RequiresExternalCallback = true;
         }
 
+        // The effective redirect is promoted into ReturnUrl and covered by the common
+        // fingerprint. The product alone cannot distinguish legacy ATM/CC from gateway mode.
+        protected override string GetChannelTerms(CreatePaymentRequest request) =>
+            EffectiveBank((request.ProviderOptions as ZaloPayPaymentOptions)?.BankCode, request.PaymentMethodCode);
+
         public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request)
         {
             if (request.ProviderOptions is not (null or ZaloPayPaymentOptions))
@@ -62,14 +67,20 @@ public sealed partial class ZaloPayPaymentProvider
             var id = request.ProviderOrderId ?? FormatAppTransId(request.PaymentAttemptId ?? request.ResolveRequestId()
                 ?? throw new ArgumentException("Reserve a stable payment attempt ID."), time);
             ValidateOrderId(id, time);
-            var (bank, _, code) = SelectMethod(request, options, descriptor, _defaultBank, _legacyCards);
+            var (bank, _, code, redirect) = SelectMethod(request, options, descriptor, _defaultBank, _legacyCards);
             if (bank is "CC" or "ATM")
                 options = (options ?? new ZaloPayPaymentOptions()) with { BankCode = bank };
-            return request with { PaymentMethodCode = code, ProviderOrderId = id, ProviderOptions = options };
+            return request with
+            {
+                PaymentMethodCode = code, ProviderOrderId = id, ProviderOptions = options, ReturnUrl = redirect
+            };
         }
     }
 
-    private static (string Bank, string Json, string Code) SelectMethod(CreatePaymentRequest request,
+    private static string EffectiveBank(string? bank, string? method) =>
+        bank ?? (method == "zalopayapp" ? "zalopayapp" : "");
+
+    private static (string Bank, string Json, string Code, string? Redirect) SelectMethod(CreatePaymentRequest request,
         ZaloPayPaymentOptions? options, PaymentProviderDescriptor descriptor, string defaultBank, bool legacyCards)
     {
         // Preserve the merchant's extension fields. Build and sign the exact JSON sent on the wire.
@@ -107,21 +118,30 @@ public sealed partial class ZaloPayPaymentProvider
                 supplied != null || m.MethodCode == "gateway") &&
             (supplied == null || (m.MethodCode != "zalopayapp" && supplied.SequenceEqual(Preferences(m.MethodCode)))) &&
             m.SupportsAmount(request.Amount)) ?? throw new ArgumentException("Conflicting, disabled or out-of-range ZaloPay method.");
-        bank ??= method.MethodCode == "zalopayapp" ? "zalopayapp" : "";
+        bank = EffectiveBank(bank, method.MethodCode);
         if (bank.Length > 0 && supplied != null)
             throw new ArgumentException("Cannot combine an explicit bank code with gateway method preferences.");
+
+        string? redirect = request.ReturnUrl;
+        bool embedded = root.TryGetProperty("redirecturl", out var url);
+        if (embedded)
+        {
+            string? value = url.ValueKind == JsonValueKind.String ? url.GetString() : null;
+            // Prepared requests already carry the effective URL, including an originally
+            // embedded URL. An extension added during recovery must not override it.
+            if (request.SelectionFingerprint != null && (value == null || value != redirect))
+                throw new GlobalPayException("The reserved redirect URL has changed.", descriptor.ProviderKey, "PAYMENT_ROUTE_CHANGED");
+            if (string.IsNullOrWhiteSpace(value) || (!string.IsNullOrWhiteSpace(redirect) && redirect != value))
+                throw new ArgumentException("Invalid or conflicting redirect URLs.");
+            redirect = value;
+        }
 
         using var bytes = new MemoryStream();
         using (var writer = new Utf8JsonWriter(bytes))
         {
             writer.WriteStartObject();
             foreach (var property in root.EnumerateObject()) property.WriteTo(writer);
-            if (!string.IsNullOrWhiteSpace(request.ReturnUrl))
-            {
-                if (!root.TryGetProperty("redirecturl", out var url)) writer.WriteString("redirecturl", request.ReturnUrl);
-                else if (url.ValueKind != JsonValueKind.String || url.GetString() != request.ReturnUrl)
-                    throw new ArgumentException("Conflicting redirect URLs.");
-            }
+            if (!embedded && !string.IsNullOrWhiteSpace(redirect)) writer.WriteString("redirecturl", redirect);
             if (bank.Length == 0 && supplied == null)
             {
                 writer.WriteStartArray("preferred_payment_method");
@@ -130,6 +150,6 @@ public sealed partial class ZaloPayPaymentProvider
             }
             writer.WriteEndObject();
         }
-        return (bank, Encoding.UTF8.GetString(bytes.ToArray()), method.MethodCode);
+        return (bank, Encoding.UTF8.GetString(bytes.ToArray()), method.MethodCode, redirect);
     }
 }

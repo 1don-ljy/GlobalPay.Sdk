@@ -62,7 +62,7 @@ public sealed class DynamicMomoTests
         var request = new CreatePaymentRequest
         {
             MerchantOrderId = "business", PaymentAttemptId = "a", Amount = Money.Vnd(50000),
-            PreferredMethod = PaymentMethodType.Card
+            PreferredMethod = PaymentMethodType.Card, ProviderOptions = new MomoPaymentOptions { AutoCapture = false }
         };
         var choice = await gateway.ResolveBindingAsync(scope, b.ProviderKey, request);
         Assert.Equal("payWithCC", choice.Request.PaymentMethodCode);
@@ -76,6 +76,7 @@ public sealed class DynamicMomoTests
         Assert.Equal(2, store.Reads);
         Assert.Equal(1, store.Loads);
         Assert.Contains("\"requestType\":\"payWithCC\"", Assert.Single(handler.Requests).Body);
+        Assert.Contains("\"autoCapture\":false", handler.Requests[0].Body);
         Set(3, "payWithATM", "https://merchant.example/second");
         var changed = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(choice));
         Assert.Equal("PAYMENT_ROUTE_CHANGED", changed.ProviderErrorCode);

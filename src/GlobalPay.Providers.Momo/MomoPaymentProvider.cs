@@ -76,7 +76,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             ? request.NotifyUrl!
             : _options.DefaultIpnUrl;
         string requestType = SelectRequestType(request, momoExt, Descriptor, _options.DefaultRequestType);
-        string extraData = momoExt?.ExtraData ?? string.Empty;
+        string extraData = momoExt.ExtraData ?? string.Empty;
         string orderInfo = string.IsNullOrWhiteSpace(request.Description)
             ? $"Payment for order {request.MerchantOrderId}"
             : request.Description;
@@ -107,7 +107,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             RequestType = requestType,
             ExtraData = extraData,
             Lang = _options.Language,
-            AutoCapture = momoExt?.AutoCapture ?? true,
+            AutoCapture = momoExt.AutoCapture,
             Signature = signature
         };
 
@@ -248,7 +248,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         }
 
         string requestId = request.ProviderRefundRequestId ?? request.IdempotencyKey ?? request.MerchantRefundId;
-        var requested = GetOptions(request.ProviderOptions)?.RequestType;
+        var requested = GetOptions(request.ProviderOptions).RequestType;
         if (requested != null && request.Payment?.PaymentMethodCode is { } saved && saved != requested)
             throw new ArgumentException("Refund product differs from the original payment.");
         var product = request.Payment?.PaymentMethodCode ?? requested ?? _options.DefaultRequestType;
@@ -325,8 +325,10 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             throw new PaymentProtocolException("MoMo returned a different partner, order or request ID.", ProviderKey);
     }
 
-    private static MomoPaymentOptions? GetOptions(IProviderPaymentOptions? options) =>
-        options == null ? null : options as MomoPaymentOptions ?? throw new ArgumentException("Expected MoMo options.");
+    private static readonly MomoPaymentOptions DefaultPaymentOptions = new();
+
+    private static MomoPaymentOptions GetOptions(IProviderPaymentOptions? options) =>
+        options == null ? DefaultPaymentOptions : options as MomoPaymentOptions ?? throw new ArgumentException("Expected MoMo options.");
 
     private sealed class Checkout : PaymentPreparation
     {
@@ -337,14 +339,18 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             RequiresExternalCallback = true;
         }
 
+        protected override string GetChannelTerms(CreatePaymentRequest request) =>
+            GetOptions(request.ProviderOptions).AutoCapture ? "auto" : "manual";
+
         public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request)
         {
-            string product = SelectRequestType(request, GetOptions(request.ProviderOptions), descriptor, _defaultProduct);
+            var options = GetOptions(request.ProviderOptions);
+            string product = SelectRequestType(request, options, descriptor, _defaultProduct);
             string order = request.ProviderOrderId ?? request.PaymentAttemptId ?? request.MerchantOrderId;
             if (string.IsNullOrWhiteSpace(order)) throw new ArgumentException("MoMo orderId is required.");
             return request with
             {
-                PaymentMethodCode = product, ProviderOrderId = order,
+                PaymentMethodCode = product, ProviderOrderId = order, ProviderOptions = options,
                 ProviderRequestId = request.ResolveRequestId() ?? order
             };
         }

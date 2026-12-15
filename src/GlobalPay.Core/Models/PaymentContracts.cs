@@ -19,7 +19,10 @@ public sealed record CreatePaymentRequest
     /// <summary>Set during selection. Persist with the attempt to prevent rebinding at submission.</summary>
     public PaymentBinding? Binding { get; init; }
     public PaymentRouteCriteria? SelectedRoute { get; init; }
-    /// <summary>Save with the selected request. Checks for changes to IDs, product, amount and endpoints.</summary>
+    /// <summary>
+    /// Persist this opaque value with the prepared request, including channel-specific terms.
+    /// A changed or outdated fingerprint requires reconciliation, never a retry without the fingerprint.
+    /// </summary>
     public string? SelectionFingerprint { get; init; }
 
     /// <summary>Optional provider-native selection from AvailablePaymentMethod.MethodCode.</summary>
