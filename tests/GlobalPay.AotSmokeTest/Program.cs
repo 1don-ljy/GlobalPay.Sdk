@@ -35,7 +35,7 @@ try
         .ConfigurePrimaryHttpMessageHandler(() => new RecordedChannel());
     using var dynamicRoot = dynamicServices.BuildServiceProvider(validateScopes: true);
     await ExerciseExternal(dynamicRoot.GetRequiredService<IPaymentGateway>(), store);
-    Console.WriteLine("PASS standalone + DI, fixed + dynamic, three channels, rotation, payments, queries, refunds, signatures, configuration pages, subscriptions");
+    Console.WriteLine("PASS standalone + DI, fixed + dynamic, three channels, rotation, capture and redirect recovery, payments, queries, refunds, signatures, configuration pages, subscriptions");
     return 0;
 }
 catch (Exception error)
@@ -57,6 +57,16 @@ static void Configure(IPaymentRegistrationBuilder builder) => builder
 static void Check(bool pass, string step)
 {
     if (!pass) throw new InvalidOperationException($"Smoke assertion failed at {step}");
+}
+
+static async Task RejectChange(IPaymentGateway gateway, PaymentSelection original, CreatePaymentRequest modified)
+{
+    try
+    {
+        await gateway.CreatePaymentAsync(original with { Request = modified });
+        throw new InvalidOperationException("Modified payment terms were accepted.");
+    }
+    catch (GlobalPayException error) when (error.ProviderErrorCode == "PAYMENT_ROUTE_CHANGED") { }
 }
 
 static async Task ExerciseExternal(IPaymentGateway gateway, SmokeStore store)
@@ -93,11 +103,27 @@ static async Task Exercise(IPaymentGateway gateway)
         var choice = await gateway.ResolveBindingAsync(scope, key, new CreatePaymentRequest
         {
             MerchantOrderId = "order", PaymentAttemptId = "order", Amount = value,
-            ReturnUrl = "https://merchant.example/return",
+            ReturnUrl = key == PaymentProviders.ZaloPay ? null : "https://merchant.example/return",
+            ProviderOptions = key == PaymentProviders.Momo
+                ? new MomoPaymentOptions { AutoCapture = false }
+                : key == PaymentProviders.ZaloPay
+                    ? new ZaloPayPaymentOptions { EmbedDataJson = """{"redirecturl":"https://merchant.example/return"}""" }
+                    : null,
             PreferredMethod = key == PaymentProviders.ZaloPay ? PaymentMethodType.Card : PaymentMethodType.Any
         });
         Check(choice.Binding == binding && !string.IsNullOrEmpty(choice.Request.SelectionFingerprint), "prepared terms");
-        if (key == PaymentProviders.ZaloPay) Check(!string.IsNullOrEmpty(choice.Request.ProviderOrderId), "app_trans_id");
+        if (key == PaymentProviders.ZaloPay)
+        {
+            Check(!string.IsNullOrEmpty(choice.Request.ProviderOrderId), "app_trans_id");
+            Check(choice.Request.ReturnUrl == "https://merchant.example/return", "prepared redirect");
+            await RejectChange(gateway, choice, choice.Request with
+            {
+                ProviderOptions = new ZaloPayPaymentOptions { EmbedDataJson = """{"redirecturl":"https://other.example/"}""" }
+            });
+            choice = choice with { Request = choice.Request with { ProviderOptions = null } };
+        }
+        if (key == PaymentProviders.Momo)
+            await RejectChange(gateway, choice, choice.Request with { ProviderOptions = null });
         var order = await gateway.CreatePaymentAsync(choice);
         Check(order.Identifiers?.Binding == binding, "bound identifiers");
         Check(order.Status == PaymentStatus.RequiresAction && order.NextAction.ActionType != NextActionType.None, "action");
@@ -209,10 +235,11 @@ internal sealed class RecordedChannel : HttpMessageHandler
             "/api/v1/pa/payment_intents/create" => """{"id":"pi","merchant_order_id":"order","status":"REQUIRES_PAYMENT_METHOD","client_secret":"sdk","currency":"USD","amount":50}""",
             "/api/v1/pa/payment_intents/pi" => """{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50}""",
             "/api/v1/pa/refunds/create" => """{"id":"rf","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}""",
-            "/v2/gateway/api/create" => """{"resultCode":0,"orderId":"order","requestId":"order","amount":50000,"payUrl":"https://pay"}""",
+            "/v2/gateway/api/create" when body.Contains("\"autoCapture\":false") => """{"resultCode":0,"orderId":"order","requestId":"order","amount":50000,"payUrl":"https://pay"}""",
             "/v2/gateway/api/query" => """{"resultCode":0,"orderId":"order","transId":77,"amount":50000}""",
             "/v2/gateway/api/refund" => """{"resultCode":0,"orderId":"r","requestId":"r","transId":88,"amount":50000}""",
-            "/v2/create" when body.Contains("international_card") => """{"return_code":1,"order_url":"https://pay","zp_trans_token":"token"}""",
+            "/v2/create" when body.Contains("international_card") &&
+                Uri.UnescapeDataString(body).Contains("\"redirecturl\":\"https://merchant.example/return\"") => """{"return_code":1,"order_url":"https://pay","zp_trans_token":"token"}""",
             "/v2/query" => """{"return_code":1,"zp_trans_id":777,"amount":50000}""",
             "/v2/refund" => """{"return_code":1,"refund_id":888}""",
             "/v2/query_refund" => """{"return_code":1}""",

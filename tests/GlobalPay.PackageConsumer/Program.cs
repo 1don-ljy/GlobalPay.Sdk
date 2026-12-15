@@ -82,10 +82,16 @@ public static class Program
         var choice = await gateway.ResolveBindingAsync(scope, PaymentProviders.Momo, new CreatePaymentRequest
         {
             MerchantOrderId = "order", PaymentAttemptId = "attempt", Amount = Money.Vnd(50000),
-            ReturnUrl = "https://merchant.example/return"
+            ReturnUrl = "https://merchant.example/return", ProviderOptions = new MomoPaymentOptions { AutoCapture = false }
         });
         if (string.IsNullOrEmpty(choice.Request.SelectionFingerprint) || choice.Request.ProviderOrderId != "attempt")
             throw new InvalidOperationException("Incomplete payment reservation");
+        try
+        {
+            await gateway.CreatePaymentAsync(choice with { Request = choice.Request with { ProviderOptions = null } });
+            throw new InvalidOperationException("Missing manual capture condition was accepted.");
+        }
+        catch (GlobalPayException ex) when (ex.ProviderErrorCode == "PAYMENT_ROUTE_CHANGED") { }
         var order = await gateway.CreatePaymentAsync(choice);
         if (order.Identifiers?.Binding != choice.Binding || order.Identifiers.ProviderOrderId != "attempt" ||
             order.Status != PaymentStatus.RequiresAction || order.ToString().Contains("private_token"))
@@ -94,8 +100,11 @@ public static class Program
 
     private sealed class RecordedResponses : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            if (request.RequestUri!.AbsolutePath == "/v2/gateway/api/create" &&
+                !(await request.Content!.ReadAsStringAsync()).Contains("\"autoCapture\":false"))
+                throw new InvalidOperationException("Unexpected MoMo capture mode");
             var json = request.RequestUri!.AbsolutePath switch
             {
                 "/v2/gateway/api/create" => """
@@ -108,7 +117,7 @@ public static class Program
                     """,
                 _ => throw new InvalidOperationException("Unexpected channel request")
             };
-            return Task.FromResult(new HttpResponseMessage { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+            return new HttpResponseMessage { Content = new StringContent(json, Encoding.UTF8, "application/json") };
         }
     }
 
