@@ -75,7 +75,11 @@ public sealed partial class PaymentGateway
         }
         for (int i = 0; i < registrations.Count; i += batch)
         {
-            var rows = await Task.WhenAll(registrations.Skip(i).Take(batch).Select(r => Read(r.Binding))).ConfigureAwait(false);
+            // Index the validated snapshot once. Older targets enumerate every skipped prefix again.
+            int count = Math.Min(batch, registrations.Count - i);
+            var tasks = new Task<(IReadOnlyList<AvailablePaymentMethod> Methods, GlobalPayException? Error)>[count];
+            for (int j = 0; j < count; j++) tasks[j] = Read(registrations[i + j].Binding);
+            var rows = await Task.WhenAll(tasks).ConfigureAwait(false);
             for (int j = 0; j < rows.Length; j++)
             {
                 var row = rows[j];

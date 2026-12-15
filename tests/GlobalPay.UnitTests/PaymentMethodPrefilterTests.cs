@@ -65,6 +65,25 @@ public sealed class PaymentMethodPrefilterTests
     }
 
     [Fact]
+    public async Task PartialFinalBatchRetainsDirectoryOrderAndFailureIdentity()
+    {
+        var store = new TestMerchantStore();
+        var rows = Enumerable.Range(1, 7).Select(i => Add(store, "s" + i, broken: i == 4 || i == 7)).ToArray();
+        var gateway = new PaymentGatewayBuilder().AddMomo().UseConfigurationStore(store, new PaymentResolverOptions
+        {
+            PageSize = 2, MaxConcurrentQueries = 3
+        }).Build();
+        var report = await gateway.GetPaymentMethodsReportAsync(Scope, new AvailablePaymentMethodsQuery { Amount = Money.Vnd(50000) });
+        Assert.Equal(2, report.BindingFailures.Count);
+        Assert.True(report.BindingFailures.ContainsKey(rows[3].Binding));
+        Assert.True(report.BindingFailures.ContainsKey(rows[6].Binding));
+        Assert.Equal(new[] { "s1", "s2", "s3", "s5", "s6" }, report.Methods.Select(m => m.ProviderKey.Value).Distinct());
+        store.Reads = 0;
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.GetAllAvailablePaymentMethodsAsync(Scope));
+        Assert.Equal(4, store.Reads);
+    }
+
+    [Fact]
     public async Task ConflictingCurrencyIsRejectedUniformlyBeforeStoreAccess()
     {
         var store = new TestMerchantStore();
