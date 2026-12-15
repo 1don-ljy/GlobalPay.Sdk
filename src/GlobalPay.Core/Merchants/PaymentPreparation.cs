@@ -45,6 +45,9 @@ public abstract class PaymentPreparation
     /// </summary>
     protected internal virtual string? GetChannelTerms(CreatePaymentRequest request) => null;
 
+    /// <summary>Effective customer or signed correlation data. Null preserves the earlier fingerprint.</summary>
+    protected internal virtual string? GetCorrelationTerm(CreatePaymentRequest request) => null;
+
     /// <summary>Only consulted for a named merchant and product after the scope and currency checks.</summary>
     public virtual bool SupportsExplicitProduct(PaymentRouteCriteria criteria) => false;
 }
@@ -64,8 +67,9 @@ internal static class SelectedPayment
         }
 
         var channelTerms = rules?.GetChannelTerms(request);
-        const byte channelVersion = 2;
-        writer.Write(channelTerms == null ? 1 : (int)channelVersion);
+        var correlation = rules?.GetCorrelationTerm(request);
+        byte version = correlation != null ? (byte)3 : channelTerms != null ? (byte)2 : (byte)1;
+        writer.Write((int)version);
         Field(binding.Address.TenantId);
         writer.Write(binding.Address.UseSandbox);
         Field(binding.ProviderKey.Value);
@@ -90,15 +94,16 @@ internal static class SelectedPayment
         Field(rules?.NotificationVersion);
         if (string.IsNullOrWhiteSpace(request.ReturnUrl)) Field(rules?.ReturnVersion);
         if (channelTerms != null) Field(channelTerms);
+        if (correlation != null) Field(correlation);
         writer.Flush();
         using var hash = SHA256.Create();
         var digest = hash.ComputeHash(bytes.ToArray());
-        if (channelTerms == null) return Convert.ToBase64String(digest);
+        if (version == 1) return Convert.ToBase64String(digest);
 
         // v1 has 32 bytes. A version byte + the full digest still occupies 44 Base64
         // characters. Never retry a mismatch with v1, which cannot attest to these terms.
         var versioned = new byte[1 + digest.Length];
-        versioned[0] = channelVersion;
+        versioned[0] = version;
         digest.CopyTo(versioned, 1);
         return Convert.ToBase64String(versioned);
     }

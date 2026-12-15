@@ -125,6 +125,73 @@ public sealed class ReservedChannelTermsTests
         Assert.Equal("https://a.example/", data.RootElement.GetProperty("redirecturl").GetString());
     }
 
+    [Fact]
+    public async Task AirwallexReservesCustomerAndCopiesCallerMetadata()
+    {
+        var handler = new RecordedHttpMessageHandler((http, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            http.RequestUri!.AbsolutePath.EndsWith("/login", StringComparison.Ordinal)
+                ? """{"token":"test","expires_at":"2099-01-01T00:00:00Z"}"""
+                : """{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":10}"""));
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddAirwallex(new AirwallexOptions { ClientId = "test", ApiKey = "test" }).Build();
+        var labels = new Dictionary<string, string> { ["label"] = "old" };
+        var choice = await gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Airwallex,
+            Order with { Amount = Money.Usd(10), CustomerId = "customer", Metadata = labels });
+        Assert.Equal(3, Convert.FromBase64String(choice.Request.SelectionFingerprint!)[0]);
+        await Reject(gateway, choice, choice.Request with { CustomerId = null });
+        await Reject(gateway, choice, choice.Request with { CustomerId = "other" });
+        Assert.Empty(handler.Requests);
+        labels["label"] = "new";
+        await gateway.CreatePaymentAsync(choice);
+        using var body = JsonDocument.Parse(handler.Requests.Last().Body);
+        Assert.Equal("old", body.RootElement.GetProperty("metadata").GetProperty("label").GetString());
+    }
+
+    [Fact]
+    public async Task ZaloPayReservesEffectiveUserAcrossRestartsAndAllowsKeyRotation()
+    {
+        var handler = ZaloHandler();
+        using var client = new HttpClient(handler);
+        IPaymentGateway Build(string user, string key) => new PaymentGatewayBuilder()
+            .UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddZaloPay(new ZaloPayOptions { AppId = 42, Key1 = key, Key2 = "k2", DefaultAppUser = user }).Build();
+        var gateway = Build("original", "v1");
+        var selected = await gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.ZaloPay, Order);
+        Assert.Equal(3, Convert.FromBase64String(selected.Request.SelectionFingerprint!)[0]);
+        var other = Build("changed", "v2");
+        await Reject(other, selected, selected.Request);
+        await Reject(gateway, selected, selected.Request with { CustomerId = "other" });
+        Assert.Empty(handler.Requests);
+        await Build("original", "v2").CreatePaymentAsync(selected);
+        await other.CreatePaymentAsync(selected with { Request = selected.Request with { CustomerId = "original" } });
+        Assert.All(handler.Requests, row => Assert.Contains("app_user=original", row.Body));
+    }
+
+    [Fact]
+    public async Task SignedMoMoExtraDataAndBothReservationMarkersAreCheckedOnDirectSubmission()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddMomo(new MomoOptions { PartnerCode = "p", AccessKey = "a", SecretKey = "s",
+                DefaultIpnUrl = "https://shop.test/ipn", DefaultRedirectUrl = "https://shop.test/return" }).Build();
+        var options = new MomoPaymentOptions { ExtraData = "original", AutoCapture = false };
+        var choice = await gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Momo,
+            Order with { ProviderOptions = options });
+        foreach (var changed in new[]
+        {
+            choice.Request with { ProviderOptions = options with { ExtraData = "other" } },
+            choice.Request with { ProviderOptions = null, SelectionFingerprint = null },
+            choice.Request with { SelectedRoute = null }
+        })
+        {
+            var error = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(choice.Binding, changed));
+            Assert.Equal("PAYMENT_ROUTE_CHANGED", error.ProviderErrorCode);
+        }
+        Assert.Empty(handler.Requests);
+    }
+
     private static RecordedHttpMessageHandler ZaloHandler() => new((_, _, _) =>
         RecordedHttpMessageHandler.JsonResponse("""{"return_code":1,"order_url":"https://pay.example"}"""));
 

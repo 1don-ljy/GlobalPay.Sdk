@@ -74,6 +74,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         string appTransId = request.ProviderOrderId ?? FormatAppTransId(requestId ?? request.MerchantOrderId, appTime);
         ValidateOrderId(appTransId, appTime);
         string appUser = string.IsNullOrWhiteSpace(request.CustomerId) ? _options.DefaultAppUser : request.CustomerId!;
+        if (string.IsNullOrWhiteSpace(appUser)) throw new ArgumentException("ZaloPay requires app_user.");
         string itemsJson = string.IsNullOrWhiteSpace(zpOptions?.ItemsJson) ? "[]" : zpOptions!.ItemsJson!;
 
         var (bankCode, embedDataJson, methodCode, _) = SelectMethod(request, zpOptions, Descriptor,

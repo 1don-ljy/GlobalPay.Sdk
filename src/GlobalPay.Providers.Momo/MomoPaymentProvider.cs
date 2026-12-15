@@ -345,6 +345,9 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         protected override string GetChannelTerms(CreatePaymentRequest request) =>
             GetOptions(request.ProviderOptions).AutoCapture ? "auto" : "manual";
 
+        protected override string? GetCorrelationTerm(CreatePaymentRequest request) =>
+            GetOptions(request.ProviderOptions).ExtraData is { Length: > 0 } value ? value : null;
+
         public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request)
         {
             var options = GetOptions(request.ProviderOptions);

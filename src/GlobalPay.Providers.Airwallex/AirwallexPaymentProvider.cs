@@ -416,6 +416,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         private readonly bool _dynamic;
         public Checkout(bool dynamicMethods) => _dynamic = dynamicMethods;
 
+        protected override string? GetCorrelationTerm(CreatePaymentRequest request) => request.CustomerId;
+
         public override bool SupportsExplicitProduct(PaymentRouteCriteria criteria) =>
             _dynamic && !string.IsNullOrWhiteSpace(criteria.PaymentMethodCode) &&
             (criteria.PaymentMethod == PaymentMethodType.Any ||
@@ -424,6 +426,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request) =>
             request with
             {
+                Metadata = CopyMetadata(request.Metadata) is { } metadata
+                    ? new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(metadata) : null,
                 ProviderRequestId = request.ResolveRequestId() ?? throw new ArgumentException("Reserve a stable Airwallex request ID."),
                 PaymentMethodCode = ResolveCheckoutMethod(request, descriptor, _dynamic)
             };

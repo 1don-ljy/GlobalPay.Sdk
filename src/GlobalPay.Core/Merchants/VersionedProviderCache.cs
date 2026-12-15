@@ -157,9 +157,10 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         return result.Registration;
     }
 
-    internal async Task<IPaymentProvider> GetAsync(PaymentBinding binding, bool activeOnly, CancellationToken ct)
+    internal async Task<IPaymentProvider> GetAsync(PaymentBinding binding, bool activeOnly, CancellationToken ct,
+        bool requireLegacyDescriptor = false)
     {
-        var result = await ResolveAsync(binding.Address, binding, activeOnly, ct).ConfigureAwait(false);
+        var result = await ResolveAsync(binding.Address, binding, activeOnly, ct, requireLegacyDescriptor).ConfigureAwait(false);
         return result.Provider!;
     }
 
@@ -231,7 +232,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     }
 
     private async Task<(PaymentRegistration Registration, IPaymentProvider? Provider)> ResolveAsync(
-        PaymentAddress address, PaymentBinding? expected, bool activeOnly, CancellationToken ct)
+        PaymentAddress address, PaymentBinding? expected, bool activeOnly, CancellationToken ct, bool requireLegacyDescriptor = false)
     {
         ct.ThrowIfCancellationRequested();
         var key = address.ProviderKey;
@@ -267,6 +268,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                     if (metadata.State == MerchantState.Revoked || (activeOnly && metadata.State != MerchantState.Active))
                         throw MerchantErrors.Disabled(key);
                     if (!_factories.ContainsKey(binding.ChannelKey)) throw MerchantErrors.Invalid(key);
+                    if (requireLegacyDescriptor) PaymentProviderResolver.RequireLegacyDescriptor(metadata);
                     if (expected == null || slot.Provider != null) return (metadata, slot.Provider);
 
                     owner = slot.Loading == null;
