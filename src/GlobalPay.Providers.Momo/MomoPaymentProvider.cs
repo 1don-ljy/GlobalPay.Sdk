@@ -76,6 +76,8 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             ? request.NotifyUrl!
             : _options.DefaultIpnUrl;
         string requestType = SelectRequestType(request, momoExt, Descriptor, _options.DefaultRequestType);
+        if (_options.RequireCheckoutUrls && (string.IsNullOrWhiteSpace(ipnUrl) || string.IsNullOrWhiteSpace(redirectUrl)))
+            throw new ArgumentException("MoMo checkout requires both IPN and redirect URLs.", nameof(request));
         string extraData = momoExt.ExtraData ?? string.Empty;
         string orderInfo = string.IsNullOrWhiteSpace(request.Description)
             ? $"Payment for order {request.MerchantOrderId}"
@@ -336,9 +338,13 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
     private sealed class Checkout : PaymentPreparation
     {
         private readonly string _defaultProduct;
+        private readonly bool _needsIpn;
+        private readonly bool _needsRedirect;
         public Checkout(MomoOptions options) : base(options.DefaultIpnUrl, options.DefaultRedirectUrl)
         {
             _defaultProduct = options.DefaultRequestType;
+            _needsIpn = options.RequireCheckoutUrls && string.IsNullOrWhiteSpace(options.DefaultIpnUrl);
+            _needsRedirect = options.RequireCheckoutUrls && string.IsNullOrWhiteSpace(options.DefaultRedirectUrl);
             RequiresExternalCallback = true;
         }
 
@@ -350,6 +356,9 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
 
         public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request)
         {
+            if ((_needsIpn && string.IsNullOrWhiteSpace(request.NotifyUrl)) ||
+                (_needsRedirect && string.IsNullOrWhiteSpace(request.ReturnUrl)))
+                throw new ArgumentException("MoMo checkout requires both IPN and redirect URLs.", nameof(request));
             var options = GetOptions(request.ProviderOptions);
             string product = SelectRequestType(request, options, descriptor, _defaultProduct);
             string order = request.ProviderOrderId ?? request.PaymentAttemptId ?? request.MerchantOrderId;

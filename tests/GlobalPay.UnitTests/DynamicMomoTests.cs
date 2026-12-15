@@ -35,6 +35,36 @@ public sealed class DynamicMomoTests
         Assert.Equal(0, store.Loads);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StrictCheckoutUsesBothDefaultsAndOrderOverridesBeforeDispatch(bool defaultIpn)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            """{"orderId":"a","requestId":"a","amount":50000,"resultCode":0,"payUrl":"https://pay.example"}"""));
+        using var client = new HttpClient(handler);
+        const string ipn = "https://shop.test/ipn", redirect = "https://shop.test/return";
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddMomo(new MomoOptions
+            {
+                PartnerCode = "p", AccessKey = "a", SecretKey = "s", RequireCheckoutUrls = true,
+                DefaultIpnUrl = defaultIpn ? ipn : "", DefaultRedirectUrl = defaultIpn ? "" : redirect
+            }).Build();
+        var order = new CreatePaymentRequest { MerchantOrderId = "o", PaymentAttemptId = "a", Amount = Money.Vnd(50000) };
+        var key = PaymentProviders.Momo;
+        var scope = GatewayScenarios.Sandbox;
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.ResolveBindingAsync(scope, key, order));
+        var binding = await gateway.BindingAsync(key);
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.CreatePaymentAsync(binding, order));
+        Assert.Empty(handler.Requests);
+        var choice = await gateway.ResolveBindingAsync(scope, key,
+            defaultIpn ? order with { ReturnUrl = redirect } : order with { NotifyUrl = ipn });
+        await gateway.CreatePaymentAsync(choice);
+        using var body = JsonDocument.Parse(Assert.Single(handler.Requests).Body);
+        Assert.Equal(ipn, body.RootElement.GetProperty("ipnUrl").GetString());
+        Assert.Equal(redirect, body.RootElement.GetProperty("redirectUrl").GetString());
+    }
+
     [Fact]
     public async Task SelectionPinsProductAndEndpointWhilePermittingKeyRotation()
     {
