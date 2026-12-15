@@ -9,6 +9,8 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
 {
     private sealed class Slot
     {
+        public Slot(PaymentAddress address) => Address = address;
+        public readonly PaymentAddress Address;
         public bool Retired;
         public int Users;
         public long LastUse;
@@ -31,6 +33,8 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     }
 
     private readonly object _maintenance = new();
+    private readonly List<Slot> _members = new();
+    private readonly Random _random = new();
     private int _count;
     private volatile bool _evicting;
     private readonly ConcurrentDictionary<PaymentAddress, Slot> _slots = new();
@@ -99,13 +103,14 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
             if (!Fresh(now, _lastSweep, _options.IdleLifetime))
             {
                 Volatile.Write(ref _lastSweep, now);
-                foreach (var pair in _slots)
+                for (int i = _count - 1; i >= 0; i--)
                 {
-                    lock (pair.Value)
+                    var idle = _members[i];
+                    lock (idle)
                     {
-                        if (pair.Value.CanEvict && !Fresh(now, pair.Value.LastUse, _options.IdleLifetime))
+                        if (idle.CanEvict && !Fresh(now, idle.LastUse, _options.IdleLifetime))
                         {
-                            Remove(pair.Key, pair.Value);
+                            RemoveAt(i);
                             if (trace != null) trace.IdleEvictions++;
                         }
                     }
@@ -122,43 +127,78 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                 }
                 if (trace != null) trace.CapacityEvictions++;
             }
-            var slot = new Slot { Users = 1 };
+            var slot = new Slot(address) { Users = 1 };
+            _members.Add(slot);
             _slots[address] = slot;
             _count++;
             return slot;
         }
     }
 
-    private void Remove(PaymentAddress address, Slot slot)
+    // Only _maintenance mutates this dense index. Swap removal keeps sampling O(1) without
+    // adding a global recency list or requiring the hot path to take a second lock.
+    private void RemoveAt(int index)
     {
+        var slot = _members[index];
         slot.Retired = true;
-        _slots.TryRemove(address, out _);
+        _slots.TryRemove(slot.Address, out _);
         _count--;
+        _members[index] = _members[_count];
+        _members.RemoveAt(_count);
     }
 
-    // _maintenance serializes admissions. While choosing a victim, hits that would
-    // pin it must wait outside the slot lock. Already pinned calls can still finish.
     private bool TryEvict()
     {
+        // Sample one address per region. Exact LRU also evicts the next request on every
+        // miss of a cyclic capacity+1 scan. Sampling avoids that deterministic pattern.
+        const int sampleSize = 8;
+        int samples = Math.Min(_count, sampleSize);
+        long oldest = long.MaxValue;
+        int victim = -1;
+        for (int i = 0; i < samples; i++)
+        {
+            int index = _count <= sampleSize ? i :
+                _random.Next((int)((long)i * _count / samples), (int)((long)(i + 1) * _count / samples));
+            var candidate = _members[index];
+            if (Volatile.Read(ref candidate.LastUse) >= oldest) continue;
+            lock (candidate)
+            {
+                if (!candidate.CanEvict || candidate.LastUse >= oldest) continue;
+                oldest = candidate.LastUse;
+                victim = index;
+            }
+        }
+
+        // Hits can still pin or refresh a sampled slot. Recheck before retiring it.
+        if (victim >= 0)
+        {
+            var slot = _members[victim];
+            lock (slot)
+            {
+                if (slot.CanEvict && slot.LastUse == oldest)
+                {
+                    RemoveAt(victim);
+                    return true;
+                }
+            }
+        }
+
+        // A busy sample is not evidence of saturation. Only on this slow path temporarily
+        // defer new pins, checking every slot before rejecting admission.
         _evicting = true;
         try
         {
-            long oldest = long.MaxValue;
-            PaymentAddress? victim = null;
-            foreach (var pair in _slots)
+            for (int i = 0; i < _count; i++)
             {
-                if (Volatile.Read(ref pair.Value.LastUse) >= oldest) continue;
-                lock (pair.Value)
+                var slot = _members[i];
+                lock (slot)
                 {
-                    if (!pair.Value.CanEvict || pair.Value.LastUse >= oldest) continue;
-                    victim = pair.Key;
-                    oldest = pair.Value.LastUse;
+                    if (!slot.CanEvict) continue;
+                    RemoveAt(i);
+                    return true;
                 }
             }
-            if (victim == null) return false;
-            var slot = _slots[victim];
-            lock (slot) Remove(victim, slot);
-            return true;
+            return false;
         }
         finally { _evicting = false; }
     }

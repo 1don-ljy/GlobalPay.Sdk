@@ -453,6 +453,63 @@ public sealed class VersionedProviderCacheTests
     }
 
     [Fact]
+    public async Task BusySamplesCannotHideTheOnlyFreeSlotOrRetireInFlightProviders()
+    {
+        const int capacity = 32;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store
+        {
+            Load = async (b, version) =>
+            {
+                if (b.Address.TenantId.StartsWith("pin", StringComparison.Ordinal))
+                    await release.Task;
+                return new Config(b, version);
+            }
+        };
+        var cache = store.Cache(new PaymentResolverOptions
+        {
+            MaxEntries = capacity, MetadataLifetime = TimeSpan.FromMinutes(5), MaxConcurrentLoads = capacity
+        });
+        var pinned = Enumerable.Range(1, capacity - 1).Select(i => Binding("pin" + i)).ToArray();
+        var pending = pinned.Select(b => cache.GetAsync(b, true, default)).ToArray();
+        try
+        {
+            for (int i = 0; i < 100; i++)
+            {
+                var address = Binding("rolling" + i);
+                var provider = await cache.GetAsync(address, true, default);
+                Assert.Equal(address, Assert.IsType<Provider>(provider).Original);
+            }
+        }
+        finally { release.SetResult(); }
+        var completed = await Task.WhenAll(pending);
+        for (int i = 0; i < pinned.Length; i++)
+            Assert.Same(completed[i], await cache.GetAsync(pinned[i], true, default));
+        Assert.Equal(capacity - 1 + 100, store.Creates);
+    }
+
+    [Fact]
+    public async Task FullIdleSweepRemovesAllOldMembersAndAllowsRefill()
+    {
+        var store = new Store();
+        var traces = new List<PaymentCacheTrace>();
+        var cache = store.Cache(new PaymentResolverOptions
+        {
+            MaxEntries = 16, MetadataLifetime = TimeSpan.FromMinutes(5), IdleLifetime = TimeSpan.FromMilliseconds(200),
+            OnCacheResolved = traces.Add
+        });
+        var members = Enumerable.Range(0, 16).Select(i => Binding("idle" + i)).ToArray();
+        foreach (var b in members) await cache.GetAsync(b, true, default);
+        await Task.Delay(300);
+        await cache.GetAsync(members[0], true, default);
+        Assert.Equal(16, traces.Last().IdleEvictions);
+        Assert.Equal(1, traces.Last().Entries);
+        foreach (var b in members) await cache.GetAsync(b, true, default);
+        Assert.Equal(16, traces.Last().Entries);
+        Assert.Equal(32, store.Creates);
+    }
+
+    [Fact]
     public async Task DiagnosticsReportCoalescingAndSeparateSaturationFromStoreFailure()
     {
         var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);
