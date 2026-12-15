@@ -37,6 +37,31 @@ public sealed class ContractTests
     }
 
     [Fact]
+    public void FormattingReservationsAndRequestsDoesNotExpandPersonalOrSignedFields()
+    {
+        const string marker = "private";
+        var binding = new PaymentBinding(new PaymentAddress(marker, true, PaymentProviders.Momo), marker, PaymentProviders.Momo, marker);
+        var options = new Providers.Momo.MomoPaymentOptions { ExtraData = marker };
+        var order = new CreatePaymentRequest
+        {
+            MerchantOrderId = marker, CustomerId = marker, ReturnUrl = marker, SelectionFingerprint = marker,
+            Amount = Money.Vnd(50000), ProviderOptions = options
+        };
+        object[] records =
+        {
+            order, options, new PaymentSelection(binding, 1, order),
+            new Providers.ZaloPay.ZaloPayPaymentOptions { EmbedDataJson = marker },
+            new Providers.Airwallex.AirwallexPaymentOptions { OnBehalfOfAccountId = marker },
+            new QueryPaymentRequest { MerchantOrderId = marker },
+            new RefundRequest { MerchantOrderId = marker, MerchantRefundId = marker, RefundAmount = order.Amount },
+            new QueryRefundRequest { MerchantRefundId = marker, ProviderRefundRequestId = marker },
+            WebhookRawContext.FromUtf8(marker)
+        };
+        Assert.All(records, record => Assert.DoesNotContain(marker, record.ToString()));
+        Assert.Equal(marker, order.CustomerId);
+    }
+
+    [Fact]
     public void FormattingAResultNeverPrintsCheckoutSecretsOrUntrustedFields()
     {
         var action = new PaymentNextAction

@@ -88,6 +88,8 @@ public sealed class ZaloPayOptions
 /// </summary>
 public sealed record ZaloPayPaymentOptions : IProviderPaymentOptions
 {
+    public override string ToString() => nameof(ZaloPayPaymentOptions);
+
     public PaymentProviderKey ProviderKey => PaymentProviders.ZaloPay;
 
     /// <summary>

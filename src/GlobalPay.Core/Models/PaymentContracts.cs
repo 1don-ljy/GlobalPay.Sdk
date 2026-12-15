@@ -16,6 +16,8 @@ public interface IProviderPaymentOptions
 /// </summary>
 public sealed record CreatePaymentRequest
 {
+    public override string ToString() => nameof(CreatePaymentRequest);
+
     /// <summary>Set during selection. Persist with the attempt to prevent rebinding at submission.</summary>
     public PaymentBinding? Binding { get; init; }
     public PaymentRouteCriteria? SelectedRoute { get; init; }
@@ -122,6 +124,8 @@ public sealed record PaymentResult
 /// </summary>
 public sealed record QueryPaymentRequest
 {
+    public override string ToString() => nameof(QueryPaymentRequest);
+
     /// <summary>Use the original binding and provider order ID. Set Payment.ProviderTransactionId
     /// to a known settlement ID to validate successful MoMo and ZaloPay query results.</summary>
     public PaymentIdentifiers? Payment { get; init; }
@@ -148,6 +152,8 @@ public sealed record QueryPaymentRequest
 /// </summary>
 public sealed record RefundRequest
 {
+    public override string ToString() => nameof(RefundRequest);
+
     /// <summary>The original registration for this reservation, checked again on submission.</summary>
     public PaymentBinding? Binding { get; init; }
     public PaymentIdentifiers? Payment { get; init; }
@@ -200,6 +206,8 @@ public sealed record RefundResult
 /// </summary>
 public sealed record WebhookRawContext
 {
+    public override string ToString() => nameof(WebhookRawContext);
+
     public required ReadOnlyMemory<byte> RawBody { get; init; }
     public IReadOnlyDictionary<string, string>? Headers { get; init; }
     public IReadOnlyDictionary<string, string>? QueryParameters { get; init; }

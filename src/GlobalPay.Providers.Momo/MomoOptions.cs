@@ -84,6 +84,8 @@ public sealed class MomoOptions
 /// </summary>
 public sealed record MomoPaymentOptions : IProviderPaymentOptions
 {
+    public override string ToString() => nameof(MomoPaymentOptions);
+
     public PaymentProviderKey ProviderKey => PaymentProviders.Momo;
 
     /// <summary>

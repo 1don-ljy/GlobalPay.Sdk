@@ -35,6 +35,8 @@ public sealed record RefundIdentifiers
 
 public sealed record QueryRefundRequest
 {
+    public override string ToString() => nameof(QueryRefundRequest);
+
     public PaymentBinding? Binding { get; init; }
     public required string MerchantRefundId { get; init; }
     public required string ProviderRefundRequestId { get; init; }
