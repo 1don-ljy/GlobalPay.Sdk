@@ -16,9 +16,9 @@ Inject **`IPaymentGateway`** to use Airwallex, MoMo and ZaloPay. Register mercha
 
 Reference the channels you use and keep every GlobalPay package at the same version. This branch builds `2.1.0-preview` packages. Run `./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` with a fresh output directory to export the five verified packages at one unique version. The snippets in each language compile together.
 
-## Register several Airwallex merchants at startup
+## Start with one merchant
 
-For configurations that change with deployments, call `AddAirwallex(options)` once per registration. Both sandbox registrations below belong to the `default` tenant. Supply each merchant's credentials from a server-side secret store.
+This example uses a single MoMo sandbox merchant. Build the gateway once with server-side credentials, an IPN endpoint and a browser redirect URL. Look up `existing` by the authorized order and attempt before checkout. Only a new attempt can create a payment. An existing attempt queries the original order.
 
 ```csharp
 using System;
@@ -32,6 +32,63 @@ using GlobalPay.Providers.Momo;
 using GlobalPay.Providers.ZaloPay;
 using Microsoft.Extensions.DependencyInjection;
 
+public static partial class Examples
+{
+    // Build once at startup and reuse the gateway.
+    public static IPaymentGateway SingleMomo(Func<string, string> secret, string ipn, string redirect) =>
+        new PaymentGatewayBuilder().AddMomo(new MomoOptions
+        {
+            UseSandbox = true, PartnerCode = secret("partner-code"),
+            AccessKey = secret("access-key"), SecretKey = secret("secret-key"),
+            DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect
+        }).Build();
+
+    public static async Task<PaymentResult> CheckoutAsync(IPaymentGateway gateway,
+        string order, string attempt, Money amount, SavedPayment? existing,
+        Func<PaymentSelection, SavedPayment, CancellationToken, Task<bool>> tryReserve,
+        CancellationToken ct)
+    {
+        if (existing != null)
+        {
+            if (existing.Order != order || existing.Attempt != attempt ||
+                existing.Restore().ExpectedAmount != amount)
+                throw new InvalidOperationException("Attempt does not match this order.");
+            return await RecoverAsync(gateway, existing, ct);
+        }
+
+        var key = PaymentProviders.Momo;
+        var scope = new PaymentScope(PaymentScope.DefaultTenant, true, new[] { key });
+        var choice = await gateway.ResolveBindingAsync(scope, key, new CreatePaymentRequest
+        {
+            MerchantOrderId = order, PaymentAttemptId = attempt, Amount = amount,
+            ProviderOptions = new MomoPaymentOptions { AutoCapture = true }
+        }, ct);
+        // Commit the unique attempt, terms and query fields in one host transaction.
+        if (!await tryReserve(choice, SavedPayment.BeforeDispatch(choice), ct))
+            throw new InvalidOperationException("Load the existing attempt and reconcile it.");
+        return await gateway.CreatePaymentAsync(choice, ct);
+    }
+
+    public static Task<PaymentResult> RecoverAsync(IPaymentGateway gateway, SavedPayment saved,
+        CancellationToken ct)
+    {
+        var query = saved.Restore();
+        if (string.IsNullOrWhiteSpace(query.Payment!.ProviderOrderId))
+            throw new InvalidOperationException("Reconcile the original request before querying.");
+        return gateway.QueryPaymentAsync(query.Payment.Binding!, query, ct);
+    }
+}
+```
+
+See [Recover an order from stored fields](#recover-an-order-from-stored-fields) for `SavedPayment`. Return `true` from `tryReserve` only after a new reservation commits. On a unique key conflict, load and reconcile the existing reservation. On timeout or cancellation after dispatch, retain the reservation and use a fresh cancellation token with `RecoverAsync(gateway, saved, ct)`. Keep unknown outcomes open for reconciliation. After confirmed success, save the settlement ID from `Identifiers` before [reserving a refund](#refunds-and-reconciliation-across-dates).
+
+For one merchant, skip the next two registration paths and continue with [reservations and queries](#select-reserve-submit-and-query) and [notifications](#notifications).
+
+## Register several Airwallex merchants at startup
+
+For configurations that change with deployments, call `AddAirwallex(options)` once per registration. Both sandbox registrations below belong to the `default` tenant. Supply each merchant's credentials from a server-side secret store.
+
+```csharp
 public static partial class Examples
 {
     public static void Fixed(IServiceCollection services, Func<string, string> secret)
@@ -50,6 +107,8 @@ public static partial class Examples
 ```
 
 Keys are trimmed and case-insensitive within a tenant and environment. The short form uses the normalized key as the stable registration ID. Use the explicit binding overload below for your own tenant, ID or state. Fixed registrations copy options at startup. Rebuild the gateway to rotate their credentials.
+
+Authorize the registration key on the server. After a timeout, restore the original `SavedPayment`. For Airwallex, use `RecoverAsync` once you have the PaymentIntent ID. Otherwise reconcile under the original account and request ID, then save the intent ID as `ProviderOrderId`.
 
 ## Database and mixed registrations
 
@@ -112,6 +171,8 @@ With the default `MetadataLifetime = 0`, an explicit key and no retries or concu
 
 `MaxConcurrentMetadataReads` covers point reads and directory pages. `MaxConcurrentLoads` independently limits full reads. Each defaults to 16 per gateway. `LoadTimeout` includes queueing. Use `OnStoreReadCompleted` to track the read kind, whether it started, queue time, total elapsed time and error code.
 
+Use `RecoverAsync` with the original binding even if the active route changed. Immediate revocation requires both per-operation checks and authoritative reads. A cold or evicted entry cannot rely on a lagging replica. With a positive lifetime, deliver committed changes to every node. A missed event can leave the previous revision usable until expiry. See the [deployment checks](docs/dynamic-multi-merchant.md#部署与失效验收) in Chinese.
+
 ## Select, reserve, submit and query
 
 Derive a `PaymentScope` from server-side authorization, for example `new PaymentScope(PaymentScope.DefaultTenant, true, new[] { new PaymentProviderKey("awx-hk") })`. An empty allowlist grants no keys. Omitting it allows the entire tenant and environment. Never accept executable bindings from clients.
@@ -148,6 +209,18 @@ Persist the returned `Identifiers`. Recover the original binding for queries and
 
 The prepared `choice.Request` contains the effective product and all IDs known before submission, including ZaloPay's `app_trans_id`. Persist the `SelectedRoute` criteria and `SelectionFingerprint` with the reservation. The fingerprint compares terms. Authorization stays on the server. The gateway checks the merchant, product, amount, IDs and configured endpoints before sending. Credential-only rotation is supported. Handle `PAYMENT_ROUTE_CHANGED` if the product is disabled or an endpoint changes. Never pay again under a new ID to resolve an uncertain outcome.
 
+### What to reserve
+
+`SavedPayment.BeforeDispatch(choice)` supplies the fields needed for reconciliation. To recover an attempt known to be unsent, separately persist the binding, revision, original request fields, full route and opaque fingerprint. A digest cannot reconstruct missing values.
+
+| Channel | Additional fields from the prepared `choice.Request` |
+| --- | --- |
+| MoMo | `((MomoPaymentOptions)r.ProviderOptions!).AutoCapture`. Preserve `false` for manual capture, including across restarts |
+| ZaloPay | `r.ReturnUrl` includes the effective embedded redirect. Keep `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`, required extension fields and `app_trans_id` |
+| Airwallex | Original connected account, stable request ID, product and, after creation, PaymentIntent ID |
+
+Here `r` is the prepared request. When restoring a known unsent attempt, submit the original `PaymentSelection` with its stored terms intact. Earlier preview fingerprints for MoMo and ZaloPay cannot prove these terms. Submission fails with `PAYMENT_ROUTE_CHANGED`. Keep the fingerprint and reconcile using the [migration guide](MIGRATION.md). Never bypass the check by stripping it and submitting directly by binding.
+
 ### Recover an order from stored fields
 
 This example saves `PaymentIdentifiers` linked to the business order and the expected amount as scalar fields. After restart, use `var query = row.Restore();` and `gateway.QueryPaymentAsync(query.Payment!.Binding!, query, ct)`. Retain the original reservation. Preserve known IDs when a query or notification omits one. Save `RefundIdentifiers` for refunds in the same way. Avoid serializing entire SDK objects and log only explicitly approved fields.
@@ -158,6 +231,19 @@ public sealed record SavedPayment(
     string Merchant, string? Account, string Order, string? Attempt, string? Product,
     string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits)
 {
+    public static SavedPayment BeforeDispatch(PaymentSelection choice)
+    {
+        var b = choice.Binding;
+        var r = choice.Request;
+        return Save(new PaymentIdentifiers
+        {
+            Binding = b, ProviderKey = b.ProviderKey, AccountId = b.AccountId,
+            MerchantOrderId = r.MerchantOrderId, PaymentAttemptId = r.PaymentAttemptId,
+            PaymentMethodCode = r.PaymentMethodCode, ProviderOrderId = r.ProviderOrderId,
+            ProviderRequestId = r.ProviderRequestId
+        }, r.Amount);
+    }
+
     public static SavedPayment Save(PaymentIdentifiers ids, Money expected)
     {
         var b = ids.Binding ?? throw new InvalidOperationException("Missing payment binding.");
@@ -187,6 +273,8 @@ public sealed record SavedPayment(
 ```
 
 ## Refunds and reconciliation across dates
+
+**Compatibility**　MoMo and ZaloPay query by channel order ID. The top-level `ProviderTransactionId` alone does not check the returned settlement. Supply `Payment.ProviderTransactionId` when known and include `ExpectedAmount`. Legacy refunds without `Payment` treat a numeric legacy value as a settlement ID. Verify the source first. New integrations should pass the original `PaymentIdentifiers` and keep request IDs and checkout tokens out of settlement fields.
 
 First check for a prior reservation and verify ownership of the original payment. The Vietnamese channels require a confirmed transaction ID. The example assumes channel-compatible refund references. The reservation callback verifies currency, atomically reserves refundable funds and saves the request ID.
 
@@ -220,6 +308,8 @@ public static partial class Examples
 ```
 
 An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_id` even after midnight in Vietnam. Keep unconfirmed amounts reserved. `ConfirmedAmount` is `null` if the channel does not confirm an amount. The [SQLite host](samples/Host/ZaloPayHost.cs) demonstrates reservations, restart recovery, deduplication and migration of legacy partitions.
+
+The SQLite host ignores weaker observations after success, failure or expiry and removes stale payment actions. Verified success can still settle an attempt. Two successful attempts for one business order create one fulfillment entry and a `duplicate_payments` record for the host to review.
 
 ## Notifications
 

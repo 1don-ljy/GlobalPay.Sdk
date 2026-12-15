@@ -16,9 +16,9 @@
 
 按需引用渠道包，所有 GlobalPay 包使用同一版本。当前为 `2.1.0-preview` 系列。`./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` 会生成唯一版本并导出通过验证的五个包，每次使用新的空目录。下列中英文示例各自合并编译。
 
-## 一次注册多个 Airwallex
+## 单商户快速接入
 
-商户数少且随部署更新时，每个注册调用一次 `AddAirwallex(options)`。以下两个沙箱注册位于默认租户 `default`。从服务端的密钥存储读取两个商户各自的凭据。
+下面以一个 MoMo 沙箱商户为例。启动时构建一次网关，服务端提供密钥、IPN 地址和前端回跳地址。每次支付先按已授权的订单和尝试号查本地记录，传入 `existing`。新尝试才会下单，已有尝试直接查原单。
 
 ```csharp
 using System;
@@ -32,6 +32,63 @@ using GlobalPay.Providers.Momo;
 using GlobalPay.Providers.ZaloPay;
 using Microsoft.Extensions.DependencyInjection;
 
+public static partial class Examples
+{
+    // 启动时执行一次，后续复用网关。
+    public static IPaymentGateway SingleMomo(Func<string, string> secret, string ipn, string redirect) =>
+        new PaymentGatewayBuilder().AddMomo(new MomoOptions
+        {
+            UseSandbox = true, PartnerCode = secret("partner-code"),
+            AccessKey = secret("access-key"), SecretKey = secret("secret-key"),
+            DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect
+        }).Build();
+
+    public static async Task<PaymentResult> CheckoutAsync(IPaymentGateway gateway,
+        string order, string attempt, Money amount, SavedPayment? existing,
+        Func<PaymentSelection, SavedPayment, CancellationToken, Task<bool>> tryReserve,
+        CancellationToken ct)
+    {
+        if (existing != null)
+        {
+            if (existing.Order != order || existing.Attempt != attempt ||
+                existing.Restore().ExpectedAmount != amount)
+                throw new InvalidOperationException("Attempt does not match this order.");
+            return await RecoverAsync(gateway, existing, ct);
+        }
+
+        var key = PaymentProviders.Momo;
+        var scope = new PaymentScope(PaymentScope.DefaultTenant, true, new[] { key });
+        var choice = await gateway.ResolveBindingAsync(scope, key, new CreatePaymentRequest
+        {
+            MerchantOrderId = order, PaymentAttemptId = attempt, Amount = amount,
+            ProviderOptions = new MomoPaymentOptions { AutoCapture = true }
+        }, ct);
+        // 由宿主在同一事务写入唯一尝试、交易条件及查单字段。
+        if (!await tryReserve(choice, SavedPayment.BeforeDispatch(choice), ct))
+            throw new InvalidOperationException("Load the existing attempt and reconcile it.");
+        return await gateway.CreatePaymentAsync(choice, ct);
+    }
+
+    public static Task<PaymentResult> RecoverAsync(IPaymentGateway gateway, SavedPayment saved,
+        CancellationToken ct)
+    {
+        var query = saved.Restore();
+        if (string.IsNullOrWhiteSpace(query.Payment!.ProviderOrderId))
+            throw new InvalidOperationException("Reconcile the original request before querying.");
+        return gateway.QueryPaymentAsync(query.Payment.Binding!, query, ct);
+    }
+}
+```
+
+`SavedPayment` 的实现见[按字段恢复原单](#按字段恢复原单)。`tryReserve` 仅在新预留事务提交后返回 `true`。若唯一键冲突，读取已提交的原预留并核对。若出站后超时或取消，保留预留，使用新的取消令牌调用 `RecoverAsync(gateway, saved, ct)`。尚未确认时保持待核对，避免换号重发。确认成功后保存 `Identifiers` 中的成交流水，再按[退款示例](#退款与跨日查询)预留退款额度。
+
+只接一家商户时可跳过下面两种注册方式，直接查看[预留和查单](#选商户预留下单和查单)及[回调](#回调)。
+
+## 一次注册多个 Airwallex
+
+商户数少且随部署更新时，每个注册调用一次 `AddAirwallex(options)`。以下两个沙箱注册位于默认租户 `default`。从服务端的密钥存储读取两个商户各自的凭据。
+
+```csharp
 public static partial class Examples
 {
     public static void Fixed(IServiceCollection services, Func<string, string> secret)
@@ -50,6 +107,8 @@ public static partial class Examples
 ```
 
 同一租户、同一环境内，注册键会去除首尾空格并忽略大小写。简写注册使用规范化的注册键作为稳定注册 ID。要指定租户、稳定 ID 或状态，可用下一段的显式绑定重载。固定配置在注册时复制，轮换凭据需要重建网关。
+
+固定多商户下单前由服务端授权具体注册键。超时后按原 `SavedPayment` 恢复。Airwallex 已有 PaymentIntent ID 时调用 `RecoverAsync`，还没拿到时先沿原账户和请求号核对，取得意图 ID 后补存到 `ProviderOrderId`。
 
 ## 数据库商户和混合部署
 
@@ -112,6 +171,8 @@ public static partial class Examples
 
 `MaxConcurrentMetadataReads` 限制点查和目录分页，`MaxConcurrentLoads` 单独限制完整读取，每个网关默认各 16。`LoadTimeout` 包含排队时间。可通过 `OnStoreReadCompleted` 统计读取类型、是否开始、等待时间、总耗时和错误码。
 
+数据库商户也用 `RecoverAsync` 恢复原绑定，避免按当前配置重新路由。立即撤销需同时满足逐次校验和权威读取。冷启动、淘汰后不能依赖可能落后的副本。限时缓存的每个节点都应在配置事务提交后消费失效事件，漏收时可能用旧值直至到期。参见[部署验收](docs/dynamic-multi-merchant.md#部署与失效验收)。
+
 ## 选商户、预留、下单和查单
 
 服务端授权后构造 `PaymentScope`，例如 `new PaymentScope(PaymentScope.DefaultTenant, true, new[] { new PaymentProviderKey("awx-hk") })`。允许列表为空时禁止所有键，省略时允许整个租户和环境。不要从客户端接收可直接执行的绑定。
@@ -148,6 +209,18 @@ public static partial class Examples
 
 `choice.Request` 已包含有效产品和可提前确定的渠道编号，包括 ZaloPay 的 `app_trans_id`。将 `SelectedRoute` 的条件和 `SelectionFingerprint` 与预留一起保存。指纹仅用于对比交易条件，授权始终由服务端完成。发送前会复核商户、产品、金额、标识和配置端点。只轮换密钥可继续提交。原产品停用或端点变更时，处理 `PAYMENT_ROUTE_CHANGED`，不要改号重付。
 
+### 预留时要存什么
+
+`SavedPayment.BeforeDispatch(choice)` 用于后续核对。若还需要在确认未出站时恢复提交，必须另存原绑定、修订、请求字段、完整路由与不透明指纹。仅保存摘要无法还原原值。
+
+| 渠道 | 从准备后的 `choice.Request` 额外保留 |
+| --- | --- |
+| MoMo | `((MomoPaymentOptions)r.ProviderOptions!).AutoCapture`。`false` 表示手动扣款，不能因丢字段改成默认的 `true` |
+| ZaloPay | `r.ReturnUrl` 已包含嵌入的有效回跳地址。另存 `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`、所需扩展字段与 `app_trans_id` |
+| Airwallex | 原代收账户、稳定请求号、有效产品，成功建单后补存 PaymentIntent ID |
+
+表中 `r` 指准备后的请求。使用下单前已保存的条件恢复时，提交原 `PaymentSelection`，不要用新配置覆盖原请求。MoMo 与 ZaloPay 在旧预览版生成的指纹无法证明这些条件，提交会返回 `PAYMENT_ROUTE_CHANGED`。不要删掉指纹改走按绑定直接提交。按[迁移指南](MIGRATION.md)核对历史预留。
+
 ### 按字段恢复原单
 
 以下示例将已关联业务订单的 `PaymentIdentifiers` 和原单金额保存为标量。重启后用 `var query = row.Restore();` 恢复，再调用 `gateway.QueryPaymentAsync(query.Payment!.Binding!, query, ct)`。保留原预留，后续查单或回调缺少某个编号时不要用空值覆盖它。退款同样保存 `RefundIdentifiers`。避免整体序列化 SDK 对象，日志只记录允许的字段。
@@ -158,6 +231,19 @@ public sealed record SavedPayment(
     string Merchant, string? Account, string Order, string? Attempt, string? Product,
     string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits)
 {
+    public static SavedPayment BeforeDispatch(PaymentSelection choice)
+    {
+        var b = choice.Binding;
+        var r = choice.Request;
+        return Save(new PaymentIdentifiers
+        {
+            Binding = b, ProviderKey = b.ProviderKey, AccountId = b.AccountId,
+            MerchantOrderId = r.MerchantOrderId, PaymentAttemptId = r.PaymentAttemptId,
+            PaymentMethodCode = r.PaymentMethodCode, ProviderOrderId = r.ProviderOrderId,
+            ProviderRequestId = r.ProviderRequestId
+        }, r.Amount);
+    }
+
     public static SavedPayment Save(PaymentIdentifiers ids, Money expected)
     {
         var b = ids.Binding ?? throw new InvalidOperationException("Missing payment binding.");
@@ -187,6 +273,8 @@ public sealed record SavedPayment(
 ```
 
 ## 退款与跨日查询
+
+**兼容边界**　MoMo、ZaloPay 查单依赖渠道订单号。单独设置顶层 `ProviderTransactionId` 不校验响应流水。已有确认流水时传 `Payment.ProviderTransactionId` 和 `ExpectedAmount`。旧退款入口在 `Payment` 缺失时会把数字旧值当成成交流水，请先核实来源。新接入始终传原单的 `PaymentIdentifiers`，禁止把请求号或客户端令牌用作退款流水。
 
 先检查已有退款预留和原单归属。越南渠道需要已确认的交易号。示例假设业务退款号符合各渠道的格式，`tryReserve` 同时检查币种、原子占用可退余额并保存渠道请求号。
 
@@ -220,6 +308,8 @@ public static partial class Examples
 ```
 
 ZaloPay 受理后保持 `Pending`，跨越越南当地零点仍使用原 `m_refund_id` 查询。未确认的结果保留额度，渠道没有确认金额时 `ConfirmedAmount` 为 `null`。参见 [SQLite 宿主的预留、重启恢复、去重和历史分区迁移](samples/Host/ZaloPayHost.cs)。
+
+SQLite 示例会保留成功、失败或过期状态，迟到的待处理结果无法重新打开付款入口。经验证的成功可以确认原交易。同一订单有两次成功时，第二笔记录在 `duplicate_payments` 供宿主核对，履约发件箱仅保留一条记录。
 
 ## 回调
 
