@@ -105,6 +105,8 @@ public sealed record PaymentResult
     public string? RawSubStatusCode { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
     public required string MerchantOrderId { get; init; }
+    /// <summary>Legacy creation value. A MoMo request ID or ZaloPay client token must never
+    /// be copied into a refund even when it looks numeric.</summary>
     public required string ProviderTransactionId { get; init; }
     public required PaymentStatus Status { get; init; }
     public required Money Amount { get; init; }
@@ -120,6 +122,8 @@ public sealed record PaymentResult
 /// </summary>
 public sealed record QueryPaymentRequest
 {
+    /// <summary>Use the original binding and provider order ID. Set Payment.ProviderTransactionId
+    /// to a known settlement ID to validate successful MoMo and ZaloPay query results.</summary>
     public PaymentIdentifiers? Payment { get; init; }
     public string? ProviderOrderId { get; init; }
     public Money? ExpectedAmount { get; init; }
@@ -134,6 +138,8 @@ public sealed record QueryPaymentRequest
     }
 
     public required string MerchantOrderId { get; init; }
+    /// <summary>Legacy reference. Airwallex can use an intent ID. MoMo and ZaloPay query by order ID,
+    /// so this field alone does not assert a settlement ID. A conflicting typed ID is rejected.</summary>
     public string? ProviderTransactionId { get; init; }
 }
 
@@ -161,6 +167,8 @@ public sealed record RefundRequest
 
     public required string MerchantOrderId { get; init; }
     public required string MerchantRefundId { get; init; }
+    /// <summary>Legacy only. Without Payment, MoMo and ZaloPay treat this as a confirmed settlement ID.
+    /// Verify its source first. When Payment is present a missing typed ID is never filled from here.</summary>
     public string? ProviderTransactionId { get; init; }
     public required Money RefundAmount { get; init; }
     public string? Reason { get; init; }

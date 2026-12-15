@@ -261,7 +261,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
         string? transaction = request.Payment == null ? request.ProviderTransactionId : request.Payment.ProviderTransactionId;
         if (!long.TryParse(transaction, NumberStyles.None, CultureInfo.InvariantCulture, out long original) || original <= 0)
-            throw new ArgumentException("ZaloPay refunds require the confirmed zp_trans_id.", nameof(request));
+            throw new ArgumentException("ZaloPay refunds require a confirmed zp_trans_id from a successful query or verified payment notification.", nameof(request));
 
         long amount = request.RefundAmount.ToMinorUnits();
         if (amount < _options.MinimumRefundVnd || amount > _options.MaximumRefundVnd)

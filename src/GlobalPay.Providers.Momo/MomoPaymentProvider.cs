@@ -244,7 +244,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         if (request.MerchantRefundId == (request.Payment?.ProviderOrderId ?? request.MerchantOrderId) ||
             !long.TryParse(original, NumberStyles.None, CultureInfo.InvariantCulture, out long transId) || transId <= 0)
         {
-            throw new ArgumentException("MoMo RefundAsync requires a numeric ProviderTransactionId (transId).", nameof(request));
+            throw new ArgumentException("MoMo refunds require a confirmed transId from a successful query or verified payment notification.", nameof(request));
         }
 
         string requestId = request.ProviderRefundRequestId ?? request.IdempotencyKey ?? request.MerchantRefundId;

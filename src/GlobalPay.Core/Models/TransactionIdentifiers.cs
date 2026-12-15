@@ -9,6 +9,8 @@ public sealed record PaymentIdentifiers
     public string? PaymentAttemptId { get; init; }
     public string? ProviderOrderId { get; init; }
     public string? ProviderRequestId { get; init; }
+    /// <summary>Confirmed settlement (MoMo transId or ZaloPay zp_trans_id). Retain a known
+    /// value when later observations omit it. Never use a creation token or request ID here.</summary>
     public string? ProviderTransactionId { get; init; }
     public string? AccountId { get; init; }
     public string? PaymentMethodCode { get; init; }
