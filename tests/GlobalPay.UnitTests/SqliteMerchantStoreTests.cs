@@ -7,6 +7,65 @@ namespace GlobalPay.UnitTests;
 
 public sealed class SqliteMerchantStoreTests
 {
+    [Theory]
+    [InlineData(MerchantState.Active)]
+    [InlineData(MerchantState.Revoked)]
+    public async Task TwoNodesDiscardInFlightCredentialsAfterCommittedChange(MerchantState next)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"gp-{Guid.NewGuid():N}.db");
+        var oldKey = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bothReading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int waiting = 0;
+        SqliteAirwallexStore Store() => new(path, (reference, ct) =>
+        {
+            if (reference == "v2") return Task.FromResult("new-key");
+            if (Interlocked.Increment(ref waiting) == 2) bothReading.TrySetResult();
+            return oldKey.Task.WaitAsync(ct);
+        });
+        try
+        {
+            var writer = Store();
+            writer.Initialize();
+            var binding = new PaymentBinding(new PaymentAddress("t", true, new PaymentProviderKey("shop")),
+                "reg", PaymentProviders.Airwallex, "client");
+            long version = writer.Save(binding, "v1", MerchantState.Active, 0);
+            static RecordedHttpMessageHandler Handler() => new((req, _, _) =>
+                RecordedHttpMessageHandler.JsonResponse(req.RequestUri!.AbsolutePath.EndsWith("/login")
+                    ? """{"token":"test"}""" : """{"items":[],"has_more":false}"""));
+            var first = Handler();
+            var second = Handler();
+            using var http1 = new HttpClient(first);
+            using var http2 = new HttpClient(second);
+            IPaymentGateway Node(HttpClient http) => new PaymentGatewayBuilder()
+                .UseHttpTransport(new DefaultPaymentHttpTransport(http)).AddAirwallex()
+                .UseConfigurationStore(Store(), new PaymentResolverOptions { MetadataLifetime = TimeSpan.FromMinutes(5) }).Build();
+            var nodes = new[] { Node(http1), Node(http2) };
+            var pending = nodes.Select(node => node.GetAirwallexBanksAsync(binding, "bank")).ToArray();
+            await bothReading.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            writer.Save(binding, "v2", next, version);
+            foreach (var node in nodes) writer.ApplyChanges((IMerchantCacheInvalidator)node, 0);
+            oldKey.SetResult("old-key");
+            if (next == MerchantState.Revoked)
+            {
+                foreach (var task in pending)
+                    Assert.Equal("MERCHANT_DISABLED", (await Assert.ThrowsAsync<GlobalPayException>(() => task)).ProviderErrorCode);
+                Assert.Empty(first.Requests);
+                Assert.Empty(second.Requests);
+            }
+            else
+            {
+                await Task.WhenAll(pending);
+                foreach (var handler in new[] { first, second })
+                    Assert.Equal("new-key", Assert.Single(handler.Requests, r => r.Headers.ContainsKey("x-api-key")).Headers["x-api-key"]);
+            }
+        }
+        finally
+        {
+            oldKey.TrySetCanceled();
+            File.Delete(path);
+        }
+    }
+
     [Fact]
     public async Task DurableConfigurationAndTwoNodeInvalidationWithRestart()
     {

@@ -70,6 +70,79 @@ public sealed class VersionedProviderCacheTests
             }, options ?? new PaymentResolverOptions());
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    public async Task LiveSlotRejectsLaggingMetadataAfterInvalidation(int minutes)
+    {
+        var store = new Store { Revision = 11 };
+        var cache = store.Cache(new PaymentResolverOptions { MetadataLifetime = TimeSpan.FromMinutes(minutes) });
+        var b = Binding();
+        await cache.GetAsync(b, true, default);
+        cache.Invalidate(b.Address, 12);
+        cache.Invalidate(b.Address, 11);
+        var lag = await Assert.ThrowsAsync<GlobalPayException>(() => cache.GetAsync(b, false, default));
+        Assert.Equal("MERCHANT_STORE_UNAVAILABLE", lag.ProviderErrorCode);
+        store.Revision = 12;
+        store.State = MerchantState.Revoked;
+        var revoked = await Assert.ThrowsAsync<GlobalPayException>(() => cache.GetAsync(b, false, default));
+        Assert.Equal("MERCHANT_DISABLED", revoked.ProviderErrorCode);
+        Assert.Equal(1, store.Loads);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(5, false)]
+    [InlineData(0, true)]
+    [InlineData(5, true)]
+    public async Task ColdAndEvictedEntriesRequireAnAuthoritativeRead(int minutes, bool evict)
+    {
+        var store = new Store { Revision = 11 };
+        var cache = store.Cache(new PaymentResolverOptions
+        {
+            MaxEntries = 1, MetadataLifetime = TimeSpan.FromMinutes(minutes)
+        });
+        var b = Binding();
+        if (evict)
+        {
+            await cache.GetAsync(b, true, default);
+            await cache.GetAsync(Binding("other"), true, default);
+        }
+        int loads = store.Loads;
+        cache.Invalidate(b.Address, 12);
+        store.Throw = true;
+        var unavailable = await Assert.ThrowsAsync<GlobalPayException>(() => cache.GetAsync(b, false, default));
+        Assert.Equal("MERCHANT_STORE_UNAVAILABLE", unavailable.ProviderErrorCode);
+        store.Throw = false;
+        store.Revision = 12;
+        store.State = MerchantState.Revoked;
+        var revoked = await Assert.ThrowsAsync<GlobalPayException>(() => cache.GetAsync(b, false, default));
+        Assert.Equal("MERCHANT_DISABLED", revoked.ProviderErrorCode);
+        Assert.Equal(loads, store.Loads);
+    }
+
+    [Fact]
+    public async Task MissedNotificationOnlyAffectsTheNodeUsingPositiveMetadataLifetime()
+    {
+        var store = new Store { Revision = 11 };
+        var strict = store.Cache();
+        var cached = store.Cache(new PaymentResolverOptions { MetadataLifetime = TimeSpan.FromMinutes(5) });
+        var b = Binding();
+        await strict.GetAsync(b, true, default);
+        var original = await cached.GetAsync(b, true, default);
+        store.Revision = 12;
+        store.State = MerchantState.Revoked;
+        Assert.Equal("MERCHANT_DISABLED", (await Assert.ThrowsAsync<GlobalPayException>(
+            () => strict.GetAsync(b, true, default))).ProviderErrorCode);
+        Assert.Same(original, await cached.GetAsync(b, true, default));
+        Assert.Equal(3, store.Reads);
+        cached.Invalidate(b.Address, 12);
+        Assert.Equal("MERCHANT_DISABLED", (await Assert.ThrowsAsync<GlobalPayException>(
+            () => cached.GetAsync(b, true, default))).ProviderErrorCode);
+        Assert.Equal(4, store.Reads);
+        Assert.Equal(2, store.Loads);
+    }
+
     [Fact]
     public async Task FullCacheDoesNotEvictALoadWhoseLastWaiterCancelled()
     {

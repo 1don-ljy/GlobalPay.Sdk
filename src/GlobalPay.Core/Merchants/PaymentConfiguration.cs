@@ -2,7 +2,8 @@ using GlobalPay.Http;
 
 namespace GlobalPay;
 
-/// <summary>Implementations read one authoritative revision per address. Null indicates absence or a changed revision.</summary>
+/// <summary>Read authoritative committed metadata, including revocations, even after eviction or restart.
+/// Load only the requested binding and revision. Null indicates absence or a changed revision.</summary>
 public interface IPaymentConfigurationStore
 {
     Task<PaymentRegistration?> GetRevisionAsync(PaymentAddress address, CancellationToken cancellationToken);
@@ -67,6 +68,8 @@ public interface IPaymentAccountOptions : IProviderPaymentOptions
 /// <summary>Consume committed configuration change notifications on every node, including revocations.</summary>
 public interface IMerchantCacheInvalidator
 {
+    /// <summary>Advance the revision floor of a live entry. This does not retain tombstones for
+    /// cold or evicted addresses, and cannot recall a request already sent to a channel.</summary>
     void Invalidate(PaymentAddress address, long minimumRevision);
 }
 
