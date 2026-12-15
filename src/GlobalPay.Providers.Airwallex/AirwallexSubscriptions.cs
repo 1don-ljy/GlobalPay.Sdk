@@ -84,11 +84,11 @@ public sealed partial class AirwallexPaymentProvider
         string origin = _options.UseSandbox ? "https://api.sandbox.airwallex.com" : AirwallexOptions.ProductionBaseUrl;
         try
         {
-            string token = await GetValidBearerTokenAsync(_managementTokens, origin, credentials.ClientId,
+            var token = await GetValidBearerTokenAsync(_managementTokens, origin, credentials.ClientId,
                 credentials.ApiKey, credentials.LoginAsAccountId, ct).ConfigureAwait(false);
-            return await _transport.SendJsonAsync(ProviderKey, method, new Uri(origin + path), body,
+            return await SendWithTokenAsync(_managementTokens, token, method, new Uri(origin + path), body,
                 AirwallexJsonContext.Default.AirwallexWebhookWriteDto, responseType,
-                BuildAuthHeaders(token, _options.OnBehalfOfAccountId), ct).ConfigureAwait(false);
+                _options.OnBehalfOfAccountId, ct).ConfigureAwait(false);
         }
         catch (PaymentProtocolException ex)
         {
@@ -99,11 +99,11 @@ public sealed partial class AirwallexPaymentProvider
         catch (PaymentApiException ex)
         {
             throw new PaymentApiException("Airwallex webhook management request failed.", ProviderKey,
-                ex.HttpStatusCode, ManagementError(ex));
+                ex.HttpStatusCode, SafeErrorCode(ex));
         }
     }
 
-    private static string? ManagementError(PaymentApiException error)
+    private static string? SafeErrorCode(PaymentApiException error)
     {
         if (error.ProviderErrorCode == "HTTP_ERROR" && !string.IsNullOrEmpty(error.RawResponseBody))
         {
