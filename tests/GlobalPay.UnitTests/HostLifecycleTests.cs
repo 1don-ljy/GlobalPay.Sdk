@@ -217,6 +217,33 @@ public sealed class HostLifecycleTests : IDisposable
         await Assert.ThrowsAsync<ArgumentException>(() => restarted.RefundAsync("attempt", "r4", Money.Usd(1)));
     }
 
+    [Theory]
+    [InlineData(-14, 1, "Failed", "Succeeded")]
+    [InlineData(1, -14, "Succeeded", "Failed")]
+    public async Task OppositeRefundFinalsFreezeTheAttemptEvenAfterRestart(int first, int second,
+        string prior, string observed)
+    {
+        var host = await Paid();
+        await host.RefundAsync("attempt", "r", Money.Vnd(10000));
+        _refundCode = first;
+        Assert.Equal(prior, (await host.ReconcileAsync("r")).ToString());
+        _refundCode = -101;
+        Assert.Equal(prior, (await host.ReconcileAsync("r")).ToString());
+        Assert.Equal(0L, Scalar("SELECT COUNT(*) FROM refund_reviews"));
+        _refundCode = second;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.ReconcileAsync("r"));
+        var restarted = Restart();
+        _refundCode = first;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.ReconcileAsync("r"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.RefundAsync("attempt", "r", Money.Vnd(10000)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.RefundAsync("attempt", "other", Money.Vnd(1000)));
+        Assert.Equal("Review", Scalar("SELECT state FROM refunds WHERE refund='r'"));
+        Assert.Equal(prior, Scalar("SELECT prior_state FROM refund_reviews"));
+        Assert.Equal(observed, Scalar("SELECT observed_state FROM refund_reviews"));
+        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM refund_reviews"));
+        Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
+    }
+
     [Fact]
     public async Task LocalLimitRejectionRollsBackReservationBeforeAnyHttp()
     {
