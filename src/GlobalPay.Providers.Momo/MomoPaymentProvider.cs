@@ -170,7 +170,10 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
         if (request.ProviderTransactionId is { } legacy && request.Payment?.ProviderTransactionId is { } confirmed && legacy != confirmed)
             throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
 
-        string orderId = request.ResolveOrderId(ProviderKey) ?? request.MerchantOrderId;
+        string orderId = request.ResolveOrderId(ProviderKey) ??
+            (request.Payment?.PaymentAttemptId == null ? request.MerchantOrderId :
+                throw new ArgumentException("An identified payment attempt requires its original ProviderOrderId.",
+                    nameof(request.ProviderOrderId)));
         if (string.IsNullOrWhiteSpace(orderId)) throw new ArgumentException("MoMo orderId is required.");
         string requestId = Guid.NewGuid().ToString("N");
         string signature = ComputeQuerySignature(

@@ -192,7 +192,10 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
 
         if (request.ProviderOptions is not (null or ZaloPayPaymentOptions)) throw new ArgumentException("Expected ZaloPay options.");
-        string appTransId = request.ResolveOrderId(ProviderKey) ?? request.MerchantOrderId;
+        string appTransId = request.ResolveOrderId(ProviderKey) ??
+            (request.Payment?.PaymentAttemptId == null ? request.MerchantOrderId :
+                throw new ArgumentException("An identified payment attempt requires its original ProviderOrderId.",
+                    nameof(request.ProviderOrderId)));
         if (string.IsNullOrWhiteSpace(appTransId)) throw new ArgumentException("An app_trans_id is required.");
         string mac = ComputeQueryOrderMac(_options.Key1, _options.AppId, appTransId);
 
