@@ -37,12 +37,14 @@ public sealed class PaymentMethodPrefilterTests
         {
             var report = await gateway.GetPaymentMethodsReportAsync(Scope, query);
             Assert.True(report.IsComplete);
+            Assert.Equal(120, report.PrefilteredCount);
             Assert.Empty(report.Methods);
             Assert.Empty(await gateway.GetAllAvailablePaymentMethodsAsync(Scope, query));
         }
         Assert.Equal((0, 0), (store.Reads, store.Loads));
         Assert.True(ZaloPayPaymentProvider.Describe(new ZaloPayOptions()).HasFixedPaymentCurrencies);
         var valid = await gateway.GetPaymentMethodsReportAsync(Scope, new AvailablePaymentMethodsQuery { TransactionCurrency = Currency.VND });
+        Assert.Equal(0, valid.PrefilteredCount);
         Assert.Equal(360, valid.Methods.Count);
         Assert.Equal((120, 120), (store.Reads, store.Loads));
     }

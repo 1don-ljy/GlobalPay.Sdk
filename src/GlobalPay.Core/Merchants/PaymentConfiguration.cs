@@ -79,6 +79,25 @@ public enum PaymentStoreReadKind { Metadata, Directory, Configuration }
 public sealed record PaymentStoreReadTrace(PaymentStoreReadKind Kind, bool Started, TimeSpan QueueTime,
     TimeSpan Elapsed, string? ErrorCode);
 
+/// <summary>One external resolution, including retries and waits. Contains no identifiers or credentials.
+/// Hits and joins indicate events observed at least once. Use store traces for exact read counts.</summary>
+public sealed class PaymentCacheTrace
+{
+    internal PaymentCacheTrace() { }
+    public int Entries { get; internal set; }
+    public int Attempts { get; internal set; }
+    public bool MetadataHit { get; internal set; }
+    public bool MetadataJoined { get; internal set; }
+    public bool ProviderHit { get; internal set; }
+    public bool LoadJoined { get; internal set; }
+    public bool LoadStarted { get; internal set; }
+    public int IdleEvictions { get; internal set; }
+    public int CapacityEvictions { get; internal set; }
+    public bool CapacityRejected { get; internal set; }
+    public TimeSpan Elapsed { get; internal set; }
+    public string? ErrorCode { get; internal set; }
+}
+
 public sealed record PaymentResolverOptions
 {
     /// <summary>
@@ -93,6 +112,8 @@ public sealed record PaymentResolverOptions
     /// <summary>Shared by point reads and directory pages within this gateway, independent of full loads.</summary>
     public int MaxConcurrentMetadataReads { get; init; } = 16;
     public Action<PaymentStoreReadTrace>? OnStoreReadCompleted { get; init; }
+    /// <summary>Optional synchronous diagnostics outside cache locks. Keep callbacks fast and thread safe.</summary>
+    public Action<PaymentCacheTrace>? OnCacheResolved { get; init; }
     public int PageSize { get; init; } = 100;
     public int MaxCandidates { get; init; } = 1000;
     public int MaxConcurrentQueries { get; init; } = 4;

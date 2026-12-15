@@ -55,6 +55,7 @@ public sealed partial class PaymentGateway
         // Never answer a positive match from a directory descriptor.
         var registrations = await _resolver.ListAsync(scope, ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
+        int candidates = registrations.Count;
         if (query != null) registrations = registrations.Where(r => MaySupport(r, query)).ToArray();
         var results = new List<AvailablePaymentMethod>();
         var errors = new Dictionary<PaymentBinding, GlobalPayException>();
@@ -93,6 +94,7 @@ public sealed partial class PaymentGateway
             new ReadOnlyDictionary<PaymentProviderKey, GlobalPayException>(
                 errors.ToDictionary(e => e.Key.ProviderKey, e => e.Value)))
         {
+            PrefilteredCount = candidates - registrations.Count,
             BindingFailures = new ReadOnlyDictionary<PaymentBinding, GlobalPayException>(errors)
         };
     }

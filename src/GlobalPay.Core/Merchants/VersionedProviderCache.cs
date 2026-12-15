@@ -86,7 +86,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         }
     }
 
-    private Slot Acquire(PaymentAddress address)
+    private Slot Acquire(PaymentAddress address, PaymentCacheTrace? trace)
     {
         if (Fresh(Stopwatch.GetTimestamp(), Volatile.Read(ref _lastSweep), _options.IdleLifetime)
             && TryAcquire(address) is { } hit) return hit;
@@ -104,13 +104,24 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                     lock (pair.Value)
                     {
                         if (pair.Value.CanEvict && !Fresh(now, pair.Value.LastUse, _options.IdleLifetime))
+                        {
                             Remove(pair.Key, pair.Value);
+                            if (trace != null) trace.IdleEvictions++;
+                        }
                     }
                 }
             }
 
             if (TryAcquire(address) is { } current) return current;
-            if (_count >= _options.MaxEntries) EvictOldest(address.ProviderKey);
+            if (_count >= _options.MaxEntries)
+            {
+                if (!TryEvict())
+                {
+                    if (trace != null) trace.CapacityRejected = true;
+                    throw MerchantErrors.Unavailable(address.ProviderKey);
+                }
+                if (trace != null) trace.CapacityEvictions++;
+            }
             var slot = new Slot { Users = 1 };
             _slots[address] = slot;
             _count++;
@@ -127,7 +138,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
 
     // _maintenance serializes admissions. While choosing a victim, hits that would
     // pin it must wait outside the slot lock. Already pinned calls can still finish.
-    private void EvictOldest(PaymentProviderKey key)
+    private bool TryEvict()
     {
         _evicting = true;
         try
@@ -144,9 +155,10 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                     oldest = pair.Value.LastUse;
                 }
             }
-            if (victim == null) throw MerchantErrors.Unavailable(key);
+            if (victim == null) return false;
             var slot = _slots[victim];
             lock (slot) Remove(victim, slot);
+            return true;
         }
         finally { _evicting = false; }
     }
@@ -178,15 +190,19 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     }
 
     private async Task<PaymentRegistration?> ReadCachedAsync(Slot slot, PaymentAddress address, long requestedAt,
-        CancellationToken ct)
+        PaymentCacheTrace? trace, CancellationToken ct)
     {
         TaskCompletionSource<PaymentRegistration?> refresh;
         bool owner;
         lock (slot)
         {
             if (slot.Registration is { } current && ValidFor(slot, requestedAt))
+            {
+                if (trace != null) trace.MetadataHit = true;
                 return current;
+            }
             owner = slot.Refreshing == null;
+            if (!owner && trace != null) trace.MetadataJoined = true;
             refresh = slot.Refreshing ??= new TaskCompletionSource<PaymentRegistration?>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -237,16 +253,20 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         ct.ThrowIfCancellationRequested();
         var key = address.ProviderKey;
         bool cacheMetadata = _options.MetadataLifetime > TimeSpan.Zero;
-        var slot = Acquire(address);
+        var trace = _options.OnCacheResolved == null ? null : new PaymentCacheTrace();
+        var started = trace == null ? 0 : Stopwatch.GetTimestamp();
+        Slot? slot = null;
         try
         {
+            slot = Acquire(address, trace);
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
+                if (trace != null) trace.Attempts++;
                 // Strict mode must never join a read started before this caller arrived.
                 var requestedAt = cacheMetadata ? Stopwatch.GetTimestamp() : 0;
                 var metadata = cacheMetadata
-                    ? await ReadCachedAsync(slot, address, requestedAt, ct).ConfigureAwait(false)
+                    ? await ReadCachedAsync(slot, address, requestedAt, trace, ct).ConfigureAwait(false)
                     : await Reads.RunAsync(token => _store.GetRevisionAsync(address, token),
                         PaymentStoreReadKind.Metadata, key, ct).ConfigureAwait(false) ?? throw MerchantErrors.NotFound(key);
                 if (metadata == null) continue;
@@ -269,9 +289,19 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                         throw MerchantErrors.Disabled(key);
                     if (!_factories.ContainsKey(binding.ChannelKey)) throw MerchantErrors.Invalid(key);
                     if (requireLegacyDescriptor) PaymentProviderResolver.RequireLegacyDescriptor(metadata);
-                    if (expected == null || slot.Provider != null) return (metadata, slot.Provider);
+                    if (expected == null) return (metadata, null);
+                    if (slot.Provider != null)
+                    {
+                        if (trace != null) trace.ProviderHit = true;
+                        return (metadata, slot.Provider);
+                    }
 
                     owner = slot.Loading == null;
+                    if (trace != null)
+                    {
+                        if (owner) trace.LoadStarted = true;
+                        else trace.LoadJoined = true;
+                    }
                     load = slot.Loading ??= new TaskCompletionSource<IPaymentProvider?>(
                         TaskCreationOptions.RunContinuationsAsynchronously);
                 }
@@ -293,12 +323,33 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
             }
             throw MerchantErrors.Unavailable(key);
         }
+        catch (GlobalPayException ex) when (trace != null)
+        {
+            trace.ErrorCode = ex.ProviderErrorCode;
+            throw;
+        }
+        catch (OperationCanceledException) when (trace != null)
+        {
+            trace.ErrorCode = "CANCELLED";
+            throw;
+        }
         finally
         {
-            lock (slot)
+            if (slot != null)
             {
-                slot.Users--;
-                slot.LastUse = Stopwatch.GetTimestamp();
+                lock (slot)
+                {
+                    slot.Users--;
+                    slot.LastUse = Stopwatch.GetTimestamp();
+                }
+            }
+            if (trace != null)
+            {
+                trace.Entries = Volatile.Read(ref _count);
+                trace.Elapsed = TimeSpan.FromTicks((long)((Stopwatch.GetTimestamp() - started) *
+                    ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency)));
+                try { _options.OnCacheResolved!(trace); }
+                catch (Exception) { /* Diagnostics are best effort and cannot change the outcome. */ }
             }
         }
     }
