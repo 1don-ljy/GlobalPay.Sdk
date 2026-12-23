@@ -7,6 +7,27 @@ namespace GlobalPay.UnitTests;
 
 public sealed class ClientLifetimeTests
 {
+    [Theory]
+    [InlineData("http://merchant.example")]
+    [InlineData("https://user@merchant.example")]
+    [InlineData("https://merchant.example/?tenant=one")]
+    [InlineData("https://merchant.example/#path")]
+    [InlineData("/relative")]
+    [InlineData("")]
+    public void FixedRegistrationsRequireSafeHttpsApiEndpoints(string url)
+    {
+        var momo = new Providers.Momo.MomoOptions { PartnerCode = "p", AccessKey = "a", SecretKey = "s", CustomBaseUrl = url };
+        var zalo = new Providers.ZaloPay.ZaloPayOptions { AppId = 42, Key1 = "a", Key2 = "b", CustomBaseUrl = url };
+        var aw = new Providers.Airwallex.AirwallexOptions { ClientId = "c", ApiKey = "k", CustomBaseUrl = url };
+        Assert.Throws<ArgumentException>(momo.Validate);
+        Assert.Throws<ArgumentException>(zalo.Validate);
+        Assert.Throws<ArgumentException>(aw.Validate);
+        momo.CustomBaseUrl = zalo.CustomBaseUrl = aw.CustomBaseUrl = "https://proxy.example:8443/checkout/";
+        momo.Validate();
+        zalo.Validate();
+        aw.Validate();
+    }
+
     [Fact]
     public void DefaultHandlersNeverFollowRedirectsOrShareCookies()
     {

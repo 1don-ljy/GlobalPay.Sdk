@@ -64,6 +64,7 @@ public sealed class MomoOptions
 
     public void Validate()
     {
+        GlobalPay.Http.PaymentHttpOptions.ValidateCustomBaseUrl(CustomBaseUrl);
         if (DefaultRequestType is not ("captureWallet" or "payWithMethod" or "payWithATM" or "payWithCC"))
             throw new ArgumentException("Unsupported default MoMo product.", nameof(DefaultRequestType));
         if (string.IsNullOrWhiteSpace(PartnerCode))

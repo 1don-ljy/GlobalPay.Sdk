@@ -66,6 +66,7 @@ public sealed class ZaloPayOptions
 
     public void Validate()
     {
+        GlobalPay.Http.PaymentHttpOptions.ValidateCustomBaseUrl(CustomBaseUrl);
         if (MinimumPaymentVnd < 1 || MaximumPaymentVnd < MinimumPaymentVnd ||
             MinimumRefundVnd < 1 || MaximumRefundVnd < MinimumRefundVnd)
             throw new ArgumentException("Invalid ZaloPay amount limits.");

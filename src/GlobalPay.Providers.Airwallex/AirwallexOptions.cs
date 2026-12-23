@@ -84,6 +84,7 @@ public sealed class AirwallexOptions
 
     public void Validate()
     {
+        GlobalPay.Http.PaymentHttpOptions.ValidateCustomBaseUrl(CustomBaseUrl);
         if (CheckoutMethodCodes != null && (CheckoutMethodCodes.Count == 0 ||
             CheckoutMethodCodes.Any(string.IsNullOrWhiteSpace) ||
             CheckoutMethodCodes.Distinct(StringComparer.OrdinalIgnoreCase).Count() != CheckoutMethodCodes.Count))

@@ -13,6 +13,16 @@ namespace GlobalPay.Http;
 /// </summary>
 public sealed class PaymentHttpOptions
 {
+    /// <summary>Fixed registrations may explicitly trust an HTTPS API origin or path prefix.</summary>
+    public static void ValidateCustomBaseUrl(string? value)
+    {
+        if (value == null) return;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || !uri.IsWellFormedOriginalString() ||
+            uri.Scheme != Uri.UriSchemeHttps || string.IsNullOrEmpty(uri.Host) ||
+            !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+            throw new ArgumentException("Configure an absolute HTTPS payment API base URL without credentials, query or fragment.", nameof(value));
+    }
+
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
     public string UserAgent { get; set; } = "GlobalPay-DotNet-Sdk/2.0";
 
