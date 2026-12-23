@@ -13,6 +13,23 @@ public sealed partial class MomoPaymentProvider
         _ => RefundStatus.Pending
     };
 
+    private (RefundStatus Status, string? Transaction, Money? Amount) ReadRefundEvidence(
+        int resultCode, long? transId, long? reportedAmount, Money? expectedAmount,
+        int? detailCode = null, string? expectedTransaction = null)
+    {
+        var status = MapRefundStatus(detailCode ?? resultCode);
+        string? transaction = transId is > 0 ? transId.Value.ToString(CultureInfo.InvariantCulture) : null;
+        // Failed refunds can have transId = 0. An explicit amount still needs to match the reservation.
+        Money? amount = reportedAmount is { } value ? Money.Vnd(value) : null;
+        if (reportedAmount is <= 0 || (amount != null && expectedAmount != null && amount != expectedAmount) ||
+            (transaction != null && expectedTransaction != null && transaction != expectedTransaction) ||
+            (status == RefundStatus.Succeeded && (transaction == null || amount == null)))
+            throw new PaymentProtocolException("MoMo refund does not match the reservation.", ProviderKey,
+                new MomoRefundConflictException(ProviderKey, status, transaction, amount, resultCode, detailCode));
+
+        return (status, transaction, amount);
+    }
+
     /// <summary>Query by the refund orderId. A successful lookup alone never proves a successful refund.</summary>
     public async Task<RefundQueryResult> QueryRefundAsync(QueryRefundRequest request,
         CancellationToken cancellationToken = default)
@@ -64,13 +81,10 @@ public sealed partial class MomoPaymentProvider
             }
         }
 
-        var status = match == null ? RefundStatus.Pending : MapRefundStatus(match.ResultCode);
-        var transaction = match?.TransId is > 0 ? match.TransId.Value.ToString(CultureInfo.InvariantCulture) : null;
-        Money? amount = match?.Amount is > 0 ? Money.Vnd(match.Amount.Value) : null;
-        if ((status == RefundStatus.Succeeded && (transaction == null || amount == null)) ||
-            (transaction != null && request.ProviderRefundId != null && transaction != request.ProviderRefundId) ||
-            (amount.HasValue && request.ExpectedAmount.HasValue && amount != request.ExpectedAmount))
-            throw new PaymentProtocolException("MoMo refund does not match the reservation.", ProviderKey);
+        var (status, transaction, amount) = match == null
+            ? (RefundStatus.Pending, null, null)
+            : ReadRefundEvidence(response.ResultCode, match.TransId, match.Amount, request.ExpectedAmount,
+                match.ResultCode, request.ProviderRefundId);
 
         return new RefundQueryResult
         {

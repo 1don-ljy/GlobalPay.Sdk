@@ -170,7 +170,7 @@ internal sealed class MomoRefundResponse : GlobalPay.Http.IPaymentResponseDiagno
     public string RequestId { get; set; } = string.Empty;
 
     [JsonPropertyName("amount")]
-    public long Amount { get; set; }
+    public long? Amount { get; set; }
 
     [JsonPropertyName("transId")]
     public long TransId { get; set; }

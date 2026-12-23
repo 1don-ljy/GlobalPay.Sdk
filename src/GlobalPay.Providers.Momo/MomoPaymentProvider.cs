@@ -311,9 +311,9 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
 
         ValidateEcho(response.PartnerCode, response.OrderId, request.MerchantRefundId, response.RequestId, requestId);
         CheckRequestResult(response.ResultCode);
-        if (response.ResultCode == 0 && (response.OrderId != request.MerchantRefundId || response.RequestId != requestId ||
-            response.TransId <= 0 || response.Amount != amount))
-            throw new PaymentProtocolException("MoMo refund does not match the request or has no transaction.", ProviderKey);
+        if (response.ResultCode == 0 && (response.OrderId != request.MerchantRefundId || response.RequestId != requestId))
+            throw new PaymentProtocolException("MoMo refund does not match the request.", ProviderKey);
+        var (status, transaction, _) = ReadRefundEvidence(response.ResultCode, response.TransId, response.Amount, request.RefundAmount);
 
         return new RefundResult
         {
@@ -321,14 +321,14 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
             {
                 ProviderKey = ProviderKey, Payment = request.Payment, MerchantRefundId = request.MerchantRefundId,
                 ProviderRefundRequestId = requestId,
-                ProviderRefundId = response.TransId > 0 ? response.TransId.ToString(CultureInfo.InvariantCulture) : null
+                ProviderRefundId = transaction
             },
             ProviderKey = ProviderKey,
             MerchantOrderId = request.MerchantOrderId,
             MerchantRefundId = request.MerchantRefundId,
             ProviderRefundId = response.TransId.ToString(CultureInfo.InvariantCulture),
             RefundAmount = request.RefundAmount,
-            Status = MapRefundStatus(response.ResultCode),
+            Status = status,
             RawStatusCode = response.ResultCode.ToString(CultureInfo.InvariantCulture),
             StatusMessage = response.Message
         };

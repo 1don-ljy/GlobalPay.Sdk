@@ -112,6 +112,43 @@ public sealed class MomoProtocolTests
     }
 
     [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1002, 0)]
+    [InlineData(1002, -1)]
+    [InlineData(43, 0)]
+    [InlineData(43, -1)]
+    [InlineData(7002, 49999)]
+    public async Task RefundSubmissionRejectsExplicitInvalidOrDifferentAmounts(int code, long amount)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            $$"""{"partnerCode":"p","orderId":"r","requestId":"r","resultCode":{{code}},"amount":{{amount}},"transId":88}"""));
+        using var client = new HttpClient(handler);
+        var error = await Assert.ThrowsAsync<PaymentProtocolException>(() => Create(client).RefundAsync(Refund));
+        Assert.Equal("INVALID_RESPONSE", error.ProviderErrorCode);
+        var evidence = Assert.IsType<MomoRefundConflictException>(error.InnerException);
+        Assert.Equal(Money.Vnd(amount), evidence.ObservedAmount);
+        Assert.Equal(code.ToString(), evidence.RawStatusCode);
+        Assert.Null(evidence.RawSubStatusCode);
+        Assert.Single(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(1002, "null", RefundStatus.Failed)]
+    [InlineData(1002, "50000", RefundStatus.Failed)]
+    [InlineData(43, "null", RefundStatus.Pending)]
+    [InlineData(43, "50000", RefundStatus.Pending)]
+    public async Task NonSuccessfulSubmissionAllowsUnknownOrMatchingAmounts(int code, string amount, RefundStatus status)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            $$"""{"partnerCode":"p","orderId":"r","requestId":"r","resultCode":{{code}},"amount":{{amount}},"transId":0}"""));
+        using var client = new HttpClient(handler);
+        var result = await Create(client).RefundAsync(Refund);
+        Assert.Equal(status, result.Status);
+        Assert.Null(result.Identifiers!.ProviderRefundId);
+        Assert.Equal(Refund.RefundAmount, result.RefundAmount);
+    }
+
+    [Theory]
     [InlineData(1001, PaymentStatus.Failed, RefundStatus.Failed)]
     [InlineData(7002, PaymentStatus.Pending, RefundStatus.Pending)]
     [InlineData(9000, PaymentStatus.Authorized, RefundStatus.Pending)]

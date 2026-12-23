@@ -59,6 +59,64 @@ public sealed class MomoRefundQueryTests
     }
 
     [Theory]
+    [InlineData(0, 0, true)]
+    [InlineData(0, -1, false)]
+    [InlineData(1002, 0, true)]
+    [InlineData(1002, -1, false)]
+    [InlineData(43, 0, false)]
+    [InlineData(43, -1, true)]
+    [InlineData(7002, 0, true)]
+    [InlineData(123456, long.MinValue, false)]
+    [InlineData(1002, 49999, true)]
+    [InlineData(43, 50001, true)]
+    public async Task ContradictoryMatchedAmountNeverBecomesMissing(int code, long amount, bool hasReservation)
+    {
+        var handler = Respond($$"""
+            {"partnerCode":"p","requestId":"QUERY","orderId":"purchase","resultCode":0,"message":"private-details",
+             "refundTrans":[{"orderId":"another","resultCode":0,"transId":11,"amount":50000},
+                            {"orderId":"refund","resultCode":{{code}},"transId":88,"amount":{{amount}}}]}
+            """);
+        using var client = new HttpClient(handler);
+        var gateway = Build(client);
+        var binding = await gateway.BindingAsync(PaymentProviders.Momo);
+        var error = await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.QueryRefundAsync(binding,
+            Query with { ExpectedAmount = hasReservation ? Query.ExpectedAmount : null }));
+        Assert.Equal("INVALID_RESPONSE", error.ProviderErrorCode);
+        var evidence = Assert.IsType<MomoRefundConflictException>(error.InnerException);
+        Assert.Equal(Money.Vnd(amount), evidence.ObservedAmount);
+        Assert.Equal("88", evidence.ObservedRefundId);
+        Assert.Equal("0", evidence.RawStatusCode);
+        Assert.Equal(code.ToString(), evidence.RawSubStatusCode);
+        Assert.Equal(code switch { 0 => RefundStatus.Succeeded, 1002 => RefundStatus.Failed, _ => RefundStatus.Pending },
+            evidence.ObservedStatus);
+        Assert.Null(error.RawResponseBody);
+        Assert.DoesNotContain("private-details", error.ToString());
+        Assert.Single(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(1002, "", RefundStatus.Failed)]
+    [InlineData(1002, ",\"amount\":null", RefundStatus.Failed)]
+    [InlineData(43, "", RefundStatus.Pending)]
+    [InlineData(43, ",\"amount\":null", RefundStatus.Pending)]
+    public async Task MissingAmountOnNonSuccessDoesNotBorrowAnotherRefundsEvidence(
+        int code, string amountField, RefundStatus status)
+    {
+        var handler = Respond($$"""
+            {"partnerCode":"p","requestId":"QUERY","orderId":"purchase","resultCode":0,"refundTrans":[
+              {"orderId":"other","resultCode":1002,"transId":0,"amount":-1},
+              {"orderId":"refund","resultCode":{{code}},"transId":0{{amountField}}}]}
+            """);
+        using var client = new HttpClient(handler);
+        var gateway = Build(client);
+        var result = await gateway.QueryRefundAsync(await gateway.BindingAsync(PaymentProviders.Momo), Query);
+        Assert.Equal(status, result.Status);
+        Assert.Equal(code.ToString(), result.RawSubStatusCode);
+        Assert.Null(result.ConfirmedAmount);
+        Assert.Null(result.Identifiers.ProviderRefundId);
+    }
+
+    [Theory]
     [InlineData("""{"resultCode":43}""")]
     [InlineData("""{"partnerCode":"p","requestId":"QUERY","orderId":"refund","resultCode":0,"refundTrans":[]}""")]
     [InlineData("""{"partnerCode":"p","requestId":"QUERY","orderId":"refund","resultCode":0,"refundTrans":[{"orderId":"other","resultCode":0}]}""")]
@@ -92,6 +150,8 @@ public sealed class MomoRefundQueryTests
     [InlineData("""{"orderId":"refund","resultCode":0,"amount":50000}""")]
     [InlineData("""{"orderId":"refund","transId":88,"amount":50000}""")]
     [InlineData("""{"orderId":"refund","resultCode":0},{"orderId":"refund","resultCode":1002}""")]
+    [InlineData("""{"orderId":"refund","resultCode":0,"transId":88}""")]
+    [InlineData("""{"orderId":"refund","resultCode":0,"transId":88,"amount":null}""")]
     public async Task UnknownOrConflictingDetailsCannotConfirmRefund(string details)
     {
         var handler = Respond($$"""{"partnerCode":"p","requestId":"QUERY","orderId":"refund","resultCode":0,"refundTrans":[{{details}}]}""");

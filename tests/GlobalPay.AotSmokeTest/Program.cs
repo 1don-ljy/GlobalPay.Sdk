@@ -230,6 +230,20 @@ static async Task Exercise(IPaymentGateway gateway)
         }
     }
 
+    try
+    {
+        await gateway.QueryRefundAsync(selected.Binding, new QueryRefundRequest
+        {
+            MerchantRefundId = "invalid-amount", ProviderRefundRequestId = "saved", ExpectedAmount = Money.Vnd(50000)
+        });
+        throw new InvalidOperationException("MoMo accepted a failed refund with a zero amount.");
+    }
+    catch (PaymentProtocolException ex) when (ex.InnerException is MomoRefundConflictException evidence)
+    {
+        Check(evidence.ObservedAmount == Money.Vnd(0) && evidence.RawSubStatusCode == "1002" &&
+            evidence.ObservedRefundId == null, "MoMo refund conflict");
+    }
+
     const string momo = """
         {"partnerCode":"p","orderId":"o","requestId":"id","amount":50000,"orderInfo":"info","orderType":"wallet",
         "transId":77,"resultCode":0,"message":"ok","payType":"qr","responseTime":123,"extraData":"",
@@ -300,6 +314,8 @@ internal sealed class RecordedChannel : HttpMessageHandler
     {
         using var doc = System.Text.Json.JsonDocument.Parse(body);
         var query = doc.RootElement.GetProperty("requestId").GetString();
+        if (doc.RootElement.GetProperty("orderId").GetString() == "invalid-amount")
+            return $$"""{"partnerCode":"p","requestId":"{{query}}","orderId":"invalid-amount","resultCode":0,"refundTrans":[{"orderId":"invalid-amount","resultCode":1002,"amount":0,"transId":0}]}""";
         return $$"""{"partnerCode":"p","requestId":"{{query}}","orderId":"r","resultCode":0,"refundTrans":[{"orderId":"r","resultCode":0,"amount":50000,"transId":88}]}""";
     }
 
