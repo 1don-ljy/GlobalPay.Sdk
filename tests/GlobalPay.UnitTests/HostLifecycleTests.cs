@@ -144,6 +144,26 @@ public sealed class HostLifecycleTests : IDisposable
     }
 
     [Fact]
+    public async Task IndependentMerchantsMayHaveTheSameSettlementNumber()
+    {
+        await Paid();
+        var key = new PaymentProviderKey("second-shop");
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(_client))
+            .AddZaloPay(o =>
+            {
+                o.ProviderKey = key; o.AppId = 43; o.Key1 = "one"; o.Key2 = "two"; o.UtcNow = () => _now;
+            }).Build();
+        var binding = (await gateway.GetRegistrationAsync(GatewayScenarios.Sandbox, key)).Binding;
+        var host = new ZaloPayHost(gateway, binding, _path);
+        await host.CheckoutAsync("order", "attempt", Money.Vnd(50000));
+        _query = """{"return_code":1,"amount":50000,"zp_trans_id":777}""";
+        Assert.Equal(PaymentStatus.Succeeded, (await host.QueryAsync("attempt")).Status);
+        Assert.Equal(2L, Scalar("SELECT count(DISTINCT scope) FROM attempts WHERE settlement='777' AND state='Succeeded'"));
+        Assert.Equal(2L, Scalar("SELECT count(DISTINCT scope) FROM fulfillment_outbox"));
+        Assert.Equal(0L, Scalar("SELECT count(*) FROM settlement_conflicts"));
+    }
+
+    [Fact]
     public async Task ConcurrentCallbacksCannotClaimTheSameSettlementForTwoOrders()
     {
         var tasks = new List<Func<Task<WebhookEvent>>>();

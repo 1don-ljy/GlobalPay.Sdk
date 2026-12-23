@@ -93,6 +93,42 @@ public sealed class MomoConfirmationTests
         Assert.Single(handler.Requests);
     }
 
+    [Theory]
+    [InlineData("captureWallet", true)]
+    [InlineData("payWithCC", true)]
+    [InlineData("payWithATM", false)]
+    [InlineData("payWithMethod", false)]
+    public async Task OnlyProductsSupportingTwoStepsCanReserveAManualHold(string product, bool supportsManual)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
+        using var http = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(http))
+            .AddMomo(new MomoOptions
+            {
+                PartnerCode = "p", AccessKey = "a", SecretKey = "s", DefaultRequestType = product,
+                DefaultIpnUrl = "https://merchant.example/ipn", DefaultRedirectUrl = "https://merchant.example/return"
+            }).Build();
+        var order = new CreatePaymentRequest
+        {
+            MerchantOrderId = "order", PaymentAttemptId = "attempt", Amount = Money.Vnd(50000)
+        };
+        var automatic = await gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Momo, order);
+        Assert.Equal(product, automatic.Request.PaymentMethodCode);
+        var manual = order with { ProviderOptions = new MomoPaymentOptions { AutoCapture = false } };
+        if (supportsManual)
+        {
+            var choice = await gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Momo, manual);
+            Assert.Equal(product, choice.Request.PaymentMethodCode);
+            Assert.False(Assert.IsType<MomoPaymentOptions>(choice.Request.ProviderOptions).AutoCapture);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Momo, manual));
+        }
+        Assert.Empty(handler.Requests);
+    }
+
     [Fact]
     public async Task RejectsInvalidActionsWrongHoldsAndRevocationBeforeDispatch()
     {
