@@ -12,7 +12,7 @@ namespace GlobalPay.Providers.Airwallex;
 /// Features automatic OAuth2 bearer token caching & refresh, PaymentIntents API, Refunds API,
 /// dynamic PaymentMethodTypes & Banks query APIs, and HMAC-SHA256 webhook verification (x-timestamp + raw body).
 /// </summary>
-public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider, IWebhookNotificationProvider, IPaymentMerchantIdentity
+public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider, IRefundQueryProvider, IWebhookNotificationProvider, IPaymentMerchantIdentity
 {
     public const string TimestampHeaderName = "x-timestamp";
     public const string SignatureHeaderName = "x-signature";
@@ -197,6 +197,51 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             RefundAmount = amount,
             Status = MapRefundStatus(response.Status),
             RawStatusCode = response.Status
+        };
+    }
+
+    /// <summary>Retrieve a known refund under the original merchant and connected account.</summary>
+    public async Task<RefundQueryResult> QueryRefundAsync(QueryRefundRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (request == null) throw new ArgumentNullException(nameof(request));
+        var id = request.ProviderRefundId;
+        if (string.IsNullOrWhiteSpace(id) || id is "." or ".." || string.IsNullOrWhiteSpace(request.MerchantRefundId) ||
+            string.IsNullOrWhiteSpace(request.ProviderRefundRequestId))
+            throw new ArgumentException("Airwallex requires the saved refund ID, merchant refund ID and original request ID.");
+        if (request.Payment != null && request.Payment.ProviderKey != ProviderKey)
+            throw new ArgumentException("Payment belongs to another registration.");
+        request.ExpectedAmount?.EnsurePositive();
+        var account = ResolveAccount(null, request.Payment);
+        var item = await SendAuthenticatedAsync<AirwallexCreateRefundRequest, AirwallexRefundResponse>(
+            HttpMethod.Get, "/api/v1/pa/refunds/" + Uri.EscapeDataString(id!), null, null,
+            AirwallexJsonContext.Default.AirwallexRefundResponse, account, cancellationToken).ConfigureAwait(false);
+        string? refund = null, order = null;
+        item.Metadata?.TryGetValue("merchant_refund_id", out refund);
+        item.Metadata?.TryGetValue("merchant_order_id", out order);
+        var amount = ParseMoney(item.Amount, item.Currency, request.ExpectedAmount?.Currency);
+        if (item.Id != id || string.IsNullOrWhiteSpace(item.Status) || string.IsNullOrWhiteSpace(item.PaymentIntentId) ||
+            (item.RequestId == null && refund == null) ||
+            (item.RequestId != null && item.RequestId != request.ProviderRefundRequestId) ||
+            (refund != null && refund != request.MerchantRefundId) ||
+            (request.Payment?.ProviderOrderId is { } intent && item.PaymentIntentId != intent) ||
+            (order != null && request.Payment?.MerchantOrderId is { } original && order != original) ||
+            (request.ExpectedAmount is { } expected && amount != expected))
+            throw new PaymentProtocolException("Airwallex refund does not match the reservation.", ProviderKey);
+
+        return new RefundQueryResult
+        {
+            Identifiers = new RefundIdentifiers
+            {
+                ProviderKey = ProviderKey, MerchantRefundId = request.MerchantRefundId,
+                ProviderRefundRequestId = request.ProviderRefundRequestId, ProviderRefundId = item.Id,
+                Payment = (request.Payment ?? new PaymentIdentifiers { ProviderKey = ProviderKey }) with
+                {
+                    ProviderOrderId = item.PaymentIntentId, AccountId = account,
+                    MerchantOrderId = request.Payment?.MerchantOrderId ?? order
+                }
+            },
+            Status = MapRefundStatus(item.Status), RawStatusCode = item.Status, ConfirmedAmount = amount
         };
     }
 

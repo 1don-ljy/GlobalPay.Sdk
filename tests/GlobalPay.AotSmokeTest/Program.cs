@@ -149,7 +149,19 @@ static async Task Exercise(IPaymentGateway gateway)
                 new QueryRefundRequest { MerchantRefundId = "r", ProviderRefundRequestId = saved });
             Check(status.Status == RefundStatus.Succeeded && status.ConfirmedAmount == null, "refund query");
         }
-        else Check(refund.Status == RefundStatus.Succeeded, "refund");
+        else
+        {
+            Check(refund.Status == RefundStatus.Succeeded, "refund");
+            if (key == PaymentProviders.Airwallex)
+            {
+                var queried = await gateway.QueryRefundAsync(binding, new QueryRefundRequest
+                {
+                    MerchantRefundId = "r", ProviderRefundRequestId = refund.Identifiers!.ProviderRefundRequestId,
+                    ProviderRefundId = refund.Identifiers.ProviderRefundId, ExpectedAmount = value, Payment = paid.Identifiers
+                });
+                Check(queried.Status == RefundStatus.Succeeded && queried.ConfirmedAmount == value, "refund retrieval");
+            }
+        }
     }
 
     const string momo = """
@@ -239,7 +251,7 @@ internal sealed class RecordedChannel : HttpMessageHandler
             "/api/v1/pa/config/banks" => """{"has_more":false,"items":[{"bank_name":"test"}]}""",
             "/api/v1/pa/payment_intents/create" => """{"id":"pi","merchant_order_id":"order","status":"REQUIRES_PAYMENT_METHOD","client_secret":"sdk","currency":"USD","amount":50}""",
             "/api/v1/pa/payment_intents/pi" => """{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50,"captured_amount":50}""",
-            "/api/v1/pa/refunds/create" => """{"id":"rf","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}""",
+            "/api/v1/pa/refunds/create" or "/api/v1/pa/refunds/rf" => """{"id":"rf","request_id":"r","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}""",
             "/v2/gateway/api/create" when body.Contains("\"autoCapture\":false") => """{"resultCode":0,"orderId":"order","requestId":"order","amount":50000,"payUrl":"https://pay"}""",
             "/v2/gateway/api/query" => """{"resultCode":0,"orderId":"order","transId":77,"amount":50000}""",
             "/v2/gateway/api/refund" => """{"resultCode":0,"orderId":"r","requestId":"r","transId":88,"amount":50000}""",
