@@ -384,6 +384,9 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         string? refundId = RefundId(response);
         if (refundId != null && request.ProviderRefundId != null && request.ProviderRefundId != refundId)
             throw new PaymentProtocolException("ZaloPay returned a different refund transaction.", ProviderKey);
+        Money? confirmed = response.Amount is { } amount ? Money.Vnd(amount) : null;
+        if (response.Amount is <= 0 || (confirmed != null && request.ExpectedAmount is { } expected && confirmed != expected))
+            throw new PaymentProtocolException("ZaloPay returned an invalid or conflicting refund amount.", ProviderKey);
         // -1 and -16 are in progress. -101, rate limits, service and request errors do not prove a failed refund.
         var status = (response.ReturnCode, response.SubReturnCode) switch
         {
@@ -398,7 +401,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
                 ProviderKey = ProviderKey, MerchantRefundId = request.MerchantRefundId, ProviderRefundRequestId = id,
                 ProviderRefundId = refundId ?? request.ProviderRefundId
             },
-            ConfirmedAmount = response.Amount is > 0 ? Money.Vnd(response.Amount.Value) : null,
+            ConfirmedAmount = confirmed,
             Status = status,
             RawStatusCode = response.ReturnCode.ToString(CultureInfo.InvariantCulture),
             RawSubStatusCode = response.SubReturnCode?.ToString(CultureInfo.InvariantCulture),

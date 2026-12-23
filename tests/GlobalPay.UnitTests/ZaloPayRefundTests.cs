@@ -77,10 +77,37 @@ public sealed class ZaloPayRefundTests
             gateway.QueryRefundAsync(binding, query with { ExpectedAmount = Money.Vnd(0) }));
         Assert.Empty(handler.Requests);
         Assert.Null((await gateway.QueryRefundAsync(binding, query)).ConfirmedAmount);
+        json = """{"return_code":1,"amount":null}""";
+        var unreported = await gateway.QueryRefundAsync(binding, query);
+        Assert.Equal(RefundStatus.Succeeded, unreported.Status);
+        Assert.Null(unreported.ConfirmedAmount);
         json = """{"return_code":1,"amount":50001}""";
         await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.QueryRefundAsync(binding, query));
         json = """{"return_code":1,"amount":50000}""";
         Assert.Equal(query.ExpectedAmount, (await gateway.QueryRefundAsync(binding, query)).ConfirmedAmount);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(-1, true)]
+    [InlineData(0, false)]
+    [InlineData(-1, false)]
+    [InlineData(9999, true)]
+    public async Task ReportedInvalidAmountCannotConfirmARefund(long amount, bool hasExpected)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            $$"""{"return_code":1,"sub_return_code":1,"amount":{{amount}}}"""));
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        var query = new QueryRefundRequest
+        {
+            MerchantRefundId = "r", ProviderRefundRequestId = provider.GenerateRefundRequestId("r"),
+            ExpectedAmount = hasExpected ? Money.Vnd(10000) : null
+        };
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.QueryRefundAsync(query));
+        var gateway = new PaymentGateway(new[] { provider });
+        var binding = await gateway.BindingAsync(provider.ProviderKey);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.QueryRefundAsync(binding, query));
     }
 
     [Fact]
