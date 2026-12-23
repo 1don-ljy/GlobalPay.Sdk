@@ -48,6 +48,7 @@ static void Configure(IPaymentRegistrationBuilder builder) => builder
     .AddAirwallex(o =>
     {
         o.ClientId = "client"; o.ApiKey = "key"; o.WebhookSecret = "secret"; o.OnBehalfOfAccountId = "acct";
+        o.WebhookTimestampTolerance = TimeSpan.FromMinutes(3);
         o.WebhookManagement = new AirwallexWebhookCredentials("admin", "admin-key");
     })
     .AddAirwallexWebhookManagement()

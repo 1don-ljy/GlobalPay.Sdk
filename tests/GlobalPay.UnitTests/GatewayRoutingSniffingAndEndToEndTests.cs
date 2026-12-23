@@ -70,7 +70,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
             {
                 opt.ClientId = "awx_client";
                 opt.ApiKey = "awx_key";
-                opt.WebhookSecret = "awx_wh_secret";
+                opt.EnableWebhooks = false;
             })
             .AddMomo(opt =>
             {
@@ -176,6 +176,9 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
                 o.ClientId = "id";
                 o.ApiKey = "key";
                 o.WebhookSecret = awxWebhookSecret;
+                o.WebhookAccountId = "merchant";
+                o.WebhookTimestampTolerance = TimeSpan.FromMinutes(3);
+                o.UtcNow = () => DateTimeOffset.FromUnixTimeMilliseconds(1702290000000);
             })
             .AddMomo(o =>
             {
@@ -194,7 +197,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         var gateway = sp.GetRequiredService<IPaymentGateway>();
 
         // 1. Verify Airwallex Webhook
-        const string awxBody = "{\"id\":\"evt_01\",\"name\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"id\":\"int_101\",\"merchant_order_id\":\"ORD_AWX_101\",\"amount\":120.50,\"captured_amount\":120.50,\"currency\":\"USD\",\"status\":\"SUCCEEDED\"}}}";
+        const string awxBody = "{\"id\":\"evt_01\",\"account_id\":\"merchant\",\"name\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"id\":\"int_101\",\"merchant_order_id\":\"ORD_AWX_101\",\"amount\":120.50,\"captured_amount\":120.50,\"currency\":\"USD\",\"status\":\"SUCCEEDED\"}}}";
         const string awxTimestamp = "1702290000000";
         string awxSig = AirwallexPaymentProvider.ComputeWebhookSignature(
             awxWebhookSecret,

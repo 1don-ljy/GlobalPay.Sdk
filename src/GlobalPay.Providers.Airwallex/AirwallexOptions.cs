@@ -32,7 +32,7 @@ public sealed class AirwallexOptions
     /// <summary>Optional independent scoped credentials for explicit subscription operations only.</summary>
     public AirwallexWebhookCredentials? WebhookManagement { get; set; }
 
-    /// <summary>Null preserves legacy opt-in via a nonempty WebhookSecret.</summary>
+    /// <summary>Null enables verification when a secret is present. All verifiers require an account and tolerance.</summary>
     public bool? EnableWebhooks { get; set; }
     /// <summary>Configured connected account for all authorized requests, including payment configuration.</summary>
     public string? OnBehalfOfAccountId { get; set; }
@@ -92,7 +92,7 @@ public sealed class AirwallexOptions
         if (UtcNow is null) throw new ArgumentNullException(nameof(UtcNow));
         if (EnableWebhooks == true && !CanVerify)
             throw new ArgumentException("Enabled webhooks require a subscription secret.", nameof(WebhookSecret));
-        if (WebhookTimestampTolerance <= TimeSpan.Zero || (EnableWebhooks == true && !WebhookTimestampTolerance.HasValue))
+        if (WebhookTimestampTolerance <= TimeSpan.Zero || (CanVerify && !WebhookTimestampTolerance.HasValue))
             throw new ArgumentException("Choose a positive webhook timestamp tolerance for this subscription.", nameof(WebhookTimestampTolerance));
         if (OnBehalfOfAccountId != null && (string.IsNullOrWhiteSpace(OnBehalfOfAccountId) ||
             OnBehalfOfAccountId.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))))
@@ -103,9 +103,8 @@ public sealed class AirwallexOptions
             throw new ArgumentException("Airwallex ClientId is required.", nameof(ClientId));
         if (string.IsNullOrWhiteSpace(ApiKey) && !WebhookOnly)
             throw new ArgumentException("Airwallex ApiKey is required.", nameof(ApiKey));
-        if (WebhookOnly && CanVerify && (WebhookTimestampTolerance == null ||
-            (WebhookAccountId ?? OnBehalfOfAccountId) == null))
-            throw new ArgumentException("Verification-only registrations require a bound account and timestamp tolerance.");
+        if (CanVerify && (WebhookAccountId ?? OnBehalfOfAccountId) == null)
+            throw new ArgumentException("Airwallex webhooks require a bound account.", nameof(WebhookAccountId));
         if (WebhookManagement != null)
         {
             if (WebhookManagement.ClientId == ClientId || WebhookManagement.ApiKey == ApiKey)

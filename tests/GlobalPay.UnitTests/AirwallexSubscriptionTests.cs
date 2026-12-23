@@ -295,6 +295,8 @@ public sealed class AirwallexSubscriptionTests
         options.WebhookManagement = new AirwallexWebhookCredentials("admin", "admin-only");
         options.WebhookAccountId = "merchant";
         options.WebhookSecret = "original";
+        options.WebhookTimestampTolerance = TimeSpan.FromMinutes(3);
+        options.UtcNow = () => DateTimeOffset.FromUnixTimeMilliseconds(1702290000000);
         var handler = new RecordedHttpMessageHandler((req, _, _) =>
             req.RequestUri!.AbsolutePath.EndsWith("/login") ? Login(req) : JsonResponse(Subscription));
         using var http = new HttpClient(handler);

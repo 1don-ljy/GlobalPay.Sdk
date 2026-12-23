@@ -59,6 +59,28 @@ public sealed class AirwallexWebhookTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(null)]
+    public void FixedAndImplicitVerifiersRequireBothAccountAndPositiveTolerance(bool? enabled)
+    {
+        var options = Options();
+        options.EnableWebhooks = enabled;
+        options.WebhookTimestampTolerance = null;
+        Assert.Throws<ArgumentException>(() => Provider(options));
+        options.WebhookTimestampTolerance = TimeSpan.Zero;
+        Assert.Throws<ArgumentException>(() => Provider(options));
+        options.WebhookTimestampTolerance = TimeSpan.FromMinutes(3);
+        options.WebhookAccountId = null;
+        Assert.Throws<ArgumentException>(() => Provider(options));
+        options.OnBehalfOfAccountId = "merchant";
+        Assert.True(Provider(options).CanHandleWebhook(Sign(Payment)));
+        options.OnBehalfOfAccountId = null;
+        options.WebhookTimestampTolerance = null;
+        options.EnableWebhooks = false;
+        Assert.False(Provider(options).CanHandleWebhook(Sign(Payment)));
+    }
+
+    [Theory]
     [InlineData(-300001)]
     [InlineData(300001)]
     [InlineData(-1702290000000)]

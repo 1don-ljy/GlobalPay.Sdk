@@ -16,9 +16,6 @@ public sealed class AirwallexConfiguration : PaymentConfiguration
             binding.Address.UseSandbox != _options.UseSandbox || binding.MerchantId != _options.ClientId ||
             binding.AccountId != _options.OnBehalfOfAccountId || _options.CustomBaseUrl != null)
             throw new ArgumentException("Airwallex identity or environment does not match the binding.");
-        if (_options.CanVerify && (_options.WebhookTimestampTolerance == null ||
-            (_options.WebhookAccountId ?? _options.OnBehalfOfAccountId) == null))
-            throw new ArgumentException("External webhooks require a bound account and a delivery tolerance.");
         _options.UtcNow = () => DateTimeOffset.UtcNow;
     }
 
