@@ -22,6 +22,10 @@ internal sealed class MomoAuthorization : IPaymentAuthorization
     public string ProviderAuthorizationId { get; }
     internal PaymentIdentifiers Payment { get; }
     internal Money Amount { get; }
+    private int _claimed;
+
+    // A copied PaymentResult still references the same evidence, even across gateway instances.
+    internal bool TryClaim() => Interlocked.CompareExchange(ref _claimed, 1, 0) == 0;
 
     internal MomoAuthorization(PaymentIdentifiers payment, Money amount, string transaction)
     {
@@ -63,6 +67,33 @@ public static partial class MomoGatewayBuilderExtensions
 
 public sealed partial class MomoPaymentProvider
 {
+    // The sandbox fallback is for isolated tests. Never evict an uncertain decision to make room.
+    private HashSet<string>? _sandboxClaims;
+    private readonly object _claimLock = new();
+
+    private bool TryReserveSandbox(MomoConfirmationDecision decision)
+    {
+        if (!_options.UseSandbox)
+            throw new GlobalPayException("Configure a durable MoMo confirmation store before manual confirmation.",
+                ProviderKey, "MOMO_CONFIRMATION_STORE_REQUIRED");
+
+        lock (_claimLock)
+        {
+            var claims = _sandboxClaims ??= new HashSet<string>(StringComparer.Ordinal);
+            string order = "order:" + decision.Payment.ProviderOrderId;
+            string authorization = "hold:" + decision.ProviderAuthorizationId;
+            string request = "request:" + decision.RequestId;
+            if (claims.Contains(order) || claims.Contains(authorization) || claims.Contains(request)) return false;
+            if (claims.Count >= 3 * 4096)
+                throw new GlobalPayException("Configure a durable store for more sandbox confirmations.",
+                    ProviderKey, "MOMO_CONFIRMATION_STORE_REQUIRED");
+            claims.Add(order);
+            claims.Add(authorization);
+            claims.Add(request);
+            return true;
+        }
+    }
+
     internal async Task<PaymentResult> ConfirmAsync(MomoConfirmationRequest request, CancellationToken cancellationToken)
     {
         var authorization = request.Authorization;
@@ -81,6 +112,17 @@ public sealed partial class MomoPaymentProvider
             RequestType = action, Amount = amount, Lang = _options.Language, Description = description,
             Signature = CryptoHelper.ComputeHmacSha256Hex(_options.SecretKey, signed)
         };
+        // Merchant resolution, revocation and evidence validation precede the durable claim.
+        // Commit before HTTP. A failed write, lost response or cancellation must never enable another command.
+        cancellationToken.ThrowIfCancellationRequested();
+        var decision = new MomoConfirmationDecision(ids, hold.ProviderAuthorizationId, hold.Amount, request.Action, request.RequestId);
+        var store = _options.ConfirmationStore;
+        if (!hold.TryClaim() || !(store == null
+            ? TryReserveSandbox(decision)
+            : await store.TryReserveAsync(decision, cancellationToken).ConfigureAwait(false)))
+            throw new GlobalPayException("A MoMo confirmation is already reserved. Reconcile the original payment.",
+                ProviderKey, "MOMO_CONFIRMATION_RESERVED");
+        cancellationToken.ThrowIfCancellationRequested();
         var response = await _transport.SendJsonAsync(ProviderKey, HttpMethod.Post,
             new Uri($"{_options.GetEffectiveBaseUrl()}/v2/gateway/api/confirm"), payload,
             MomoJsonContext.Default.MomoConfirmRequest, MomoJsonContext.Default.MomoConfirmResponse,
@@ -100,6 +142,8 @@ public sealed partial class MomoPaymentProvider
         // A declined or duplicate command cannot establish the final state of the original hold.
         var status = response.ResultCode != 0 ? PaymentStatus.Pending :
             request.Action == MomoConfirmationAction.Capture ? PaymentStatus.Succeeded : PaymentStatus.Cancelled;
+        if (store != null && status != PaymentStatus.Pending)
+            await store.CompleteAsync(decision, status, cancellationToken).ConfigureAwait(false);
         return new PaymentResult
         {
             ProviderKey = ProviderKey, MerchantOrderId = order, Amount = hold.Amount, Status = status,

@@ -53,6 +53,12 @@ public sealed class MomoOptions
     public bool EnableInternationalCard { get; set; }
     public bool EnablePayWithMethod { get; set; }
 
+    /// <summary>
+    /// Shared decision journal required for live manual capture/cancel. Register the same durable
+    /// store for every worker and configuration snapshot. Sandbox-only fallback is instance-local.
+    /// </summary>
+    public IMomoConfirmationStore? ConfirmationStore { get; set; }
+
     public bool UseSandbox { get; set; } = true;
     public string? CustomBaseUrl { get; set; }
     public int Priority { get; set; } = 10;

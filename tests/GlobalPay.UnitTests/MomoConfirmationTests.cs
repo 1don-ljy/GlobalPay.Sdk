@@ -112,6 +112,98 @@ public sealed class MomoConfirmationTests
         Assert.Equal(2, handler.Requests.Count);
     }
 
+    [Fact]
+    public async Task AnUncertainDecisionBlocksReplaysAndOppositeActionsEvenAfterAnotherQuery()
+    {
+        var handler = Respond("""{"resultCode":41}""");
+        using var http = new HttpClient(handler);
+        var gateway = Build(http);
+        var original = Command(await gateway.QueryPaymentAsync(Binding, Query));
+        var second = Command(await gateway.QueryPaymentAsync(Binding, Query));
+        Assert.Equal(PaymentStatus.Pending, (await gateway.ConfirmMomoPaymentAsync(Binding, original)).Status);
+        foreach (var replay in new[]
+        {
+            original, original with { Action = MomoConfirmationAction.Cancel, RequestId = "other" },
+            second, second with { Action = MomoConfirmationAction.Cancel, RequestId = "new-id" }
+        })
+        {
+            var error = await Assert.ThrowsAsync<GlobalPayException>(() =>
+                gateway.ConfirmMomoPaymentAsync(Binding, replay));
+            Assert.Equal("MOMO_CONFIRMATION_RESERVED", error.ProviderErrorCode);
+        }
+        Assert.Single(handler.Requests, x => x.Uri.AbsolutePath.EndsWith("/confirm", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ConcurrentCopiesOfOneHoldHaveExactlyOneSenderAcrossGatewayInstances()
+    {
+        int sends = 0;
+        var gateways = Enumerable.Range(0, 16).Select(_ => new HttpClient(
+            new RecordedHttpMessageHandler((request, _, _) =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("/query", StringComparison.Ordinal))
+                    return RecordedHttpMessageHandler.JsonResponse(Hold);
+                Interlocked.Increment(ref sends);
+                return RecordedHttpMessageHandler.JsonResponse("""{"resultCode":41}""");
+            }))).ToArray();
+        try
+        {
+            var original = await Build(gateways[0]).QueryPaymentAsync(Binding, Query);
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var calls = gateways.Select(async (client, i) =>
+            {
+                var command = Command(original with { }) with
+                {
+                    RequestId = $"decision-{i}",
+                    Action = i % 2 == 0 ? MomoConfirmationAction.Cancel : MomoConfirmationAction.Capture
+                };
+                var gateway = Build(client);
+                await start.Task;
+                try { return (await gateway.ConfirmMomoPaymentAsync(Binding, command)).Status.ToString(); }
+                catch (GlobalPayException e) { return e.ProviderErrorCode; }
+            }).ToArray();
+            start.SetResult();
+            var results = await Task.WhenAll(calls);
+            Assert.Single(results, x => x == "Pending");
+            Assert.Equal(15, results.Count(x => x == "MOMO_CONFIRMATION_RESERVED"));
+            Assert.Equal(1, sends);
+        }
+        finally { foreach (var client in gateways) client.Dispose(); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LiveConfirmationRequiresACommittedDecisionBeforeSending(bool storageFailure)
+    {
+        var live = new PaymentBinding(new PaymentAddress("tenant", false, Binding.ProviderKey),
+            "reg", PaymentProviders.Momo, "p");
+        var handler = Respond(Success);
+        using var http = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(http))
+            .AddMomo(live, new MomoOptions
+            {
+                UseSandbox = false, ProviderKey = live.ProviderKey, PartnerCode = "p", SecretKey = "s", AccessKey = "a",
+                ConfirmationStore = storageFailure ? new UnavailableStore() : null
+            }).Build();
+        var hold = await gateway.QueryPaymentAsync(live, Query with { Payment = Query.Payment! with { Binding = live } });
+        var command = Command(hold);
+        if (storageFailure)
+            await Assert.ThrowsAsync<IOException>(() => gateway.ConfirmMomoPaymentAsync(live, command));
+        else
+            Assert.Equal("MOMO_CONFIRMATION_STORE_REQUIRED", (await Assert.ThrowsAsync<GlobalPayException>(() =>
+                gateway.ConfirmMomoPaymentAsync(live, command))).ProviderErrorCode);
+        Assert.Equal("/v2/gateway/api/query", Assert.Single(handler.Requests).Uri.AbsolutePath);
+    }
+
+    private sealed class UnavailableStore : IMomoConfirmationStore
+    {
+        public Task<bool> TryReserveAsync(MomoConfirmationDecision decision, CancellationToken cancellationToken) =>
+            throw new IOException();
+        public Task CompleteAsync(MomoConfirmationDecision decision, PaymentStatus status, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException();
+    }
+
     [Theory]
     [InlineData("captureWallet", true)]
     [InlineData("payWithCC", true)]

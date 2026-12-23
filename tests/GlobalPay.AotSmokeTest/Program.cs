@@ -166,10 +166,20 @@ static async Task Exercise(IPaymentGateway gateway)
         {
             Check(order.Authorization == null && paid.Authorization?.ProviderAuthorizationId == "77" &&
                 paid.Status == PaymentStatus.Authorized && paid.Identifiers!.ProviderTransactionId == null, "hold");
-            paid = await gateway.ConfirmMomoPaymentAsync(binding, new MomoConfirmationRequest
+            var command = new MomoConfirmationRequest
             {
                 Authorization = paid, Action = MomoConfirmationAction.Capture, RequestId = "capture-1"
-            });
+            };
+            paid = await gateway.ConfirmMomoPaymentAsync(binding, command);
+            try
+            {
+                await gateway.ConfirmMomoPaymentAsync(binding, command with
+                {
+                    Action = MomoConfirmationAction.Cancel, RequestId = "cancel-1"
+                });
+                throw new InvalidOperationException("Conflicting MoMo decision was accepted.");
+            }
+            catch (GlobalPayException ex) when (ex.ProviderErrorCode == "MOMO_CONFIRMATION_RESERVED") { }
             Check(paid.Authorization == null && paid.Identifiers!.ProviderTransactionId == "77", "capture");
         }
         Check(paid.Status == PaymentStatus.Succeeded && paid.Amount == value, "payment");
