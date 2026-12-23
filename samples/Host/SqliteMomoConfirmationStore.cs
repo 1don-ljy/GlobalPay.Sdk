@@ -9,9 +9,18 @@ namespace GlobalPay.Samples;
 /// </summary>
 public sealed class SqliteMomoConfirmationStore : IMomoConfirmationStore
 {
+    // SQLite permits one writer per database. Queue local writers before opening connections.
+    // Bounded stripes avoid retaining a semaphore for every file ever seen. The database constraints
+    // still decide ownership across processes, path aliases and restarts.
+    private static readonly SemaphoreSlim[] Writers = Enumerable.Range(0, 32).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
     private readonly string _path;
+    private readonly SemaphoreSlim _writer;
 
-    public SqliteMomoConfirmationStore(string databasePath) => _path = Path.GetFullPath(databasePath);
+    public SqliteMomoConfirmationStore(string databasePath)
+    {
+        _path = Path.GetFullPath(databasePath);
+        _writer = Writers[(uint)StringComparer.OrdinalIgnoreCase.GetHashCode(_path) % Writers.Length];
+    }
 
     private SqliteConnection Open(SqliteOpenMode mode = SqliteOpenMode.ReadWrite)
     {
@@ -42,46 +51,50 @@ public sealed class SqliteMomoConfirmationStore : IMomoConfirmationStore
         command.ExecuteNonQuery();
     }
 
-    public Task<bool> TryReserveAsync(MomoConfirmationDecision decision, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        using var db = Open();
-        using var command = db.CreateCommand();
-        // One atomic autocommit statement. The insert commits before permission to send is returned.
-        command.CommandText = """
+    // One atomic autocommit statement. The insert commits before permission to send is returned.
+    public Task<bool> TryReserveAsync(MomoConfirmationDecision decision, CancellationToken cancellationToken) =>
+        WriteAsync(decision, null, """
             INSERT INTO momo_confirmations(
                 sandbox,partner,channel_order,tenant,provider,registration,business_order,attempt,creation_request,
                 product,authorization,amount_vnd,action,request_id)
             VALUES($sandbox,$partner,$order,$tenant,$provider,$registration,$business,$attempt,$creation,
                    $product,$authorization,$amount,$action,$request)
             ON CONFLICT DO NOTHING
-            """;
-        BindDecision(command, decision);
-        return Task.FromResult(command.ExecuteNonQuery() == 1);
-    }
+            """, cancellationToken);
 
-    public Task CompleteAsync(MomoConfirmationDecision decision, PaymentStatus status, CancellationToken cancellationToken)
+    public async Task CompleteAsync(MomoConfirmationDecision decision, PaymentStatus status, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if ((decision.Action, status) is not ((MomoConfirmationAction.Capture, PaymentStatus.Succeeded)
             or (MomoConfirmationAction.Cancel, PaymentStatus.Cancelled)))
             throw new InvalidOperationException("Outcome disagrees with the reserved decision.");
 
-        using var db = Open();
-        using var command = db.CreateCommand();
-        command.CommandText = """
+        bool completed = await WriteAsync(decision, status, """
             UPDATE momo_confirmations SET outcome=$outcome
             WHERE sandbox=$sandbox AND partner=$partner AND channel_order=$order
               AND tenant=$tenant AND provider=$provider AND registration=$registration
               AND business_order=$business AND attempt IS $attempt AND creation_request IS $creation
               AND product IS $product AND authorization=$authorization AND amount_vnd=$amount
               AND action=$action AND request_id=$request AND outcome IN ('Pending',$outcome)
-            """;
-        BindDecision(command, decision);
-        command.Parameters.AddWithValue("$outcome", status.ToString());
-        if (command.ExecuteNonQuery() != 1)
-            throw new InvalidOperationException("Missing or conflicting MoMo decision.");
-        return Task.CompletedTask;
+            """, cancellationToken);
+        if (!completed) throw new InvalidOperationException("Missing or conflicting MoMo decision.");
+    }
+
+    private async Task<bool> WriteAsync(MomoConfirmationDecision decision, PaymentStatus? outcome, string sql,
+        CancellationToken cancellationToken)
+    {
+        await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var db = Open();
+            using var command = db.CreateCommand();
+            command.CommandText = sql;
+            BindDecision(command, decision);
+            if (outcome.HasValue) command.Parameters.AddWithValue("$outcome", outcome.Value.ToString());
+            cancellationToken.ThrowIfCancellationRequested();
+            return command.ExecuteNonQuery() == 1;
+        }
+        finally { _writer.Release(); }
     }
 
     public (MomoConfirmationDecision Decision, PaymentStatus Status)? Find(PaymentBinding binding, string providerOrderId)

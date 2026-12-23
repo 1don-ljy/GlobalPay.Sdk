@@ -123,6 +123,70 @@ public sealed class MomoDecisionTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IndependentGatewaysCompeteForOneDecisionAndReplaysNeverSend(bool cancelAfterCommit)
+    {
+        var store = new SqliteMomoConfirmationStore(_db);
+        int sends = 0;
+        async Task<string> Compete(int index, Task start)
+        {
+            using var cts = new CancellationTokenSource();
+            using var client = new HttpClient(new RecordedHttpMessageHandler((request, _, _) =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("/query", StringComparison.Ordinal))
+                    return RecordedHttpMessageHandler.JsonResponse(Hold);
+                Interlocked.Increment(ref sends);
+                return RecordedHttpMessageHandler.JsonResponse("""{"resultCode":41}""");
+            }));
+            var gateway = Build(client, store: cancelAfterCommit ? new CancelAfterCommit(new SqliteMomoConfirmationStore(_db), cts) : null);
+            var hold = await gateway.QueryPaymentAsync(Binding, Query);
+            await start;
+            try
+            {
+                var result = await gateway.ConfirmMomoPaymentAsync(Binding, new MomoConfirmationRequest
+                {
+                    Authorization = hold, RequestId = $"decision-{index}",
+                    Action = index % 2 == 0 ? MomoConfirmationAction.Capture : MomoConfirmationAction.Cancel
+                }, cts.Token);
+                return result.Status.ToString();
+            }
+            catch (GlobalPayException ex) when (ex.ProviderErrorCode == "MOMO_CONFIRMATION_RESERVED") { return "blocked"; }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { return "cancelled"; }
+        }
+
+        for (int round = 0; round < 2; round++)
+        {
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var calls = Enumerable.Range(0, 32).Select(i => Compete(i, start.Task)).ToArray();
+            start.SetResult();
+            var results = await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(round == 0 ? 31 : 32, results.Count(x => x == "blocked"));
+            if (round == 0)
+            {
+                int winner = Array.IndexOf(results, cancelAfterCommit ? "cancelled" : "Pending");
+                Assert.True(winner >= 0);
+                Assert.Equal($"decision-{winner}", store.Find(Binding, "order")?.Decision.RequestId);
+            }
+            Assert.Equal(PaymentStatus.Pending, store.Find(Binding, "order")?.Status);
+            Assert.Equal(cancelAfterCommit ? 0 : 1, sends);
+        }
+    }
+
+    private sealed class CancelAfterCommit(IMomoConfirmationStore store, CancellationTokenSource cts) : IMomoConfirmationStore
+    {
+        public async Task<bool> TryReserveAsync(MomoConfirmationDecision decision, CancellationToken token)
+        {
+            bool inserted = await store.TryReserveAsync(decision, token);
+            if (inserted) cts.Cancel();
+            return inserted;
+        }
+
+        public Task CompleteAsync(MomoConfirmationDecision decision, PaymentStatus status, CancellationToken token) =>
+            throw new InvalidOperationException();
+    }
+
     [Fact]
     public async Task FailedCompletionWriteLeavesPendingAndCanOnlyBeReconciled()
     {
