@@ -55,6 +55,65 @@ public sealed class ZaloPayRefundTests
         Assert.Contains("mac=" + CryptoHelper.ComputeHmacSha256Hex("k1", $"42|{id}|{_now.ToUnixTimeMilliseconds()}"), handler.Requests[1].Body);
     }
 
+    [Theory]
+    [InlineData(1, RefundStatus.Succeeded)]
+    [InlineData(3, RefundStatus.Pending)]
+    [InlineData(2, RefundStatus.Failed)]
+    public async Task QueryRetainsTheOriginalPaymentWithoutInventingChannelEvidence(int code, RefundStatus status)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            $$"""{"return_code":{{code}},"sub_return_code":{{(code == 2 ? -14 : 1)}}}"""));
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        var gateway = new PaymentGateway(new[] { provider });
+        var binding = await gateway.BindingAsync(provider.ProviderKey);
+        var payment = new PaymentIdentifiers
+        {
+            Binding = binding, ProviderKey = binding.ProviderKey, MerchantOrderId = "order", PaymentAttemptId = "attempt",
+            ProviderOrderId = "261212_order", ProviderTransactionId = "777", ProviderRequestId = "original",
+            PaymentMethodCode = "zalopayapp"
+        };
+        var query = new QueryRefundRequest
+        {
+            Binding = binding, MerchantRefundId = "r", ProviderRefundRequestId = provider.GenerateRefundRequestId("r"),
+            ProviderRefundId = "88", Payment = payment, ExpectedAmount = Money.Vnd(10000)
+        };
+        var result = await gateway.QueryRefundAsync(binding, query);
+        Assert.Equal(status, result.Status);
+        Assert.Equal(payment, result.Identifiers.Payment);
+        Assert.Equal("88", result.Identifiers.ProviderRefundId);
+        Assert.Null(result.ConfirmedAmount);
+        var replay = await provider.QueryRefundAsync(query with { Payment = result.Identifiers.Payment });
+        Assert.Equal(payment, replay.Identifiers.Payment);
+        var unknown = await provider.QueryRefundAsync(query with { Payment = null, ProviderRefundId = null });
+        Assert.Null(unknown.Identifiers.Payment);
+        Assert.Null(unknown.Identifiers.ProviderRefundId);
+        Assert.Null(unknown.ConfirmedAmount);
+    }
+
+    [Fact]
+    public async Task DirectLookupRejectsPaymentFromAnotherMerchantBeforeHttp()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        var binding = await new PaymentGateway(new[] { provider }).BindingAsync(provider.ProviderKey);
+        var other = new PaymentBinding(new PaymentAddress("other", true, binding.ProviderKey),
+            binding.RegistrationId, binding.ChannelKey, binding.MerchantId);
+        foreach (var payment in new[]
+        {
+            new PaymentIdentifiers { ProviderKey = PaymentProviders.Momo },
+            new PaymentIdentifiers { ProviderKey = provider.ProviderKey, Binding = other },
+            new PaymentIdentifiers { ProviderKey = provider.ProviderKey, AccountId = "other" }
+        })
+            await Assert.ThrowsAsync<ArgumentException>(() => provider.QueryRefundAsync(new QueryRefundRequest
+            {
+                Binding = binding, Payment = payment, MerchantRefundId = "r",
+                ProviderRefundRequestId = provider.GenerateRefundRequestId("r")
+            }));
+        Assert.Empty(handler.Requests);
+    }
+
     [Fact]
     public async Task GatewayChecksRefundReservationAndOnlyComparesReportedAmounts()
     {

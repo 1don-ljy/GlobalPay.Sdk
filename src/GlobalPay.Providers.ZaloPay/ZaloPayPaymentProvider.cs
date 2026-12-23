@@ -366,6 +366,13 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
         if (string.IsNullOrWhiteSpace(request.MerchantRefundId)) throw new ArgumentException("A merchant refund ID is required.");
+        var binding = request.Binding ?? request.Payment?.Binding;
+        if ((request.Payment is { } payment && (payment.ProviderKey != ProviderKey || payment.AccountId != null ||
+                (payment.Binding != null && payment.Binding != binding))) ||
+            (binding != null && (binding.ChannelKey != PaymentProviders.ZaloPay || binding.ProviderKey != ProviderKey ||
+                binding.MerchantId != _options.AppId.ToString(CultureInfo.InvariantCulture) ||
+                binding.Address.UseSandbox != _options.UseSandbox || binding.AccountId != null)))
+            throw new ArgumentException("Refund belongs to another ZaloPay registration.", nameof(request));
         long timestamp = _options.UtcNow().ToUnixTimeMilliseconds();
         string id = request.ProviderRefundRequestId;
         ValidateRefundId(id, timestamp, submitting: false);
@@ -407,7 +414,8 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             Identifiers = new RefundIdentifiers
             {
                 ProviderKey = ProviderKey, MerchantRefundId = request.MerchantRefundId, ProviderRefundRequestId = id,
-                ProviderRefundId = refundId ?? request.ProviderRefundId
+                // The query does not echo the original payment. Carry the verified reservation forward.
+                ProviderRefundId = refundId ?? request.ProviderRefundId, Payment = request.Payment, Binding = binding
             },
             ConfirmedAmount = confirmed,
             Status = status,
