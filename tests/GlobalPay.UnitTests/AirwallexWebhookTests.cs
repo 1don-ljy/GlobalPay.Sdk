@@ -112,7 +112,9 @@ public sealed class AirwallexWebhookTests
 
         var options = Options();
         options.OnBehalfOfAccountId = "connected";
-        var platform = Assert.IsType<PaymentNotification>(await Provider(options).VerifyNotificationAsync(Sign(Payment)));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => Provider(options).VerifyNotificationAsync(Sign(Payment)));
+        var verified = Sign(WithAccounts(Payment, "\"connected_account_id\":\"connected\""));
+        var platform = Assert.IsType<PaymentNotification>(await Provider(options).VerifyNotificationAsync(verified));
         Assert.Equal("merchant", platform.AccountId);
         Assert.Equal("connected", platform.Payment.Identifiers!.AccountId);
     }
@@ -173,7 +175,7 @@ public sealed class AirwallexWebhookTests
     }
 
     [Fact]
-    public async Task RefundCanOmitOptionalFieldsWhenTheEventIdentifiesTheAccount()
+    public async Task EventCanOmitOptionalFieldsWhenItIdentifiesTheAccount()
     {
         var options = Options();
         options.WebhookAccountId = null;
@@ -181,6 +183,8 @@ public sealed class AirwallexWebhookTests
         var refund = Assert.IsType<RefundNotification>(await Provider(options).VerifyNotificationAsync(Sign(Refund)));
         Assert.Equal("merchant", refund.AccountId);
         Assert.Equal(RefundStatus.Succeeded, refund.RefundStatus);
+        var payment = await Provider(options).VerifyAndParseWebhookAsync(Sign(Payment));
+        Assert.Equal("merchant", payment.Identifiers!.AccountId);
     }
 
     [Fact]

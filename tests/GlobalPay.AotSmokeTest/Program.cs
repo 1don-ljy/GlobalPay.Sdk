@@ -259,7 +259,7 @@ static async Task Exercise(IPaymentGateway gateway)
     Check(z.ProviderKey == PaymentProviders.ZaloPay && z.Amount == Money.Vnd(50000), "ZaloPay callback");
 
     const string intent = """
-        {"id":"e","name":"payment_intent.succeeded","accountId":"acct","data":{"object":{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50,"captured_amount":50}}}
+        {"id":"e","name":"payment_intent.succeeded","accountId":"acct","data":{"object":{"id":"pi","connected_account_id":"acct","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50,"captured_amount":50}}}
         """;
     var payment = ((PaymentNotification)await gateway.VerifyNotificationAsync(aw, Signed(intent))).Payment;
     Check(payment.PaymentStatus == PaymentStatus.Succeeded && payment.Amount == Money.Usd(50), "Airwallex payment");

@@ -235,31 +235,28 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         };
     }
 
-    private void ValidateConnectedAccount(string? reported, string? expected)
+    private void ValidateObjectAccount(string? expected, string? connectedAccountId,
+        string? eventAccount = null, string? refundAccountId = null)
     {
-        if (reported != null && reported != expected)
+        if (connectedAccountId != null && connectedAccountId != expected)
             throw new PaymentProtocolException("Unexpected Airwallex connected account.", ProviderKey);
-    }
 
-    private void ValidateRefundAccount(AirwallexRefundResponse item, string? account, string? eventAccount = null)
-    {
-        ValidateConnectedAccount(item.ConnectedAccountId, account);
-        // Retain the existing account_id check even when connected_account_id matches.
-        if (item.AccountId is { } owner && (string.IsNullOrWhiteSpace(owner) ||
-            ((account ?? eventAccount) is { } expected && owner != expected)))
+        // Retain the existing refund account_id check even when connected_account_id matches.
+        if (refundAccountId != null && (string.IsNullOrWhiteSpace(refundAccountId) ||
+            ((expected ?? eventAccount) is { } owner && refundAccountId != owner)))
             throw new PaymentProtocolException("Unexpected Airwallex refund account.", ProviderKey);
 
         // Unlike an API call scoped by x-on-behalf-of, a platform event may cover several merchants.
-        if (eventAccount != null && account != null && eventAccount != account &&
-            item.ConnectedAccountId == null && item.AccountId == null)
-            throw new PaymentProtocolException("Missing Airwallex refund account. Query the original refund.", ProviderKey);
+        if (eventAccount != null && expected != null && eventAccount != expected &&
+            connectedAccountId == null && refundAccountId == null)
+            throw new PaymentProtocolException("Missing Airwallex event ownership. Query the original transaction.", ProviderKey);
     }
 
     private (Money Amount, string? MerchantOrderId) ValidateRefundResponse(AirwallexRefundResponse item,
         string requestId, string merchantRefundId, string? merchantOrderId, string? intent, string? account,
         Money? expectedAmount, string? refundId = null)
     {
-        ValidateRefundAccount(item, account);
+        ValidateObjectAccount(account, item.ConnectedAccountId, refundAccountId: item.AccountId);
         string? refund = null, order = null;
         bool hasRefund = item.Metadata?.TryGetValue("merchant_refund_id", out refund) == true;
         bool hasOrder = item.Metadata?.TryGetValue("merchant_order_id", out order) == true;
@@ -656,7 +653,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     private PaymentResult MapToPaymentResult(AirwallexPaymentIntentResponse response, string order,
         Money? expected, PaymentIdentifiers identifiers)
     {
-        var (amount, captured, status, closed) = ReadIntent(response, identifiers.AccountId, expected?.Currency);
+        ValidateObjectAccount(identifiers.AccountId, response.ConnectedAccountId);
+        var (amount, captured, status, closed) = ReadIntent(response, expected?.Currency);
         if (string.IsNullOrWhiteSpace(response.Id) || response.MerchantOrderId != order || string.IsNullOrWhiteSpace(response.Status) ||
             (expected.HasValue && amount != expected.Value))
             throw new PaymentProtocolException("Airwallex payment does not match the order.", ProviderKey);
@@ -701,9 +699,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     }
 
     private (Money Amount, Money? Captured, PaymentStatus Status, bool Closed) ReadIntent(
-        AirwallexPaymentIntentResponse intent, string? account, Currency? originalCurrency = null)
+        AirwallexPaymentIntentResponse intent, Currency? originalCurrency = null)
     {
-        ValidateConnectedAccount(intent.ConnectedAccountId, account);
         var amount = ParseMoney(intent.Amount, intent.Currency, originalCurrency);
         Money? captured = intent.CapturedAmount is { } value
             ? ParseMoney(value, intent.Currency, amount.Currency, allowZero: true) : null;

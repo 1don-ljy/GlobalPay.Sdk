@@ -147,7 +147,7 @@ public sealed class DynamicAirwallexTests
     }
 
     [Fact]
-    public async Task SharedPlatformSignatureCannotMoveARefundBetweenDynamicMerchants()
+    public async Task SharedPlatformSignatureCannotMovePaymentsOrRefundsBetweenMerchants()
     {
         var store = new TestMerchantStore();
         var original = Binding("hk");
@@ -169,6 +169,20 @@ public sealed class DynamicAirwallexTests
         Assert.Equal("platform", refund.AccountId);
         Assert.Equal(original.ProviderKey, refund.ProviderKey);
         await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.VerifyNotificationAsync(other, raw));
+
+        const string fullCapture = """
+            {"id":"paid","name":"payment_intent.succeeded","account_id":"platform","data":{"object":{
+              "id":"pi","merchant_order_id":"o","status":"SUCCEEDED","amount":1,"captured_amount":1,"currency":"USD"}}}
+            """;
+        var signed = AirwallexWebhookTests.Sign(fullCapture, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), "secret-1");
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.VerifyNotificationAsync(original, signed));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.VerifyNotificationAsync(other, signed));
+        var owned = AirwallexWebhookTests.Sign(fullCapture.Replace("\"id\":\"pi\"", "\"id\":\"pi\",\"connected_account_id\":\"acct-hk\""),
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), "secret-1");
+        var payment = Assert.IsType<PaymentNotification>(await gateway.VerifyNotificationAsync(original, owned));
+        Assert.Equal(PaymentStatus.Succeeded, payment.Payment.PaymentStatus);
+        Assert.Equal(original, payment.Payment.Identifiers!.Binding);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.VerifyNotificationAsync(other, owned));
     }
 
     [Fact]
