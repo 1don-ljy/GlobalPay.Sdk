@@ -121,6 +121,54 @@ public sealed class VersionedProviderCacheTests
         Assert.Equal(loads, store.Loads);
     }
 
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(false, 5)]
+    [InlineData(true, 0)]
+    [InlineData(true, 5)]
+    public async Task NotifiedMinimumSurvivesColdAdmissionAndProviderEviction(bool warm, int minutes)
+    {
+        var store = new Store { Revision = 11 };
+        var cache = store.Cache(new PaymentResolverOptions
+        {
+            MaxEntries = 1, MetadataLifetime = TimeSpan.FromMinutes(minutes)
+        });
+        var original = Binding();
+        if (warm) await cache.GetAsync(original, true, default);
+        cache.Invalidate(original.Address, 12);
+        cache.Invalidate(original.Address, 10);
+        // A different tenant with the same key remains usable and forces eviction of the original slot.
+        await cache.GetAsync(Binding("other"), true, default);
+        int loads = store.Loads;
+        var stale = await Assert.ThrowsAsync<GlobalPayException>(() => cache.GetAsync(original, false, default));
+        Assert.Equal("MERCHANT_STORE_UNAVAILABLE", stale.ProviderErrorCode);
+        store.Revision = 12;
+        store.State = MerchantState.Revoked;
+        var blocked = await Assert.ThrowsAsync<GlobalPayException>(() => cache.GetAsync(original, false, default));
+        Assert.Equal("MERCHANT_DISABLED", blocked.ProviderErrorCode);
+        Assert.Equal(loads, store.Loads);
+    }
+
+    [Fact]
+    public void NotificationHistoryIsBoundedAndIndependentOfCatalogScans()
+    {
+        var cache = new Store().Cache(new PaymentResolverOptions { MaxEntries = 2 });
+        var target = Binding();
+        for (int i = 0; i < 100; i++) cache.Invalidate(Binding("cold-" + i).Address, 8);
+        cache.Invalidate(target.Address, 12);
+        cache.Invalidate(target.Address, 9);
+        for (int i = 0; i < 100; i++)
+        {
+            var other = Binding("listed-" + i);
+            cache.ObserveDirectory(new PaymentRegistration(other, 1, MerchantState.Active, Descriptor(other)));
+        }
+        Assert.Equal(2, cache.NotificationCount);
+        var stale = new PaymentRegistration(target, 11, MerchantState.Active, Descriptor(target));
+        Assert.Equal("MERCHANT_STORE_UNAVAILABLE",
+            Assert.Throws<GlobalPayException>(() => cache.ObserveDirectory(stale)).ProviderErrorCode);
+        cache.ObserveDirectory(new PaymentRegistration(target, 12, MerchantState.Revoked, Descriptor(target)));
+    }
+
     [Fact]
     public async Task MissedNotificationOnlyAffectsTheNodeUsingPositiveMetadataLifetime()
     {

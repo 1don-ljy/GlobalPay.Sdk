@@ -68,8 +68,8 @@ public interface IPaymentAccountOptions : IProviderPaymentOptions
 /// <summary>Consume committed configuration change notifications on every node, including revocations.</summary>
 public interface IMerchantCacheInvalidator
 {
-    /// <summary>Advance the revision floor of a live entry. This does not retain tombstones for
-    /// cold or evicted addresses, and cannot recall a request already sent to a channel.</summary>
+    /// <summary>Advance the live revision floor and record the notice for cold or evicted addresses.
+    /// History is bounded by MaxEntries and lost on restart. Always use an authoritative store.</summary>
     void Invalidate(PaymentAddress address, long minimumRevision);
 }
 

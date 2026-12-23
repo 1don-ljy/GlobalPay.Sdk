@@ -180,7 +180,7 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
             {
                 if (item == null || !_factories.ContainsKey(item.Binding.ChannelKey)) throw MerchantErrors.Unavailable();
                 Add(item);
-                _cache!.Invalidate(item.Binding.Address, item.Revision);
+                _cache!.ObserveDirectory(item);
             }
         } while (cursor != null);
         return items.AsReadOnly();

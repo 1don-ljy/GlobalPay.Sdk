@@ -38,6 +38,11 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     private int _count;
     private volatile bool _evicting;
     private readonly ConcurrentDictionary<PaymentAddress, Slot> _slots = new();
+    // Only explicit committed notifications use this separate bounded history. Directory scans and
+    // ordinary cache misses must not displace a revocation. All writers hold _maintenance.
+    private readonly ConcurrentDictionary<PaymentAddress, long> _notified = new();
+    private readonly Queue<PaymentAddress> _notificationOrder = new();
+    internal int NotificationCount => _notified.Count;
     private readonly IPaymentConfigurationStore _store;
     private readonly IPaymentHttpTransport _transport;
     private readonly IReadOnlyDictionary<PaymentProviderKey, IPaymentProviderFactory> _factories;
@@ -60,12 +65,43 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     {
         if (address == null) throw new ArgumentNullException(nameof(address));
         if (minimumRevision <= 0) throw new ArgumentOutOfRangeException(nameof(minimumRevision));
+        lock (_maintenance)
+        {
+            // Serialize the handoff with admission and retirement. The warm read path still locks only its slot.
+            if (_slots.TryGetValue(address, out var slot))
+            {
+                lock (slot)
+                {
+                    if (minimumRevision > slot.MinimumRevision) slot.Advance(minimumRevision);
+                    minimumRevision = slot.MinimumRevision;
+                }
+            }
+            if (_notified.TryGetValue(address, out var previous))
+            {
+                if (previous >= minimumRevision) return;
+            }
+            else
+            {
+                if (_notificationOrder.Count == _options.MaxEntries)
+                    _notified.TryRemove(_notificationOrder.Dequeue(), out _);
+                _notificationOrder.Enqueue(address);
+            }
+            _notified[address] = minimumRevision;
+        }
+    }
+
+    internal void ObserveDirectory(PaymentRegistration registration)
+    {
+        var address = registration.Binding.Address;
+        if (_notified.TryGetValue(address, out var floor) && registration.Revision < floor)
+            throw MerchantErrors.Unavailable(address.ProviderKey);
         while (_slots.TryGetValue(address, out var slot))
         {
             lock (slot)
             {
                 if (slot.Retired) continue;
-                if (minimumRevision > slot.MinimumRevision) slot.Advance(minimumRevision);
+                if (registration.Revision < slot.MinimumRevision) throw MerchantErrors.Unavailable(address.ProviderKey);
+                if (registration.Revision > slot.MinimumRevision) slot.Advance(registration.Revision);
                 return;
             }
         }
@@ -131,7 +167,8 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                 }
                 if (trace != null) trace.CapacityEvictions++;
             }
-            var slot = new Slot(address) { Users = 1 };
+            _notified.TryGetValue(address, out long floor);
+            var slot = new Slot(address) { Users = 1, MinimumRevision = floor };
             _members.Add(slot);
             _slots[address] = slot;
             _count++;
