@@ -4,6 +4,12 @@ using GlobalPay.Http;
 using GlobalPay.Providers.Airwallex;
 using GlobalPay.Samples;
 
+if (args is ["momo", var database])
+{
+    await MomoWorker.Run(database);
+    return;
+}
+
 // Test-only process. Each invocation has its own provider cache, tokens and change cursor.
 var store = new SqliteAirwallexStore(args[0], (reference, _) => Task.FromResult(reference),
     configurationReplicaPath: args[1]);
