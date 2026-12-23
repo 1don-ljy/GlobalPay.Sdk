@@ -73,6 +73,9 @@ internal sealed class AirwallexPaymentIntentResponse : GlobalPay.Http.IPaymentRe
     [JsonPropertyName("status")]
     public string Status { get; set; } = string.Empty;
 
+    [JsonPropertyName("captured_amount")]
+    public decimal? CapturedAmount { get; set; }
+
     [JsonPropertyName("client_secret")]
     public string? ClientSecret { get; set; }
 

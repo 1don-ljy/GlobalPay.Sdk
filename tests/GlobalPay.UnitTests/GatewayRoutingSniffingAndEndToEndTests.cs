@@ -194,7 +194,7 @@ public sealed class GatewayRoutingSniffingAndEndToEndTests
         var gateway = sp.GetRequiredService<IPaymentGateway>();
 
         // 1. Verify Airwallex Webhook
-        const string awxBody = "{\"id\":\"evt_01\",\"name\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"id\":\"int_101\",\"merchant_order_id\":\"ORD_AWX_101\",\"amount\":120.50,\"currency\":\"USD\",\"status\":\"SUCCEEDED\"}}}";
+        const string awxBody = "{\"id\":\"evt_01\",\"name\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"id\":\"int_101\",\"merchant_order_id\":\"ORD_AWX_101\",\"amount\":120.50,\"captured_amount\":120.50,\"currency\":\"USD\",\"status\":\"SUCCEEDED\"}}}";
         const string awxTimestamp = "1702290000000";
         string awxSig = AirwallexPaymentProvider.ComputeWebhookSignature(
             awxWebhookSecret,

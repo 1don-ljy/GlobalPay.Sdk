@@ -132,6 +132,7 @@ static async Task Exercise(IPaymentGateway gateway)
             MerchantOrderId = "order", Payment = order.Identifiers, ExpectedAmount = value
         });
         Check(paid.Status == PaymentStatus.Succeeded && paid.Amount == value, "payment");
+        if (key == PaymentProviders.Airwallex) Check(paid.CapturedAmount == value, "captured amount");
         var reserved = new RefundRequest
         {
             Binding = binding, Payment = paid.Identifiers, MerchantOrderId = "order",
@@ -166,10 +167,14 @@ static async Task Exercise(IPaymentGateway gateway)
     Check(z.ProviderKey == PaymentProviders.ZaloPay && z.Amount == Money.Vnd(50000), "ZaloPay callback");
 
     const string intent = """
-        {"id":"e","name":"payment_intent.succeeded","accountId":"acct","data":{"object":{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50}}}
+        {"id":"e","name":"payment_intent.succeeded","accountId":"acct","data":{"object":{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50,"captured_amount":50}}}
         """;
     var payment = ((PaymentNotification)await gateway.VerifyNotificationAsync(aw, Signed(intent))).Payment;
     Check(payment.PaymentStatus == PaymentStatus.Succeeded && payment.Amount == Money.Usd(50), "Airwallex payment");
+    var partial = ((PaymentNotification)await gateway.VerifyNotificationAsync(aw,
+        Signed(intent.Replace("\"captured_amount\":50", "\"captured_amount\":40")))).Payment;
+    Check(partial.PaymentStatus == PaymentStatus.Pending && partial.Amount == Money.Usd(50) &&
+        partial.CapturedAmount == Money.Usd(40), "partial capture");
     const string settled = """
         {"id":"rf","name":"refund.settled","accountId":"acct","data":{"object":{"id":"r","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}}}
         """;
@@ -233,7 +238,7 @@ internal sealed class RecordedChannel : HttpMessageHandler
             "/api/v1/pa/config/payment_method_types" => """{"has_more":false,"items":[{"name":"card"}]}""",
             "/api/v1/pa/config/banks" => """{"has_more":false,"items":[{"bank_name":"test"}]}""",
             "/api/v1/pa/payment_intents/create" => """{"id":"pi","merchant_order_id":"order","status":"REQUIRES_PAYMENT_METHOD","client_secret":"sdk","currency":"USD","amount":50}""",
-            "/api/v1/pa/payment_intents/pi" => """{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50}""",
+            "/api/v1/pa/payment_intents/pi" => """{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50,"captured_amount":50}""",
             "/api/v1/pa/refunds/create" => """{"id":"rf","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}""",
             "/v2/gateway/api/create" when body.Contains("\"autoCapture\":false") => """{"resultCode":0,"orderId":"order","requestId":"order","amount":50000,"payUrl":"https://pay"}""",
             "/v2/gateway/api/query" => """{"resultCode":0,"orderId":"order","transId":77,"amount":50000}""",

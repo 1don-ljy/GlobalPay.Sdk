@@ -86,11 +86,12 @@ public sealed partial class AirwallexPaymentProvider
             string.IsNullOrWhiteSpace(intent.Status) || name != "payment_intent." + intent.Status.ToLowerInvariant())
             throw new PaymentProtocolException("Incomplete or inconsistent Airwallex payment event.", ProviderKey);
 
+        var (amount, captured, status) = ReadIntent(intent);
         return new PaymentNotification(new WebhookEvent
         {
             ProviderKey = ProviderKey, EventId = envelope.Id, EventType = name, SubscriptionAccountId = account,
             MerchantOrderId = intent.MerchantOrderId, ProviderTransactionId = intent.Id,
-            PaymentStatus = MapPaymentStatus(intent.Status), Amount = ParseMoney(intent.Amount, intent.Currency),
+            PaymentStatus = status, Amount = amount, CapturedAmount = captured,
             Identifiers = new PaymentIdentifiers
             {
                 ProviderKey = ProviderKey, MerchantOrderId = intent.MerchantOrderId, ProviderOrderId = intent.Id,
@@ -101,14 +102,14 @@ public sealed partial class AirwallexPaymentProvider
         });
     }
 
-    private Money ParseMoney(decimal amount, string currency, Currency? originalCurrency = null)
+    private Money ParseMoney(decimal amount, string currency, Currency? originalCurrency = null, bool allowZero = false)
     {
         try
         {
             var parsed = new Currency(currency);
             if (originalCurrency is { } original && original.Code == parsed.Code) parsed = original;
             var value = Money.FromMajorExact(amount, parsed);
-            value.EnsurePositive();
+            if (!allowZero || value.Amount != 0) value.EnsurePositive();
             return value;
         }
         catch (ArgumentException ex)

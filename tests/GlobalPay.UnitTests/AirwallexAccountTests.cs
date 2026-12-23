@@ -21,7 +21,7 @@ public sealed class AirwallexAccountTests
             if (path.EndsWith("/refunds/create", StringComparison.Ordinal))
                 return RecordedHttpMessageHandler.JsonResponse("""{"id":"rf","payment_intent_id":"pi","amount":1,"currency":"USD","status":"ACCEPTED"}""");
             return RecordedHttpMessageHandler.JsonResponse(
-                """{"id":"pi","merchant_order_id":"order","amount":50,"currency":"USD","status":"SUCCEEDED","request_id":"stable"}""");
+                """{"id":"pi","merchant_order_id":"order","amount":50,"captured_amount":50,"currency":"USD","status":"SUCCEEDED","request_id":"stable"}""");
         });
         using var client = new HttpClient(handler);
         var options = new AirwallexOptions { ClientId = "id", ApiKey = "original", OnBehalfOfAccountId = configured ? "acct" : null };

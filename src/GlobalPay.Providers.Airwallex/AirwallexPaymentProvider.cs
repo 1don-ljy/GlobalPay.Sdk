@@ -545,7 +545,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     private PaymentResult MapToPaymentResult(AirwallexPaymentIntentResponse response, string order,
         Money? expected, PaymentIdentifiers identifiers)
     {
-        var amount = ParseMoney(response.Amount, response.Currency, expected?.Currency);
+        var (amount, captured, status) = ReadIntent(response, expected?.Currency);
         if (string.IsNullOrWhiteSpace(response.Id) || response.MerchantOrderId != order || string.IsNullOrWhiteSpace(response.Status) ||
             (expected.HasValue && amount != expected.Value))
             throw new PaymentProtocolException("Airwallex payment does not match the order.", ProviderKey);
@@ -578,12 +578,25 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             Identifiers = identifiers,
             ProviderTransactionId = response.Id,
             Status = response.Status == "REQUIRES_PAYMENT_METHOD" && nextAction.ActionType != NextActionType.None
-                ? PaymentStatus.RequiresAction : MapPaymentStatus(response.Status),
-            Amount = amount,
+                ? PaymentStatus.RequiresAction : status,
+            Amount = amount, CapturedAmount = captured,
             NextAction = identifiers.PaymentMethodCode == null || nextAction.ActionType == NextActionType.None
                 ? nextAction : nextAction with { PaymentMethodCode = identifiers.PaymentMethodCode },
             RawStatusCode = response.Status
         };
+    }
+
+    private (Money Amount, Money? Captured, PaymentStatus Status) ReadIntent(
+        AirwallexPaymentIntentResponse intent, Currency? originalCurrency = null)
+    {
+        var amount = ParseMoney(intent.Amount, intent.Currency, originalCurrency);
+        Money? captured = intent.CapturedAmount is { } value
+            ? ParseMoney(value, intent.Currency, amount.Currency, allowZero: true) : null;
+        var status = MapPaymentStatus(intent.Status);
+        // A terminal intent can be partially captured. Older hosts fulfill on Succeeded alone.
+        if (status == PaymentStatus.Succeeded && captured != amount)
+            status = PaymentStatus.Pending;
+        return (amount, captured, status);
     }
 
     private static PaymentStatus MapPaymentStatus(string? status) => status?.ToUpperInvariant() switch
