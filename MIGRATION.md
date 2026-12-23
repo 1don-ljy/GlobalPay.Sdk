@@ -26,7 +26,7 @@
 
 **退款响应校验**　发生协议冲突时保留原请求号和退款占用，禁止自动换号补退。`PaymentProtocolException` 的内部异常记录的观测值仅供复核。
 
-- Airwallex 创建和查询退款时核对元数据、请求号、支付意图、关联账户和金额。支付意图与退款对象显式返回的 `connected_account_id` 必须匹配原代收账户。事件账户和代收账户不同且退款归属不明时，按[账户核对规则](docs/webhook-architecture.md#airwallex-退款账户核对)转查退。
+- Airwallex 创建和查询退款时核对元数据、请求号、支付意图、关联账户和金额。支付意图与退款对象显式返回的 `connected_account_id` 必须匹配原代收账户。事件账户和代收账户不同且归属不明时，按[账户核对规则](docs/webhook-architecture.md#airwallex-支付与退款账户核对)转查单或查退。升级前用实际订阅版本的支付和退款样本验证账户字段。
 - MoMo 提交退款和查退的匹配明细中，金额缺失或为 `null` 仅允许出现在非成功结果中。显式非正金额或与预留不符时，即使状态为失败，也会抛出 `PaymentProtocolException`。内部的 `MomoRefundConflictException` 保留观测金额、有效退款流水及状态码。不要仅凭观测状态释放额度。
 - ZaloPay 查退响应没有金额或金额为 `null` 时仍可读取状态，金额为零、负数或与预留不符时抛出 `PaymentProtocolException`。发生编号或金额冲突时，`InnerException` 为 `ZaloPayRefundConflictException`。
 

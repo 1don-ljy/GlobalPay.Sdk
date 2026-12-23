@@ -406,7 +406,7 @@ public static partial class Examples
 
 Airwallex validates the payment intent, amount and currency on creation and lookup. An echoed request ID, merchant refund ID, merchant order ID or connected account must match the saved values. Metadata is optional. A lookup also requires a matching request ID or merchant refund ID in the response.
 
-Airwallex keeps the event account in `RefundNotification.AccountId`. Any `connected_account_id` on a refund or payment intent must match the original connected account. When the event and connected accounts differ, missing refund account evidence raises `PaymentProtocolException`. Keep the reservation and query the refund under its original binding.
+Airwallex keeps the event account in `RefundNotification.AccountId`. Any `connected_account_id` on a refund or payment intent must match the original connected account. When the event and connected accounts differ, a payment notification must include the matching `connected_account_id`. A refund notification may also identify the account with `data.object.account_id`. Missing ownership evidence raises `PaymentProtocolException`. Keep the reservation and query the original payment or refund under its saved binding.
 
 MoMo rejects explicit nonpositive or mismatched amounts on refund submission and matching lookup entries. Use the inner `MomoRefundConflictException` of `PaymentProtocolException` for reconciliation only. Failed or pending refunds may omit the amount or send null. Success requires a positive amount and a valid refund transaction ID.
 

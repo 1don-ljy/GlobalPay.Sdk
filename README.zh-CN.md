@@ -404,7 +404,7 @@ public static partial class Examples
 
 Airwallex 创建和查询退款时均核对付款意图、金额和币种。渠道回传的请求号、商户退款号、商户订单号和关联账户必须与原记录一致。允许省略元数据，查询响应仍须有匹配的请求号或商户退款号。
 
-Airwallex 退款通知的 `AccountId` 保留外层事件账户。退款和支付意图对象返回的 `connected_account_id` 必须匹配原代收账户。若事件账户和代收账户不同，且退款对象缺少可核对的账户，SDK 会抛出 `PaymentProtocolException`。请按原绑定查退，保留退款额度。详见[账户核对规则](docs/webhook-architecture.md#airwallex-退款账户核对)。
+Airwallex 退款通知的 `AccountId` 保留外层事件账户。退款和支付意图对象返回的 `connected_account_id` 必须匹配原代收账户。若事件账户和代收账户不同，支付通知必须提供匹配的 `connected_account_id`，退款通知也可用对象内的 `account_id` 核对。归属不明时会抛出 `PaymentProtocolException`。请保留预留记录，按原绑定查单或查退。详见[账户核对规则](docs/webhook-architecture.md#airwallex-支付与退款账户核对)。
 
 MoMo 提交退款和查询匹配明细时，金额为零、负数或与预留不符都会触发 `PaymentProtocolException`。`InnerException` 中的 `MomoRefundConflictException` 仅供对账。失败或待处理时允许金额缺失或为 `null`。确认成功须有正金额及有效退款流水。
 
