@@ -32,6 +32,36 @@ public sealed class RoutingTests
     }
 
     [Fact]
+    public async Task RankOnlyMerchantsWhoseImplicitProductCanAcceptTheAmount()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
+        using var client = new HttpClient(handler);
+        var options = Momo("shop");
+        options.DefaultRequestType = "payWithATM";
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddMomo(options).AddZaloPay(o => { o.AppId = 42; o.Key1 = "one"; o.Key2 = "two"; }).Build();
+        var route = new PaymentRouteCriteria { CountryCode = "VN" };
+        var order = new CreatePaymentRequest { MerchantOrderId = "o", PaymentAttemptId = "a", Amount = Money.Vnd(5000) };
+        var scope = GatewayScenarios.Sandbox;
+        var other = await gateway.ResolveBindingAsync(scope, route, order);
+        Assert.Equal(PaymentProviders.ZaloPay, other.Binding.ProviderKey);
+        Assert.Equal("zalopayapp", other.Request.PaymentMethodCode);
+        var boundary = await gateway.ResolveBindingAsync(scope, route, order with { Amount = Money.Vnd(10000) });
+        Assert.Equal(options.ProviderKey, boundary.Binding.ProviderKey);
+        Assert.Equal("payWithATM", boundary.Request.PaymentMethodCode);
+        var wallet = await gateway.ResolveBindingAsync(scope, route,
+            order with { ProviderOptions = new MomoPaymentOptions { RequestType = "captureWallet" } });
+        Assert.Equal(options.ProviderKey, wallet.Binding.ProviderKey);
+        Assert.Equal("captureWallet", wallet.Request.PaymentMethodCode);
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.ResolveBindingAsync(scope, options.ProviderKey, order));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.ResolveBindingAsync(scope,
+            route with { PaymentMethodCode = "payWithATM" }, order));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.ResolveBindingAsync(scope,
+            route with { ChannelKey = PaymentProviders.Momo }, order));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async Task WalletBrandCannotFallThroughToDefaultCardProduct()
     {
         var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(

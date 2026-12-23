@@ -339,6 +339,10 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             RequiresExternalCallback = true;
         }
 
+        protected override bool CanAutoSelect(PaymentRouteCriteria criteria, PaymentProviderDescriptor descriptor) =>
+            criteria.PaymentMethod != PaymentMethodType.Any ||
+            descriptor.Methods.Any(m => m.MethodCode == _defaultProduct && m.IsActive && m.SupportsAmount(criteria.Amount));
+
         protected override string GetChannelTerms(CreatePaymentRequest request) =>
             GetOptions(request.ProviderOptions).AutoCapture ? "auto" : "manual";
 

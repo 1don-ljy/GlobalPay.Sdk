@@ -78,8 +78,9 @@ public sealed class MomoOptions
 /// <summary>
 /// MoMo-specific per-request options (Escape Hatch).
 /// </summary>
-public sealed record MomoPaymentOptions : IProviderPaymentOptions
+public sealed record MomoPaymentOptions : IPaymentProductOptions
 {
+    string? IPaymentProductOptions.PaymentMethodCode => RequestType;
     public PaymentProviderKey ProviderKey => PaymentProviders.Momo;
 
     /// <summary>

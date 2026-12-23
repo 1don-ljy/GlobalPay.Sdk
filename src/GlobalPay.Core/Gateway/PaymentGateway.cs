@@ -51,12 +51,18 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
             (criteria.ChannelKey.HasValue && request.ProviderOptions != null && criteria.ChannelKey != request.ProviderOptions.ProviderKey))
             throw new ArgumentException("Route criteria conflict with the authorized scope or payment request.");
 
+        var product = criteria.PaymentMethodCode ?? request.PaymentMethodCode;
+        if (request.ProviderOptions is IPaymentProductOptions { PaymentMethodCode: { } requested })
+        {
+            if (product != null && product != requested) throw new ArgumentException("Conflicting payment products.");
+            product = requested;
+        }
         var effective = criteria with
         {
             Currency = request.Amount.Currency, Amount = request.Amount, UseSandbox = scope.UseSandbox,
             ChannelKey = criteria.ChannelKey ?? request.ProviderOptions?.ProviderKey,
             PaymentMethod = criteria.PaymentMethod == PaymentMethodType.Any ? request.PreferredMethod : criteria.PaymentMethod,
-            PaymentMethodCode = criteria.PaymentMethodCode ?? request.PaymentMethodCode
+            PaymentMethodCode = product
         };
 
         IReadOnlyList<PaymentRegistration> candidates = criteria.ProviderKey is { } explicitKey

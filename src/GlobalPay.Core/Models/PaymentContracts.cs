@@ -11,6 +11,12 @@ public interface IProviderPaymentOptions
     PaymentProviderKey ProviderKey { get; }
 }
 
+/// <summary>Project a channel-specific product override into routing before ranking merchants.</summary>
+public interface IPaymentProductOptions : IProviderPaymentOptions
+{
+    string? PaymentMethodCode { get; }
+}
+
 /// <summary>
 /// Unified request to create a payment order / intent.
 /// </summary>

@@ -45,6 +45,9 @@ public abstract class PaymentPreparation
     /// </summary>
     protected internal virtual string? GetChannelTerms(CreatePaymentRequest request) => null;
 
+    /// <summary>Check implicit product selection before ranking unnamed merchants. No I/O or ID generation.</summary>
+    protected internal virtual bool CanAutoSelect(PaymentRouteCriteria criteria, PaymentProviderDescriptor descriptor) => true;
+
     /// <summary>Only consulted for a named merchant and product after the scope and currency checks.</summary>
     public virtual bool SupportsExplicitProduct(PaymentRouteCriteria criteria) => false;
 }
