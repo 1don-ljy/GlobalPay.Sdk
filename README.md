@@ -253,6 +253,8 @@ Persist the returned `Identifiers`. Recover the original binding for queries and
 
 The prepared `choice.Request` contains the effective product and all IDs known before submission, including ZaloPay's `app_trans_id`. Persist the `SelectedRoute` criteria and `SelectionFingerprint` with the reservation. The fingerprint compares terms. Authorization stays on the server. The gateway checks the merchant, product, amount, IDs and configured endpoints before sending. Credential-only rotation is supported. Handle `PAYMENT_ROUTE_CHANGED` if the product is disabled or an endpoint changes. Never pay again under a new ID to resolve an uncertain outcome.
 
+The default HTTP transport limits both successful and error responses to 1 MiB after handler decompression. Set `PaymentHttpOptions.MaxResponseBytes` to a positive byte count to change it. `RESPONSE_TOO_LARGE` has no raw body. Reconcile the original order if this occurs after submission.
+
 ### What to reserve
 
 `SavedPayment.BeforeDispatch(choice)` supplies the fields needed for reconciliation. To recover an attempt known to be unsent, separately persist the binding, revision, original request fields, full route and opaque fingerprint. A digest cannot reconstruct missing values.
@@ -263,7 +265,7 @@ The prepared `choice.Request` contains the effective product and all IDs known b
 | ZaloPay | `r.ReturnUrl` includes the effective embedded redirect. Keep `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`, required extension fields, effective `app_user` and `app_trans_id` |
 | Airwallex | Original connected account, stable request ID, `CustomerId`, product and, after creation, PaymentIntent ID |
 
-Here `r` is the prepared request. Establish whether the attempt was sent. Keep the complete `PaymentSelection` for any unsent attempt. Airwallex with a supplied customer, MoMo with nonempty `ExtraData` and ZaloPay with its effective user require newer fingerprints. Pause submission if an old reservation cannot establish these values. Follow the [migration guide](MIGRATION.md). Never strip the fingerprint to resubmit. Airwallex snapshots metadata at preparation. The fingerprint does not cover every display or extension field. Log only approved fields and avoid expanding request objects.
+Here `r` is the prepared request. Establish whether the attempt was sent. Keep the complete `PaymentSelection` for any unsent attempt. Airwallex with a supplied customer, MoMo with nonempty `ExtraData` and ZaloPay with its effective user require newer fingerprints. Pause submission if an old reservation cannot establish these values. Follow the [migration guide](MIGRATION.md). Never strip the fingerprint to resubmit. A nonblank `Description`, nonempty `Metadata`, Airwallex `StatementDescriptor` or custom ZaloPay order details trigger a v4 fingerprint. Preserve these fields. Metadata key insertion order may change. Log only approved fields and avoid expanding request objects.
 
 **Original payments.** MoMo and ZaloPay queries with `Payment.PaymentAttemptId` require the original channel order ID in `Payment.ProviderOrderId` or top-level `ProviderOrderId`. They must agree when both are present. Missing IDs raise `ArgumentException` before HTTP. The legacy scalar query retains its merchant order fallback.
 
@@ -331,7 +333,9 @@ Airwallex keeps the order value in `Amount` and reports actual capture in `Captu
 
 MoMo accepts `AutoCapture = false` for `captureWallet` and `payWithCC`. Query with the saved `PaymentIdentifiers` (including `Binding` and the original provider order ID) and `ExpectedAmount`. Confirmation requires `Authorized` (code `9000`) and the provider-issued `PaymentResult.Authorization`. A creation request ID cannot authorize capture or cancellation, even when numeric.
 
-Persist one decision (`Capture` or `Cancel`) and a distinct request ID. Pass the unchanged query result to `ConfirmMomoPaymentAsync`. Authorization evidence lives in memory. After a restart, timeout or uncertain response, query the original order again before taking any action. Only a successful capture establishes a settlement.
+Set `options.ConfirmationStore = store` before building the gateway or creating a configuration snapshot. Live manual confirmation requires a shared `IMomoConfirmationStore`. Missing configuration raises `MOMO_CONFIRMATION_STORE_REQUIRED`. The sandbox fallback holds up to 4,096 decisions per provider instance. Use a shared store for process and restart tests. See the [single-host SQLite sample](samples/Host/SqliteMomoConfirmationStore.cs) and [migration guide](MIGRATION.md#升级-momo-手动确认).
+
+Pass the unchanged query result, one decision (`Capture` or `Cancel`) and a distinct request ID to `ConfirmMomoPaymentAsync`. The SDK calls `TryReserveAsync` before dispatch. On `MOMO_CONFIRMATION_RESERVED`, read the original record. After restart, timeout or uncertain response, query the original order. The sample exposes `Find` and `ReconcileAsync`. A continuing hold stays pending without a resend. Only a successful capture establishes a settlement.
 
 ```csharp
 public static partial class Examples

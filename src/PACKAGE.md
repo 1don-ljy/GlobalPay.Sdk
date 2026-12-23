@@ -10,7 +10,11 @@ MoMo request errors carry the numeric provider code. Unknown transaction outcome
 
 Airwallex reports `CapturedAmount` separately from `Amount`. Only a matching full capture maps a successful intent to `Succeeded`. Reconcile missing or different captures before fulfillment. Apply the reserved checkout method in the client. All enabled Airwallex verifiers need an expected account and a positive timestamp tolerance in addition to the subscription secret.
 
-For MoMo manual capture, save the decision and a separate request ID before calling `ConfirmMomoPaymentAsync` with the authorized query result. All three channels support `QueryRefundAsync`. Supply the original payment and reserved refund amount. Airwallex also needs the provider refund ID. Keep unresolved amounts reserved.
+Configure a shared durable `MomoOptions.ConfirmationStore` for live manual capture or cancellation. The store must commit one decision and a separate request ID before dispatch. Read the saved decision and query the original order after conflicts or timeouts. The sandbox fallback is local to one provider instance.
+
+Save the original description, metadata, statement descriptor and custom order details with the opaque fingerprint. New v4 reservations check these fields. Reconcile old reservations before resubmitting. The default HTTP transport now caps responses at 1 MiB. Configure `PaymentHttpOptions.MaxResponseBytes` as needed. A `RESPONSE_TOO_LARGE` error retains no response body.
+
+All three channels support `QueryRefundAsync`. Supply the original payment and reserved refund amount. Airwallex also needs the provider refund ID. Keep unresolved amounts reserved.
 
 Use trusted HTTPS API endpoints. SDK clients disable automatic redirects and cookies. Apply the same settings to custom clients.
 

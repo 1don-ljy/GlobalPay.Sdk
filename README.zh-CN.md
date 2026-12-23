@@ -251,6 +251,8 @@ public static partial class Examples
 
 `choice.Request` 已包含有效产品和可提前确定的渠道编号，包括 ZaloPay 的 `app_trans_id`。将 `SelectedRoute` 的条件和 `SelectionFingerprint` 与预留一起保存。指纹仅用于对比交易条件，授权始终由服务端完成。发送前会复核商户、产品、金额、标识和配置端点。只轮换密钥可继续提交。原产品停用或端点变更时，处理 `PAYMENT_ROUTE_CHANGED`，不要改号重付。
 
+默认 HTTP 传输对成功和错误响应都限制为 1 MiB，按处理器解压后交给 SDK 的字节计数。可通过 `PaymentHttpOptions.MaxResponseBytes` 设置正整数。超过上限时返回 `RESPONSE_TOO_LARGE`，不保留响应正文。发送后发生此错误也要按原单核对。
+
 ### 预留时要存什么
 
 `SavedPayment.BeforeDispatch(choice)` 用于后续核对。若还需要在确认未出站时恢复提交，必须另存原绑定、修订、请求字段、完整路由与不透明指纹。仅保存摘要无法还原原值。
@@ -261,7 +263,7 @@ public static partial class Examples
 | ZaloPay | `r.ReturnUrl` 已包含嵌入的有效回跳地址。另存 `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`、所需扩展字段、实际 `app_user` 和 `app_trans_id` |
 | Airwallex | 原代收账户、稳定请求号、`CustomerId` 和产品，成功建单后补存 PaymentIntent ID |
 
-表中 `r` 指准备后的请求。恢复前确认是否已经出站。提交未发送的预留时，保留完整 `PaymentSelection`。Airwallex 非空客户字段、MoMo 非空 `ExtraData` 和 ZaloPay 的实际用户需要新版指纹。旧记录无法证明这些内容时，暂停提交，按[迁移指南](MIGRATION.md)核对。切勿删指纹重发。Airwallex 准备时复制元数据，指纹不覆盖所有展示或扩展字段。日志只记录允许的字段，切勿展开请求对象。
+表中 `r` 指准备后的请求。恢复前确认是否已经出站。提交未发送的预留时，保留完整 `PaymentSelection`。Airwallex 非空客户字段、MoMo 非空 `ExtraData` 和 ZaloPay 的实际用户需要新版指纹。旧记录无法证明这些内容时，暂停提交，按[迁移指南](MIGRATION.md)核对。切勿删指纹重发。非空白 `Description`、非空 `Metadata`、Airwallex 的 `StatementDescriptor` 和 ZaloPay 自定义订单明细会启用 v4 指纹。原样保存这些值，元数据键的插入顺序可以变化。日志只记录允许的字段，切勿展开请求对象。
 
 **原单查询。** MoMo、ZaloPay 的 `Payment.PaymentAttemptId` 一旦提供，须在 `Payment.ProviderOrderId` 或顶层 `ProviderOrderId` 提供原渠道订单号，同时提供时必须一致。缺号会在 HTTP 前抛出 `ArgumentException`。旧标量入口保留业务号回退。
 
@@ -329,7 +331,9 @@ Airwallex 建单、查单和验签后的支付通知用 `Amount` 表示订单金
 
 MoMo 的 `captureWallet` 和 `payWithCC` 支持 `AutoCapture = false`。查单时传入保存的 `PaymentIdentifiers`（含 `Binding` 和原渠道订单号）及 `ExpectedAmount`。确认要求查单结果为 `Authorized`（`9000`）且带有渠道生成的 `PaymentResult.Authorization`。即使建单请求号是纯数字，也不能用它扣款或取消。
 
-先保存本次决策（`Capture` 扣款或 `Cancel` 取消）和独立请求号，再把原查单结果传给 `ConfirmMomoPaymentAsync`。授权凭据仅在内存中有效。重启、超时或结果不明时先重新查原单。只有扣款成功才能确认成交。
+在构建网关或生成配置快照前设置 `options.ConfirmationStore = store`。生产环境手动确认必须提供共享的 `IMomoConfirmationStore`，缺失时返回 `MOMO_CONFIRMATION_STORE_REQUIRED`。沙箱未配置时仅在当前 Provider 实例内保存最多 4,096 笔，跨进程或重启测试也要配置共享存储。参见[单机 SQLite 示例](samples/Host/SqliteMomoConfirmationStore.cs)和[迁移步骤](MIGRATION.md#升级-momo-手动确认)。
+
+把原查单结果、决策（`Capture` 扣款或 `Cancel` 取消）和独立请求号传给 `ConfirmMomoPaymentAsync`。SDK 在发送前调用 `TryReserveAsync`。重复或冲突时返回 `MOMO_CONFIRMATION_RESERVED`，应读取原记录。重启、超时或结果不明时按原单查询，示例提供 `Find` 和 `ReconcileAsync`。查到仍是授权时继续等待核对，不会自动补发。只有扣款成功才能确认成交。
 
 ```csharp
 public static partial class Examples

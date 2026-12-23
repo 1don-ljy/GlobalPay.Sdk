@@ -51,18 +51,28 @@ HAVING COUNT(*) > 1;
 - 每笔查询在发出前登记，完成时只清理本次 `check_id`。超时保留原状态。出现交易号、金额或终态冲突时，原退款和 `refund_reviews` 中的首次冲突会保留，该支付尝试进入人工复核流程。
 - 进程异常退出可能留下 `refund_checks` 记录。先暂停该支付尝试的补退，按 `scope`、`refund` 和 `check_id` 确认原查询已停止，核对原退款与所有已发出的补退。确认渠道结果和本地状态一致后，仅清理已复核的中断记录。不能只按 `started_at` 过期时间删除。存在矛盾时保持冻结，清理查询记录不会解除 `Review`。
 
+### 升级 MoMo 手动确认
+
+1. 暂停旧实例的手动确认，盘点已经发出和仍待核对的命令，保留原决策和请求号。升级前把这些记录导入共享存储。缺少证据的历史授权保持冻结，先按原单核对。空库无法识别旧版本已经发送的指令。
+2. 将 `IMomoConfirmationStore` 的实现赋给所有固定和动态注册的 `MomoOptions.ConfirmationStore`。生产环境缺少存储时，手动确认会在出站前返回 `MOMO_CONFIRMATION_STORE_REQUIRED`。自动扣款和查单无需该存储。沙箱默认保护仅在单个 Provider 生命周期内有效，达到 4,096 笔时停止新增。
+3. 存储按环境和实际合作伙伴号分别保证渠道订单号、授权号和确认请求号唯一。持久化完整原绑定、原支付标识、金额、动作和请求号，对重复和冲突返回 `false`。只有首次成功提交事务才能返回 `true`。配置轮换和同一商户的不同注册名必须访问同一份记录。禁止在 HTTP 期间持有数据库事务。
+4. [SQLite 示例](samples/Host/SqliteMomoConfirmationStore.cs)适用于同机共享数据库。部署时运行 `new SqliteMomoConfirmationStore(path).Initialize()`，运行期各进程指向同一文件。多机使用带唯一约束的权威数据库。只允许经服务端授权的任务调用 `Find(binding, providerOrderId)` 和 `ReconcileAsync(gateway, binding, providerOrderId, ct)`。重启后重新查单，凭据不落库。
+5. 收到 `MOMO_CONFIRMATION_RESERVED`、超时、进程中断或完成写入失败时，沿用原记录查询。查到状态与原决策匹配且金额和流水一致才写终态。相反终态、缺少证据和授权长期未变化需要人工核对。提交后、出站前崩溃也会保留 `Pending`，没有自动解锁或补发。不得清库或换号重试。
+
 ### 从旧的 2.1 预览版迁移预留
 
 此次变更保持 `IPaymentGateway`、注册方式和 `SelectionFingerprint` 的 44 个 Base64 字符长度。只改变有新增交易条件的渠道。应用把指纹作为不透明值原样存取，不能截断、补齐或根据当前默认值重算。
+
+**v4 适用范围**　三个渠道有非空白 `Description` 或非空 `Metadata` 时都使用 v4。按原值保存，元数据键按序号排序后逐项编码，空字典和未提供相同。Airwallex 显式提供 `StatementDescriptor`（包括空字符串）、ZaloPay 提供非默认 `ItemsJson`、自定义 `EmbedDataJson` 字段或 `ExplicitAppTimeMs` 时也使用 v4。含自定义字段的 JSON 要保存完整原文。只含回跳或支付偏好的嵌入数据仍可用已固定的路由和地址恢复。无上述新增字段时遵循下表。
 
 | 原预留 | 恢复与提交规则 |
 | --- | --- |
 | Airwallex | 原 `CustomerId` 为 `null` 时保留原格式。提供了客户字段时使用 v3。必须从原记录核对客户信息，不能用字段缺失推断原值为空。旧预留未固定产品且当前商户有白名单时返回 `PAYMENT_ROUTE_CHANGED`，确认从未发送后再按下文重新准备 |
 | 没有额外条件的旧渠道 | 仅轮换凭据且有效条件不变时仍可提交 |
 | MoMo | 保存生效的 `AutoCapture` 布尔值和原 `ExtraData`。非空 `ExtraData` 使用 v3，否则沿用 v2。未传入时新预留默认自动扣款。手动授权后用 `ConfirmMomoPaymentAsync` 确认或取消。`Authorized` 不能直接按已结算履约 |
-| ZaloPay | 所有新预留使用 v3 绑定实际 `app_user`。保存准备后的 `ReturnUrl`、原始 `app_trans_id`、生效的 `BankCode` 和业务扩展字段。显式 ATM、CC 与空银行码加支付偏好属于不同条件 |
+| ZaloPay | 使用 v3 绑定实际 `app_user`。保存准备后的 `ReturnUrl`、原始 `app_trans_id`、生效的 `BankCode` 和业务扩展字段。显式 ATM、CC 与空银行码加支付偏好属于不同条件 |
 
-v1 是 32 字节摘要。v2 和 v3 是版本字节加完整 SHA-256 摘要。旧版本无法证明后来新增的条件。先冻结和核对旧预留，即使长度一致或恢复时可选字段为空也需要核对。提交时发现摘要不同或仅丢失路由、指纹其中之一，会返回 `PAYMENT_ROUTE_CHANGED`。旧目录无准备规则且仍按绑定提交时，允许保留原先无指纹的路由。两者都丢失的输入与历史直接提交无法区分，宿主须先验证记录完整性。已确认成交的查单、验签和退款走原绑定，不需要重建下单指纹。
+v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧版本无法证明后来新增的条件。先冻结和核对旧预留，即使长度一致或恢复时可选字段为空也需要核对。提交时发现摘要不同或仅丢失路由、指纹其中之一，会返回 `PAYMENT_ROUTE_CHANGED`。旧目录无准备规则且仍按绑定提交时，允许保留原先无指纹的路由。两者都丢失的输入与历史直接提交无法区分，宿主须先验证记录完整性。已确认成交的查单、验签和退款走原绑定，不需要重建下单指纹。
 
 1. 先按租户、环境和原绑定盘点历史尝试，冻结旧预留的自动提交。原始值齐全且能证明请求从未出站时，按原主体、编号和实际条件重新准备，逐项核对后通过事务更新未发送记录。保留原值以供追溯。
 2. 原值不明、超时或可能已经发出时，禁止删指纹改走直接提交。按原订单和请求号核对，待结果明确后再决定下一步。遇到跨日 ZaloPay 编号不可复用来建单时，仍用原号查单。
@@ -153,6 +163,7 @@ v1 是 32 字节摘要。v2 和 v3 是版本字节加完整 SHA-256 摘要。旧
 - 支付专用回调接口收到有效退款或不支持的事件会抛出 `NonPaymentWebhookException`。订阅多种事件的实例使用 `IWebhookNotificationProvider` 分类。退款事件按原支付编号及退款流水更新退款。已验签且不支持的事件记录后按协议确认。
 - 路由先筛选再按优先级数值升序、注册键顺序选择。多环境或同渠道多商户有歧义时需指定范围。展示列表中的 `RequiresExplicitProvider` 表示必须指定商户。Airwallex 静态目录默认仅列卡，可通过 `CheckoutMethodCodes` 限制收银台产品。动态方式以实时查询结果为准。客户端须将 `NextAction.PaymentMethodCode` 传给收银台。
 - MoMo 和 ZaloPay 的国际卡、国内卡分别使用 `EnableInternationalCard`、`EnableDomesticCard`。MoMo 的默认请求类型也可显式启用对应产品。ATM 卡归类为卡支付。ZaloPay 网关会在签名前合并回跳地址和支付选项。只有商户已签约并通过沙箱验证后才打开旧 `CC`、`ATM` 的 `EnableLegacyCardBankCodes`。
+- 默认传输新增 `PaymentHttpOptions.MaxResponseBytes`，默认 1 MiB，要求大于零。实际采用此值和 `HttpClient.MaxResponseContentBufferSize` 中较小者，按处理器解压后读到的字节数限制。超限抛出 `PaymentApiException`，错误码 `RESPONSE_TOO_LARGE`，保留 HTTP 状态码，正文为空。请求超时覆盖响应读取。自定义传输自行执行相同保护。
 - DI 使用短生命周期命名客户端。独立构建器在 .NET 8 使用两分钟的池内连接生命周期。.NET Framework 端点的 `ConnectionLeaseTimeout` 由宿主评估。诊断钩子仅提供服务源地址及关联号、耗时、状态等摘要。异常中的原始响应可能含敏感信息，避免直接记录。
 
 ### 验证与回退
