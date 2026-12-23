@@ -8,6 +8,8 @@
     <EnableSingleFileAnalyzer>false</EnableSingleFileAnalyzer>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../samples/Host/SqliteMomoConfirmationStore.cs" Link="SqliteMomoConfirmationStore.cs" />
+    <ProjectReference Include="../../src/GlobalPay.Providers.Momo/GlobalPay.Providers.Momo.csproj" />
     <Compile Include="../../samples/Host/SqliteAirwallexStore.cs" Link="SqliteAirwallexStore.cs" />
     <ProjectReference Include="../../src/GlobalPay.Providers.Airwallex/GlobalPay.Providers.Airwallex.csproj" />
     <PackageReference Include="Microsoft.Data.Sqlite" PrivateAssets="all" />

@@ -211,7 +211,10 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
         var status = MapResultCodeToStatus(response.ResultCode);
         string? transaction = response.TransId > 0
             ? response.TransId.ToString(CultureInfo.InvariantCulture) : null;
-        if ((status is PaymentStatus.Succeeded or PaymentStatus.Authorized &&
+        // Never synthesize a matching order for a cancellation used in bound hold reconciliation.
+        if ((status == PaymentStatus.Cancelled && request.Payment?.Binding != null &&
+             request.ExpectedAmount != null && response.OrderId != orderId) ||
+            (status is PaymentStatus.Succeeded or PaymentStatus.Authorized &&
              (response.OrderId != orderId || transaction == null || response.Amount <= 0)) ||
             (transaction != null && request.Payment?.ProviderTransactionId is { } expectedId && expectedId != transaction) ||
             (response.Amount > 0 && request.ExpectedAmount is { } expected && Money.Vnd(response.Amount) != expected))
