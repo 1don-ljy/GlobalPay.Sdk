@@ -76,6 +76,71 @@ public sealed class SqliteMerchantStoreTests
     }
 
     [Fact]
+    public async Task MissedRevocationDuringSecretLookupDoesNotPublishOrSend()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"gp-{Guid.NewGuid():N}.db");
+        var binding = new PaymentBinding(new PaymentAddress("t", true, new PaymentProviderKey("shop")),
+            "reg", PaymentProviders.Airwallex, "client");
+        try
+        {
+            var writer = new SqliteAirwallexStore(path, (_, _) => throw new InvalidOperationException());
+            writer.Initialize();
+            writer.Save(binding, "v1", MerchantState.Active, 0);
+            var reader = new SqliteAirwallexStore(path, (_, _) =>
+            {
+                writer.Save(binding, "v2", MerchantState.Revoked, 1);
+                return Task.FromResult("obsolete");
+            });
+            var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
+            using var http = new HttpClient(handler);
+            var node = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(http))
+                .AddAirwallex().UseConfigurationStore(reader).Build();
+            var error = await Assert.ThrowsAsync<GlobalPayException>(() => node.GetAirwallexBanksAsync(binding, "bank"));
+            Assert.Equal("MERCHANT_DISABLED", error.ProviderErrorCode);
+            Assert.Empty(handler.Requests);
+        }
+        finally { File.Delete(path); }
+    }
+
+    private sealed class Consumer : IMerchantCacheInvalidator
+    {
+        public readonly List<long> Seen = new();
+        public long? FailAt;
+        public void Invalidate(PaymentAddress address, long minimumRevision)
+        {
+            if (FailAt == minimumRevision) throw new InvalidOperationException();
+            Seen.Add(minimumRevision);
+        }
+    }
+
+    [Fact]
+    public void EachNodeAcknowledgesOnlyCompleteBatchesAndResumesAfterRestart()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"gp-{Guid.NewGuid():N}.db");
+        SqliteAirwallexStore Open() => new(path, (_, _) => throw new InvalidOperationException());
+        try
+        {
+            var store = Open();
+            store.Initialize();
+            var binding = new PaymentBinding(new PaymentAddress("t", true, new PaymentProviderKey("shop")),
+                "reg", PaymentProviders.Airwallex, "client");
+            store.Save(binding, "v1", MerchantState.Active, 0);
+            store.Save(binding, "v2", MerchantState.Revoked, 1);
+            var first = new Consumer { FailAt = 2 };
+            Assert.Throws<InvalidOperationException>(() => store.ApplyPendingChanges(first, "a"));
+            first.FailAt = null;
+            Assert.Equal(2L, Open().ApplyPendingChanges(first, "a"));
+            Assert.Equal(new long[] { 1, 1, 2 }, first.Seen);
+            var second = new Consumer();
+            Assert.Equal(2L, Open().ApplyPendingChanges(second, "a"));
+            Assert.Empty(second.Seen);
+            Assert.Equal(2L, Open().ApplyPendingChanges(second, "b"));
+            Assert.Equal(new long[] { 1, 2 }, second.Seen);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public async Task DurableConfigurationAndTwoNodeInvalidationWithRestart()
     {
         string path = Path.Combine(Path.GetTempPath(), $"gp-{Guid.NewGuid():N}.db");

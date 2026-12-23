@@ -11,13 +11,20 @@ namespace GlobalPay.Samples;
 public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentRegistrationDirectory
 {
     private readonly string _connection;
+    private readonly string _configurationSource;
     private readonly Func<string, CancellationToken, Task<string>> _secret;
     private readonly HashSet<PaymentAddress> _reserved;
 
     public SqliteAirwallexStore(string databasePath, Func<string, CancellationToken, Task<string>> secret,
-        IEnumerable<PaymentAddress>? fixedAddresses = null)
+        IEnumerable<PaymentAddress>? fixedAddresses = null, string? configurationReplicaPath = null)
     {
         _connection = new SqliteConnectionStringBuilder { DataSource = databasePath, Pooling = false }.ToString();
+        // Revisions, directory pages and revocations always come from the primary. A trusted replica
+        // can supply a secret reference only for the exact binding and revision selected there.
+        _configurationSource = configurationReplicaPath == null ? _connection : new SqliteConnectionStringBuilder
+        {
+            DataSource = configurationReplicaPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false
+        }.ToString();
         _secret = secret;
         _reserved = new HashSet<PaymentAddress>(fixedAddresses ?? Array.Empty<PaymentAddress>());
     }
@@ -32,6 +39,8 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
                 tenant TEXT NOT NULL, sandbox INTEGER NOT NULL, provider_key TEXT NOT NULL, registration TEXT NOT NULL,
                 client TEXT NOT NULL, account TEXT, revision INTEGER NOT NULL, state INTEGER NOT NULL, secret_ref TEXT NOT NULL,
                 PRIMARY KEY(tenant,sandbox,provider_key), UNIQUE(tenant,sandbox,registration));
+            CREATE TABLE IF NOT EXISTS merchant_consumers(
+                node TEXT PRIMARY KEY NOT NULL, sequence INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS merchant_changes(
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT NOT NULL, sandbox INTEGER NOT NULL,
                 provider_key TEXT NOT NULL, revision INTEGER NOT NULL);
@@ -75,7 +84,30 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
         return revision;
     }
 
-    // Each node persists its own cursor after successful delivery. Replaying an event is safe.
+    /// <summary>Apply one batch per call. Give each running gateway its own stable node ID.
+    /// Resume from the last acknowledged sequence. A failed batch can safely be replayed.</summary>
+    public long ApplyPendingChanges(IMerchantCacheInvalidator invalidator, string node)
+    {
+        if (string.IsNullOrWhiteSpace(node)) throw new ArgumentException("A node ID is required.", nameof(node));
+        using var connection = new SqliteConnection(_connection);
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT sequence FROM merchant_consumers WHERE node=$node";
+        command.Parameters.AddWithValue("$node", node);
+        long prior = command.ExecuteScalar() is long cursor ? cursor : 0;
+        long next = ApplyChanges(invalidator, prior);
+        if (next == prior) return prior;
+
+        command.CommandText = """
+            INSERT INTO merchant_consumers(node,sequence) VALUES($node,$next)
+            ON CONFLICT(node) DO UPDATE SET sequence=MAX(sequence,excluded.sequence)
+            """;
+        command.Parameters.AddWithValue("$next", next);
+        command.ExecuteNonQuery();
+        return next;
+    }
+
+    // Callers with their own durable cursors can also use this lower-level overload.
     public long ApplyChanges(IMerchantCacheInvalidator invalidator, long after)
     {
         using var connection = new SqliteConnection(_connection);
@@ -114,7 +146,7 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
         CancellationToken cancellationToken)
     {
         string reference;
-        await using (var db = new SqliteConnection(_connection))
+        await using (var db = new SqliteConnection(_configurationSource))
         {
             await db.OpenAsync(cancellationToken);
             await using var cmd = db.CreateCommand();
@@ -134,11 +166,16 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
             reference = value;
         }
 
+        // Secret resolution can outlive rotation or revocation, even when the notification is lost.
+        var apiKey = await _secret(reference, cancellationToken);
+        var current = await GetRevisionAsync(binding.Address, cancellationToken);
+        if (current == null || current.Binding != binding || current.Revision != expectedRevision ||
+            current.State == MerchantState.Revoked) return null;
         return new AirwallexConfiguration(binding, expectedRevision, new AirwallexOptions
         {
             ProviderKey = binding.ProviderKey, UseSandbox = binding.Address.UseSandbox,
             ClientId = binding.MerchantId, OnBehalfOfAccountId = binding.AccountId,
-            ApiKey = await _secret(reference, cancellationToken), EnableWebhooks = false
+            ApiKey = apiKey, EnableWebhooks = false
         });
     }
 
