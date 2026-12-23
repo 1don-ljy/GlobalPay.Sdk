@@ -21,8 +21,10 @@
 | API 传输 | SDK 默认客户端和 DI 命名客户端都关闭自动重定向和 Cookie。自备客户端或传输要自行应用相同策略。固定支付注册的 `CustomBaseUrl` 须为可信的 HTTPS 绝对地址，不能包含用户信息、查询或片段。宿主控制允许的域名。外部配置仍禁止覆盖主机 |
 | 自动路由 | `Any` 在商户排序前检查 MoMo 默认产品的金额限制。显式指定产品或商户时不回退。Airwallex 白名单仅有一个匹配产品时自动固定，有多个时请指定代码，前端按 `NextAction.PaymentMethodCode` 限制收银台 |
 | 支付状态 | Airwallex 的 `Amount` 仍为意图金额。`CapturedAmount` 表示实扣，缺失时为 `null`。创建、查单和支付通知均保留渠道原码。`SUCCEEDED` 但实扣缺失或不等于订单金额时返回 `Pending`。核对历史部分扣款，暂停自动履约，禁止据此重扣。退款额度按已核实的实扣与历史退款计算 |
-| MoMo 两步支付 | `AutoCapture = false` 仅适用于 `captureWallet` 和 `payWithCC`。沿原绑定带预期金额查单，收到 `Authorized`（`9000`）后先持久化扣款或取消的决策和独立请求号，再用 `ConfirmMomoPaymentAsync` 提交。确认超时先查原单，禁止换号重试或改为相反操作 |
+| MoMo 两步支付 | `AutoCapture = false` 仅适用于 `captureWallet` 和 `payWithCC`。查单时传入含原绑定的 `Payment`、渠道订单号和 `ExpectedAmount`。需同时得到 `Authorized`（`9000`）及 `PaymentResult.Authorization`。保存决策和独立请求号，传原查单结果给 `ConfirmMomoPaymentAsync`。建单结果和手工拼装的结果无法确认。重启或超时先重新查原单，禁止换号重试或改为相反操作 |
 | 退款查询 | 用 `QueryRefundAsync` 传原绑定、原付款标识、商户退款号、原退款请求号、已知的渠道退款号和预留退款金额。Airwallex 必须有渠道退款号，缺失时用已验签的通知或后台对账。MoMo 未找到对应退款明细时保持待核对。ZaloPay 沿用原 `m_refund_id`。结果未知时保留额度 |
+
+**退款响应校验**　Airwallex 创建和查询退款时都会拒绝与原记录冲突的元数据、请求号、支付意图、关联账户和金额。ZaloPay 查退响应没有金额或金额为 `null` 时仍可读取状态，金额为零、负数或与预留不符时抛出 `PaymentProtocolException`。发生编号或金额冲突时，`InnerException` 为 `ZaloPayRefundConflictException`，其中的观测值仅供复核。保留原请求号和退款占用，禁止自动换号补退。
 
 **使用 SQLite 示例的宿主**可先在现有库执行只读检查。生产系统如将同一收款主体映射到多个注册，应按真实收款主体和环境定义唯一范围。
 
@@ -35,6 +37,13 @@ HAVING COUNT(*) > 1;
 ```
 
 存在历史重复归属时，示例会停止初始化，保留记录供核对。先确认实际收款与履约归属，再迁移。唯一索引生效后，同一分区的第二次认领将记入 `settlement_conflicts`，不会产生新的履约任务。另一个方向的重复支付，即同一业务订单收到两笔独立付款，仍记入 `duplicate_payments`。
+
+### 复核中断的退款查询
+
+示例初始化时自动新增 `refund_checks` 表。请同步升级访问同一数据库的所有退款进程，旧代码不会检查这张表。旧版本若曾在退款失败后收到协议异常，请先按原 `m_refund_id` 核对渠道记录，升级无法还原过去未保存的冲突。
+
+- 每笔查询在发出前登记，完成时只清理本次 `check_id`。超时保留原状态。出现交易号、金额或终态冲突时，原退款和 `refund_reviews` 中的首次冲突会保留，该支付尝试进入人工复核流程。
+- 进程异常退出可能留下 `refund_checks` 记录。先暂停该支付尝试的补退，按 `scope`、`refund` 和 `check_id` 确认原查询已停止，核对原退款与所有已发出的补退。确认渠道结果和本地状态一致后，仅清理已复核的中断记录。不能只按 `started_at` 过期时间删除。存在矛盾时保持冻结，清理查询记录不会解除 `Review`。
 
 ### 从旧的 2.1 预览版迁移预留
 

@@ -325,7 +325,9 @@ public sealed record SavedPayment(
 
 Airwallex 建单、查单和验签后的支付通知用 `Amount` 表示订单金额，用 `CapturedAmount` 表示实扣金额。例如订单 100 欧元、实扣 80 欧元时，`RawStatusCode` 保留 `SUCCEEDED`，统一状态为 `Pending`。只有成功且足额扣款才返回 `Succeeded`。实扣为零、缺失或与订单金额不符时，保留预留并沿原绑定核对，暂停履约。不能仅因状态待核对而再次扣款。
 
-MoMo 的 `captureWallet` 和 `payWithCC` 支持 `AutoCapture = false`。沿原绑定带预期金额查单。若返回 `Authorized`（`9000`），先保存本次决策（`Capture` 扣款或 `Cancel` 取消）和独立请求号，再传入服务端查得的授权结果。超时或结果不明时先核对原单。只有扣款成功才能确认成交。
+MoMo 的 `captureWallet` 和 `payWithCC` 支持 `AutoCapture = false`。查单时传入保存的 `PaymentIdentifiers`（含 `Binding` 和原渠道订单号）及 `ExpectedAmount`。确认要求查单结果为 `Authorized`（`9000`）且带有渠道生成的 `PaymentResult.Authorization`。即使建单请求号是纯数字，也不能用它扣款或取消。
+
+先保存本次决策（`Capture` 扣款或 `Cancel` 取消）和独立请求号，再把原查单结果传给 `ConfirmMomoPaymentAsync`。授权凭据仅在内存中有效。重启、超时或结果不明时先重新查原单。只有扣款成功才能确认成交。
 
 ```csharp
 public static partial class Examples
@@ -394,11 +396,15 @@ public static partial class Examples
 }
 ```
 
-ZaloPay 受理后保持 `Pending`，跨越越南当地零点仍使用原 `m_refund_id` 查询。未确认的结果保留额度，渠道没有确认金额时 `ConfirmedAmount` 为 `null`。参见 [SQLite 宿主的预留、重启恢复、去重和历史分区迁移](samples/Host/ZaloPayHost.cs)。
+Airwallex 创建和查询退款时均核对付款意图、金额和币种。渠道回传的请求号、商户退款号、商户订单号和关联账户必须与原记录一致。允许省略元数据，查询响应仍须有匹配的请求号或商户退款号。
+
+ZaloPay 受理后保持 `Pending`，跨越越南当地零点仍使用原 `m_refund_id` 查询。未确认的结果保留额度。金额缺失或为 `null` 时，`ConfirmedAmount` 为 `null`。金额非正或与 `ExpectedAmount` 不符时抛出 `PaymentProtocolException`。参见 [SQLite 宿主的预留、重启恢复、去重和历史分区迁移](samples/Host/ZaloPayHost.cs)。
 
 SQLite 示例会保留成功、失败或过期状态，迟到的待处理结果无法重新打开付款入口。经验证的成功可以确认原交易。同一订单有两次成功时，第二笔记录在 `duplicate_payments` 供宿主核对，履约发件箱仅保留一条记录。同一分区的两次尝试共用一个成交流水时，第二次会写入 `settlement_conflicts` 供复核，不会触发履约。升级示例数据库前先排查历史冲突。
 
-同一退款出现相互矛盾的终态时，SQLite 示例记录 `refund_reviews`，将退款置为 `Review`，暂停该支付尝试的新退款并抛出 `InvalidOperationException`。请由宿主人工复核。已在冲突发现前发出的请求仍需单独对账。
+同一退款的编号、金额或终态发生冲突时，SQLite 示例在 `refund_reviews` 保存首次冲突，将退款置为 `Review`，暂停该支付尝试的新退款，提交事务后抛出 `InvalidOperationException`。查询超时保留原状态。已发出的请求仍需单独对账。
+
+每次查询单独登记在 `refund_checks`。相关查询未结束时，不能再用失败退款释放的额度补退。若进程在查询期间意外退出，请先[复核中断的查询](MIGRATION.md)再清理对应记录。
 
 ## 回调
 

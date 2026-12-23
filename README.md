@@ -325,7 +325,9 @@ public sealed record SavedPayment(
 
 Airwallex keeps the order value in `Amount` and reports actual capture in `CapturedAmount` on creation, query and verified payment events. A `SUCCEEDED` intent for EUR 100 with EUR 80 captured returns `Pending`, with `RawStatusCode` preserved. Only a matching full capture maps to `Succeeded`. Zero, missing or different amounts require reconciliation under the original binding. Keep the reservation and hold fulfillment. Never submit another charge solely because the normalized result is pending.
 
-MoMo accepts `AutoCapture = false` for `captureWallet` and `payWithCC`. Query the original order with its expected amount. For `Authorized` (code `9000`), persist one decision (`Capture` or `Cancel`) and a distinct request ID before calling the SDK. Use the bound query result from your server. After a timeout or uncertain result, query the original order before deciding how to proceed. Only a successful capture establishes a settlement.
+MoMo accepts `AutoCapture = false` for `captureWallet` and `payWithCC`. Query with the saved `PaymentIdentifiers` (including `Binding` and the original provider order ID) and `ExpectedAmount`. Confirmation requires `Authorized` (code `9000`) and the provider-issued `PaymentResult.Authorization`. A creation request ID cannot authorize capture or cancellation, even when numeric.
+
+Persist one decision (`Capture` or `Cancel`) and a distinct request ID. Pass the unchanged query result to `ConfirmMomoPaymentAsync`. Authorization evidence lives in memory. After a restart, timeout or uncertain response, query the original order again before taking any action. Only a successful capture establishes a settlement.
 
 ```csharp
 public static partial class Examples
@@ -394,11 +396,15 @@ public static partial class Examples
 }
 ```
 
-An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_id` even after midnight in Vietnam. Keep unconfirmed amounts reserved. `ConfirmedAmount` is `null` if the channel does not confirm an amount. The [SQLite host](samples/Host/ZaloPayHost.cs) demonstrates reservations, restart recovery, deduplication and migration of legacy partitions.
+Airwallex validates the payment intent, amount and currency on creation and lookup. An echoed request ID, merchant refund ID, merchant order ID or connected account must match the saved values. Metadata is optional. A lookup also requires a matching request ID or merchant refund ID in the response.
+
+An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_id` even after midnight in Vietnam. Keep unconfirmed amounts reserved. Missing or null amounts leave `ConfirmedAmount` null. A nonpositive amount or a mismatch with `ExpectedAmount` raises `PaymentProtocolException`. The [SQLite host](samples/Host/ZaloPayHost.cs) demonstrates reservations, restart recovery, deduplication and migration of legacy partitions.
 
 The SQLite host ignores weaker observations after success, failure or expiry and removes stale payment actions. Verified success can still settle an attempt. Two successful attempts for one business order create one fulfillment entry and a `duplicate_payments` record for the host to review. If two attempts claim one settlement in the same scope, the second claim goes to `settlement_conflicts` and cannot trigger fulfillment. Check for existing conflicts before upgrading the sample database.
 
-Conflicting final outcomes for one refund create a `refund_reviews` record in the SQLite example. It marks the refund `Review`, blocks new refunds for that attempt and throws `InvalidOperationException`. The host must review the evidence and reconcile any requests already sent.
+The SQLite host records the first conflicting refund ID, amount or final outcome in `refund_reviews`, marks the refund `Review` and blocks further refunds for that payment attempt. It throws `InvalidOperationException` after committing the hold. A query timeout preserves the previous state. Reconcile requests already sent separately.
+
+Each outstanding query has a `refund_checks` row. A failed refund cannot release funds for reuse while a check is outstanding. If a process stops mid-query, [review the interrupted check](MIGRATION.md) before clearing its row.
 
 ## Notifications
 
