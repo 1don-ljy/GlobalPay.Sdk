@@ -18,6 +18,8 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
+      - name: Audit direct and transitive NuGet dependencies
+        run: dotnet restore GlobalPay.sln --force-evaluate -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low -warnaserror
       - name: Build all frameworks
         run: dotnet build GlobalPay.sln -c Release
       - name: Test payments and host reconciliation
