@@ -115,6 +115,64 @@ public sealed class HostLifecycleTests : IDisposable
         Assert.Equal("attempt/second", Scalar("SELECT first_attempt || '/' || extra_attempt FROM duplicate_payments"));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ASettlementHasOneOwnerAcrossOrdersAndRestarts(bool firstCallback, bool secondCallback)
+    {
+        var host = Restart();
+        var first = await host.CheckoutAsync("first", "a", Money.Vnd(50000));
+        var second = await host.CheckoutAsync("second", "b", Money.Vnd(50000));
+        _query = """{"return_code":1,"amount":50000,"zp_trans_id":777}""";
+        if (firstCallback) await host.HandleAsync(Signed(first.Identifiers!.ProviderOrderId!, 50000));
+        else await host.QueryAsync("a");
+        for (int i = 0; i < 2; i++)
+        {
+            var restarted = Restart();
+            if (secondCallback)
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    restarted.HandleAsync(Signed(second.Identifiers!.ProviderOrderId!, 50000)));
+            else await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.QueryAsync("b"));
+        }
+        Assert.Equal("a", Scalar("SELECT attempt FROM attempts WHERE settlement='777'"));
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM fulfillment_outbox"));
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM attempts WHERE state='Succeeded'"));
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM settlement_conflicts WHERE original_attempt='a' AND conflicting_attempt='b'"));
+        Assert.Equal(0L, Scalar("SELECT count(*) FROM observations WHERE event='777' AND reference LIKE '%_b'"));
+    }
+
+    [Fact]
+    public async Task ConcurrentCallbacksCannotClaimTheSameSettlementForTwoOrders()
+    {
+        var tasks = new List<Func<Task<WebhookEvent>>>();
+        foreach (var attempt in new[] { "a", "b" })
+        {
+            var host = Restart();
+            var created = await host.CheckoutAsync("order-" + attempt, attempt, Money.Vnd(50000));
+            var evt = Signed(created.Identifiers!.ProviderOrderId!, 50000);
+            tasks.Add(() => host.HandleAsync(evt));
+        }
+        var results = await Task.WhenAll(tasks.Select(handle => Task.Run(() => Record.ExceptionAsync(handle))));
+        Assert.Single(results, e => e == null);
+        Assert.Single(results, e => e is InvalidOperationException);
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM attempts WHERE settlement='777'"));
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM fulfillment_outbox"));
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM settlement_conflicts"));
+    }
+
+    [Fact]
+    public async Task UpgradeRefusesConflictingLegacySettlementsWithoutDeletingHistory()
+    {
+        var host = Restart();
+        await host.CheckoutAsync("order-a", "a", Money.Vnd(50000));
+        await host.CheckoutAsync("order-b", "b", Money.Vnd(50000));
+        Scalar("DROP INDEX attempts_settlement_owner; UPDATE attempts SET settlement='777'; SELECT 1");
+        Assert.Throws<InvalidOperationException>(() => Restart());
+        Assert.Equal(2L, Scalar("SELECT count(*) FROM attempts WHERE settlement='777'"));
+    }
+
     private sealed class DelayedCreate(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

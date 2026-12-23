@@ -33,6 +33,9 @@ public sealed class ZaloPayHost
             CREATE TABLE IF NOT EXISTS attempts(
                 scope TEXT, attempt TEXT, merchant TEXT, channel_order TEXT, amount INTEGER, currency TEXT,
                 state TEXT, settlement TEXT, PRIMARY KEY(scope,attempt), UNIQUE(scope,channel_order));
+            CREATE TABLE IF NOT EXISTS settlement_conflicts(
+                scope TEXT, settlement TEXT, original_attempt TEXT, conflicting_attempt TEXT,
+                PRIMARY KEY(scope,settlement,conflicting_attempt));
             CREATE TABLE IF NOT EXISTS refunds(
                 scope TEXT, refund TEXT, attempt TEXT, request TEXT, amount INTEGER, state TEXT, provider_refund TEXT,
                 PRIMARY KEY(scope,refund), UNIQUE(scope,request));
@@ -62,6 +65,17 @@ public sealed class ZaloPayHost
             db.Execute("UPDATE refunds SET scope=$scope WHERE scope=$p0", oldScope);
             db.Execute("UPDATE observations SET scope=$scope WHERE scope=$p0", oldScope);
             db.Execute("UPDATE fulfillment_outbox SET scope=$scope WHERE scope=$p0", oldScope);
+        }
+        try
+        {
+            db.Execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS attempts_settlement_owner
+                ON attempts(scope,settlement) WHERE settlement IS NOT NULL
+                """);
+        }
+        catch (SqliteException error) when (error.SqliteErrorCode == 19)
+        {
+            throw new InvalidOperationException("Resolve existing duplicate settlement ownership before checkout.", error);
         }
         db.Commit();
     }
@@ -170,6 +184,17 @@ public sealed class ZaloPayHost
         if ((state == PaymentStatus.Succeeded && (string.IsNullOrWhiteSpace(settlement) || amount != reserved)) ||
             (settlement != null && row[4] is string original && settlement != original))
             throw new InvalidOperationException("Unexpected amount or transaction. Review before fulfillment.");
+        // Check query and callback observations in the same immediate write transaction.
+        // A different order must never consume the first order's settlement or callback ID.
+        if (settlement != null && db.Row("""
+            SELECT attempt FROM attempts WHERE scope=$scope AND settlement=$p0 AND attempt<>$p1
+            """, settlement, row[0]) is { } owner)
+        {
+            db.Execute("INSERT OR IGNORE INTO settlement_conflicts VALUES($scope,$p0,$p1,$p2)",
+                settlement, owner[0], row[0]);
+            db.Commit();
+            throw new InvalidOperationException("Settlement already belongs to another attempt. Review before fulfillment.");
+        }
         if (eventId != null)
         {
             var prior = db.Row("SELECT reference FROM observations WHERE scope=$scope AND event=$p0", eventId);
