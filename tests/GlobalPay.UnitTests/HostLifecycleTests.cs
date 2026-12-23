@@ -14,6 +14,8 @@ public sealed class HostLifecycleTests : IDisposable
     private readonly IPaymentGateway _gateway;
     private bool _timeout;
     private int _refundCode = -101;
+    private string? _refundLookup;
+    private bool _lookupTimeout;
     private string _query = """{"return_code":3,"sub_return_code":-63}""";
     private DateTimeOffset _now = new(2026, 12, 12, 16, 59, 0, TimeSpan.Zero);
 
@@ -25,6 +27,8 @@ public sealed class HostLifecycleTests : IDisposable
             "/v2/query" => _query,
             "/v2/refund" when _timeout => throw new TaskCanceledException(),
             "/v2/refund" => """{"return_code":1,"refund_id":100}""",
+            "/v2/query_refund" when _lookupTimeout => throw new TaskCanceledException(),
+            "/v2/query_refund" when _refundLookup != null => _refundLookup,
             "/v2/query_refund" when _refundCode == 1 => """{"return_code":1,"sub_return_code":1}""",
             "/v2/query_refund" => $$"""{"return_code":2,"sub_return_code":{{_refundCode}}}""",
             _ => throw new InvalidOperationException()
@@ -320,6 +324,66 @@ public sealed class HostLifecycleTests : IDisposable
         Assert.Equal(observed, Scalar("SELECT observed_state FROM refund_reviews"));
         Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM refund_reviews"));
         Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
+    }
+
+    [Theory]
+    [InlineData(101, 50000, 1, 1, "Succeeded")]
+    [InlineData(101, 50000, 2, -14, "Failed")]
+    [InlineData(101, 50000, 3, -1, "Pending")]
+    [InlineData(100, 49999, 1, 1, "Succeeded")]
+    [InlineData(100, 0, 1, 1, "Succeeded")]
+    [InlineData(100, -1, 1, 1, "Succeeded")]
+    public async Task ConflictingRefundEvidenceSurvivesRestartAndBlocksConcurrentReplacements(
+        int id, long amount, int code, int sub, string observed)
+    {
+        var host = await Paid();
+        await host.RefundAsync("attempt", "r", Money.Vnd(50000));
+        _refundLookup = """{"return_code":2,"sub_return_code":-14,"refund_id":100}""";
+        Assert.Equal(RefundStatus.Failed, await host.ReconcileAsync("r"));
+        _refundLookup = $$"""{"return_code":{{code}},"sub_return_code":{{sub}},"refund_id":{{id}},"amount":{{amount}}}""";
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.ReconcileAsync("r"));
+
+        _refundLookup = """{"return_code":1,"refund_id":102,"amount":1000}""";
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Restart().ReconcileAsync("r"));
+        var others = new[] { Restart(), Restart() };
+        await Task.WhenAll(others.Select((other, index) => Task.Run(() =>
+            Assert.ThrowsAsync<InvalidOperationException>(() =>
+                other.RefundAsync("attempt", "retry" + index, Money.Vnd(50000))))));
+        Assert.Equal("Review/100", Scalar("SELECT state || '/' || provider_refund FROM refunds"));
+        Assert.Equal(1L, Scalar("SELECT count(*) FROM refund_reviews"));
+        Assert.Equal("Failed", Scalar("SELECT prior_state FROM refund_reviews"));
+        Assert.Equal(observed, Scalar("SELECT observed_state FROM refund_reviews"));
+        Assert.Equal(id.ToString(), Scalar("SELECT observed_refund FROM refund_reviews"));
+        Assert.Equal(amount, Scalar("SELECT observed_amount FROM refund_reviews"));
+        Assert.Equal($"{code}/{sub}", Scalar("SELECT code || '/' || subcode FROM refund_reviews"));
+        Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
+    }
+
+    [Fact]
+    public async Task WrongMerchantRefundReferenceFreezesTheReservedAttempt()
+    {
+        var host = await Paid();
+        await host.RefundAsync("attempt", "r", Money.Vnd(10000));
+        _refundLookup = """{"return_code":1,"m_refund_id":"other","refund_id":100}""";
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.ReconcileAsync("r"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Restart().RefundAsync("attempt", "next", Money.Vnd(1000)));
+        Assert.Equal("Pending", Scalar("SELECT prior_state FROM refund_reviews WHERE refund='r'"));
+        Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
+    }
+
+    [Fact]
+    public async Task QueryTimeoutLeavesTheReservationAvailableForReconciliation()
+    {
+        var host = await Paid();
+        await host.RefundAsync("attempt", "r", Money.Vnd(50000));
+        _lookupTimeout = true;
+        var error = await Assert.ThrowsAsync<PaymentApiException>(() => host.ReconcileAsync("r"));
+        Assert.Equal("TIMEOUT", error.ProviderErrorCode);
+        Assert.Equal("Pending", Scalar("SELECT state FROM refunds"));
+        Assert.Equal(0L, Scalar("SELECT count(*) FROM refund_reviews"));
+        _lookupTimeout = false;
+        _refundCode = 1;
+        Assert.Equal(RefundStatus.Succeeded, await Restart().ReconcileAsync("r"));
     }
 
     [Fact]

@@ -111,6 +111,24 @@ public sealed class ZaloPayRefundTests
     }
 
     [Fact]
+    public async Task ChangedRefundIdIsRejectedWithOnlyTheObservedEvidence()
+    {
+        using var client = new HttpClient(new RecordedHttpMessageHandler((_, _, _) =>
+            RecordedHttpMessageHandler.JsonResponse("""{"return_code":1,"refund_id":101,"return_message":"private"}""")));
+        var provider = Create(client);
+        var error = await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.QueryRefundAsync(new QueryRefundRequest
+        {
+            MerchantRefundId = "r", ProviderRefundRequestId = provider.GenerateRefundRequestId("r"),
+            ProviderRefundId = "100", ExpectedAmount = Money.Vnd(50000)
+        }));
+        var conflict = Assert.IsType<ZaloPayRefundConflictException>(error.InnerException);
+        Assert.Equal(RefundStatus.Succeeded, conflict.ObservedStatus);
+        Assert.Equal("101", conflict.ObservedRefundId);
+        Assert.Null(conflict.ObservedAmount);
+        Assert.DoesNotContain("private", error.ToString());
+    }
+
+    [Fact]
     public async Task TimeoutThenRestartAfterVietnamMidnightUsesOnlyPersistedId()
     {
         var handler = new RecordedHttpMessageHandler((req, _, _) => req.RequestUri!.AbsolutePath == "/v2/refund"

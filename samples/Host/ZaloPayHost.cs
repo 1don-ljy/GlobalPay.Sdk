@@ -296,18 +296,35 @@ public sealed class ZaloPayHost
     {
         object[] row;
         using (var db = Open())
-            row = db.Required("SELECT request,provider_refund FROM refunds WHERE scope=$scope AND refund=$p0", refund);
-        var result = await _gateway.QueryRefundAsync(_binding, new QueryRefundRequest
+            row = db.Required("SELECT request,provider_refund,amount FROM refunds WHERE scope=$scope AND refund=$p0", refund);
+        RefundQueryResult result;
+        try
         {
-            Binding = _binding, MerchantRefundId = refund, ProviderRefundRequestId = (string)row[0], ProviderRefundId = row[1] as string
-        });
+            result = await _gateway.QueryRefundAsync(_binding, new QueryRefundRequest
+            {
+                Binding = _binding, MerchantRefundId = refund, ProviderRefundRequestId = (string)row[0],
+                ProviderRefundId = row[1] as string, ExpectedAmount = Money.Vnd((long)row[2])
+            });
+        }
+        catch (PaymentProtocolException error) when (error.InnerException is ZaloPayRefundConflictException conflict)
+        {
+            // Locate the reservation by our own keys, even when the response names another merchant refund.
+            var ids = new RefundIdentifiers
+            {
+                ProviderKey = _binding.ProviderKey, MerchantRefundId = refund, ProviderRefundRequestId = (string)row[0],
+                ProviderRefundId = conflict.ObservedRefundId
+            };
+            return RecordRefund(ids, conflict.ObservedStatus, conflict.RawStatusCode, conflict.RawSubStatusCode,
+                conflict.ObservedAmount, error);
+        }
         return RecordRefund(result.Identifiers, result.Status, result.RawStatusCode, result.RawSubStatusCode, result.ConfirmedAmount);
     }
 
-    private static InvalidOperationException ReviewRequired() =>
-        new("Conflicting refund evidence. Review the original payment before issuing further refunds.");
+    private static InvalidOperationException ReviewRequired(Exception? cause = null) =>
+        new("Conflicting refund evidence. Review the original payment before issuing further refunds.", cause);
 
-    private RefundStatus RecordRefund(RefundIdentifiers ids, RefundStatus state, string? code, string? sub, Money? confirmed)
+    private RefundStatus RecordRefund(RefundIdentifiers ids, RefundStatus state, string? code, string? sub,
+        Money? confirmed, PaymentProtocolException? conflict = null)
     {
         using var db = Open();
         var row = db.Required("""
@@ -316,7 +333,7 @@ public sealed class ZaloPayHost
         string prior = (string)row[1];
         db.Log(null, ids.ProviderRefundRequestId, code, sub);
         bool conflictingFinal = prior is "Succeeded" or "Failed" && state != RefundStatus.Pending && prior != state.ToString();
-        if (prior == "Review" || conflictingFinal || (confirmed != null && confirmed != Money.Vnd((long)row[0])) ||
+        if (conflict != null || prior == "Review" || conflictingFinal || (confirmed != null && confirmed != Money.Vnd((long)row[0])) ||
             (ids.ProviderRefundId != null && row[2] is string saved && saved != ids.ProviderRefundId))
         {
             // Keep the original refund and first conflict. Later observations cannot release the hold.
@@ -325,7 +342,7 @@ public sealed class ZaloPayHost
                 """, ids.MerchantRefundId, prior, state.ToString(), ids.ProviderRefundId, confirmed?.ToMinorUnits(), code, sub);
             db.Execute("UPDATE refunds SET state='Review' WHERE scope=$scope AND refund=$p0", ids.MerchantRefundId);
             db.Commit();
-            throw ReviewRequired();
+            throw ReviewRequired(conflict);
         }
         if (prior == "Pending")
             db.Execute("""

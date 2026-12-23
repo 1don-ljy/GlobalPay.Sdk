@@ -324,7 +324,9 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             ZaloPayJsonContext.Default.ZaloPayRefundResponse,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        ValidateRefundResponse(response, mRefundId);
+        ValidateRefundStatus(response);
+        if (response.MerchantRefundId != null && response.MerchantRefundId != mRefundId)
+            throw new PaymentProtocolException("ZaloPay returned a different m_refund_id.", ProviderKey);
         if (response.Amount is { } echoed && echoed != amount)
             throw new PaymentProtocolException("ZaloPay refund amount mismatch.", ProviderKey);
 
@@ -380,13 +382,10 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             new Uri($"{_options.GetEffectiveBaseUrl()}/v2/query_refund"), form,
             ZaloPayJsonContext.Default.ZaloPayRefundResponse, cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        ValidateRefundResponse(response, id);
         string? refundId = RefundId(response);
-        if (refundId != null && request.ProviderRefundId != null && request.ProviderRefundId != refundId)
-            throw new PaymentProtocolException("ZaloPay returned a different refund transaction.", ProviderKey);
         Money? confirmed = response.Amount is { } amount ? Money.Vnd(amount) : null;
-        if (response.Amount is <= 0 || (confirmed != null && request.ExpectedAmount is { } expected && confirmed != expected))
-            throw new PaymentProtocolException("ZaloPay returned an invalid or conflicting refund amount.", ProviderKey);
+        string code = response.ReturnCode.ToString(CultureInfo.InvariantCulture);
+        string? subCode = response.SubReturnCode?.ToString(CultureInfo.InvariantCulture);
         // -1 and -16 are in progress. -101, rate limits, service and request errors do not prove a failed refund.
         var status = (response.ReturnCode, response.SubReturnCode) switch
         {
@@ -394,6 +393,15 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             (2, -2 or -13 or -14 or -32) => RefundStatus.Failed,
             _ => RefundStatus.Pending
         };
+        if ((response.MerchantRefundId != null && response.MerchantRefundId != id) ||
+            (refundId != null && request.ProviderRefundId != null && request.ProviderRefundId != refundId) ||
+            response.Amount is <= 0 || (confirmed != null && request.ExpectedAmount is { } expected && confirmed != expected))
+        {
+            // Preserve the public protocol failure and expose only the fields needed to hold the reservation.
+            throw new PaymentProtocolException("ZaloPay refund query conflicts with the reservation.", ProviderKey,
+                new ZaloPayRefundConflictException(ProviderKey, status, refundId, confirmed, code, subCode));
+        }
+        ValidateRefundStatus(response);
         return new RefundQueryResult
         {
             Identifiers = new RefundIdentifiers
@@ -403,8 +411,8 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             },
             ConfirmedAmount = confirmed,
             Status = status,
-            RawStatusCode = response.ReturnCode.ToString(CultureInfo.InvariantCulture),
-            RawSubStatusCode = response.SubReturnCode?.ToString(CultureInfo.InvariantCulture),
+            RawStatusCode = code,
+            RawSubStatusCode = subCode,
             StatusMessage = response.SubReturnMessage ?? response.ReturnMessage
         };
     }
@@ -412,10 +420,10 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
     private static string? RefundId(ZaloPayRefundResponse response) =>
         response.RefundId is > 0 ? response.RefundId.Value.ToString(CultureInfo.InvariantCulture) : null;
 
-    private void ValidateRefundResponse(ZaloPayRefundResponse response, string id)
+    private void ValidateRefundStatus(ZaloPayRefundResponse response)
     {
-        if (response.ReturnCode is < 1 or > 3 || (response.MerchantRefundId != null && response.MerchantRefundId != id))
-            throw new PaymentProtocolException("Invalid ZaloPay refund status or m_refund_id.", ProviderKey);
+        if (response.ReturnCode is < 1 or > 3)
+            throw new PaymentProtocolException("Invalid ZaloPay refund status.", ProviderKey);
     }
 
     public bool CanHandleWebhook(WebhookRawContext context)
