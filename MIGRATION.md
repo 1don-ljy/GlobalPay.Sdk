@@ -24,7 +24,11 @@
 | MoMo 两步支付 | `AutoCapture = false` 仅适用于 `captureWallet` 和 `payWithCC`。查单时传入含原绑定的 `Payment`、渠道订单号和 `ExpectedAmount`。需同时得到 `Authorized`（`9000`）及 `PaymentResult.Authorization`。保存决策和独立请求号，传原查单结果给 `ConfirmMomoPaymentAsync`。建单结果和手工拼装的结果无法确认。重启或超时先重新查原单，禁止换号重试或改为相反操作 |
 | 退款查询 | 用 `QueryRefundAsync` 传原绑定、原付款标识、商户退款号、原退款请求号、已知的渠道退款号和预留退款金额。Airwallex 必须有渠道退款号，缺失时用已验签的通知或后台对账。MoMo 未找到对应退款明细时保持待核对。ZaloPay 沿用原 `m_refund_id`。结果未知时保留额度 |
 
-**退款响应校验**　Airwallex 创建和查询退款时都会拒绝与原记录冲突的元数据、请求号、支付意图、关联账户和金额。ZaloPay 查退响应没有金额或金额为 `null` 时仍可读取状态，金额为零、负数或与预留不符时抛出 `PaymentProtocolException`。发生编号或金额冲突时，`InnerException` 为 `ZaloPayRefundConflictException`，其中的观测值仅供复核。保留原请求号和退款占用，禁止自动换号补退。
+**退款响应校验**　发生协议冲突时保留原请求号和退款占用，禁止自动换号补退。`PaymentProtocolException` 的内部异常记录的观测值仅供复核。
+
+- Airwallex 创建和查询退款时核对元数据、请求号、支付意图、关联账户和金额。支付意图与退款对象显式返回的 `connected_account_id` 必须匹配原代收账户。事件账户和代收账户不同且退款归属不明时，按[账户核对规则](docs/webhook-architecture.md#airwallex-退款账户核对)转查退。
+- MoMo 提交退款和查退的匹配明细中，金额缺失或为 `null` 仅允许出现在非成功结果中。显式非正金额或与预留不符时，即使状态为失败，也会抛出 `PaymentProtocolException`。内部的 `MomoRefundConflictException` 保留观测金额、有效退款流水及状态码。不要仅凭观测状态释放额度。
+- ZaloPay 查退响应没有金额或金额为 `null` 时仍可读取状态，金额为零、负数或与预留不符时抛出 `PaymentProtocolException`。发生编号或金额冲突时，`InnerException` 为 `ZaloPayRefundConflictException`。
 
 **使用 SQLite 示例的宿主**可先在现有库执行只读检查。生产系统如将同一收款主体映射到多个注册，应按真实收款主体和环境定义唯一范围。
 
@@ -174,7 +178,7 @@ v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧
 
 ## 协议与测试依据
 
-- [Airwallex 部分扣款](https://www.airwallex.com/docs/payments/payment-methods/global/klarna/desktopmobile-website-browser-klarna)和[退款读取](https://www.airwallex.com/docs/api/payments/refunds/api)对应 `AirwallexAmountTests` 和 `AirwallexRefundQueryTests`。
+- [Airwallex 部分扣款](https://www.airwallex.com/docs/payments/payment-methods/global/klarna/desktopmobile-website-browser-klarna)和[退款读取](https://www.airwallex.com/docs/api/payments/refunds/create)对应 `AirwallexAmountTests` 和 `AirwallexRefundQueryTests`。
 - [MoMo 确认与取消](https://developers.momo.vn/v3/docs/payment/api/payment-api/confirm/)和[退款查询](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)对应 `MomoConfirmationTests` 和 `MomoRefundQueryTests`。
 - [MoMo 状态码](https://developers.momo.vn/v3/docs/payment/api/result-handling/resultcode/)、[查单](https://developers.momo.vn/v3/docs/payment/api/payment-api/query/)和[退款](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)对应 `MomoProtocolTests`。
 - [ZaloPay 建单](https://docs.zalopay.vn/docs/specs/order-create/)、[退款](https://docs.zalopay.vn/docs/specs/order-refund/)、[退款查询](https://docs.zalopay.vn/docs/specs/order-query-refund/)和[子状态码](https://docs.zalopay.vn/docs/developer-tools/knowledge-base/status-codes/)对应 `ZaloPayMethodsTests` 和 `ZaloPayRefundTests`。

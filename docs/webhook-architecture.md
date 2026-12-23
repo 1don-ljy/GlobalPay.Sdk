@@ -195,6 +195,16 @@ HTTP 层保留原始字节，拒绝重复的关键签名头，使用端点配置
 4. **确定处理主体。** 已验证的账户、商户号或应用 ID 必须符合服务器上的授权映射。仅在组织范围内有效的事件交给专属处理流程，不能绑定到任意订单。入站身份不可直接转换成出站代收授权。若多个租户共用实际收款账户，必须有全局唯一的渠道交易归属索引，无法区分就隔离。
 5. **校验业务。** 在原绑定分区内核对渠道订单号、交易号、收款账户、币种、金额及原退款预留。允许通知先于建单响应到达，此时持久化为待关联，等待响应映射或主动对账。禁止根据当前默认路由重新选商户。
 
+#### Airwallex 退款账户核对
+
+[事件定义](https://www.airwallex.com/docs/developer-tools/webhooks/listen-for-webhook-events)中的外层 `account_id` 表示事件所属账户。[支付通知示例](https://www.airwallex.com/docs/payments/reference/payments-webhooks)也使用 `accountId`。SDK 先验证原始字节签名和投递时间，再按 `WebhookAccountId ?? OnBehalfOfAccountId` 核对外层账户。两个名称同时出现时必须一致。验签或外层账户校验失败会抛出 `WebhookSignatureException`。
+
+[退款对象](https://www.airwallex.com/docs/api/payments/refunds/create)和[支付意图](https://www.airwallex.com/docs/api/payments/payment_intents/retrieve)中的 `connected_account_id` 表示关联账户。SDK 对创建、查询和通知里出现的该字段核对原代收账户，自营绑定拒绝意外代收。退款对象若另有 `account_id`，SDK 延续原查退逻辑，独立核对该字段。两个字段不能相互覆盖。
+
+- 一个自营账户或事件账户就是代收账户时，退款对象可以省略这两个字段。
+- 事件账户和代收账户不同，退款对象必须至少提供一个与代收账户一致的字段。这是 SDK 对平台退款的额外要求。账户冲突或缺少上述信息时抛出 `PaymentProtocolException`。保留额度，按原绑定和已存退款号查退。尚未取得退款号时转商户后台复核。
+- `RefundNotification.AccountId` 始终保留外层账户。宿主仍需核对原支付意图、退款号、金额和币种，禁止用事件内容选择其他商户。
+
 ### 4.2 多账户共享订阅的扩展边界（另行评审）
 
 如果未来支持这种协议，渠道包可按指定订阅验证原始报文并返回已认证的账户、事件 ID 和资源信息。调用方再依据自身授权映射确定唯一交易绑定，复核环境与商户状态。2.0 的 `VerifyNotificationAsync(binding, raw)` 继续要求事先确定绑定。下图仅展示未来的职责分工。

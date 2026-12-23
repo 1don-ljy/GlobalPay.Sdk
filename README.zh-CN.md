@@ -404,6 +404,10 @@ public static partial class Examples
 
 Airwallex 创建和查询退款时均核对付款意图、金额和币种。渠道回传的请求号、商户退款号、商户订单号和关联账户必须与原记录一致。允许省略元数据，查询响应仍须有匹配的请求号或商户退款号。
 
+Airwallex 退款通知的 `AccountId` 保留外层事件账户。退款和支付意图对象返回的 `connected_account_id` 必须匹配原代收账户。若事件账户和代收账户不同，且退款对象缺少可核对的账户，SDK 会抛出 `PaymentProtocolException`。请按原绑定查退，保留退款额度。详见[账户核对规则](docs/webhook-architecture.md#airwallex-退款账户核对)。
+
+MoMo 提交退款和查询匹配明细时，金额为零、负数或与预留不符都会触发 `PaymentProtocolException`。`InnerException` 中的 `MomoRefundConflictException` 仅供对账。失败或待处理时允许金额缺失或为 `null`。确认成功须有正金额及有效退款流水。
+
 ZaloPay 受理后保持 `Pending`，跨越越南当地零点仍使用原 `m_refund_id` 查询。未确认的结果保留额度。金额缺失或为 `null` 时，`ConfirmedAmount` 为 `null`。金额非正或与 `ExpectedAmount` 不符时抛出 `PaymentProtocolException`。参见 [SQLite 宿主的预留、重启恢复、去重和历史分区迁移](samples/Host/ZaloPayHost.cs)。
 
 SQLite 示例会保留成功、失败或过期状态，迟到的待处理结果无法重新打开付款入口。经验证的成功可以确认原交易。同一订单有两次成功时，第二笔记录在 `duplicate_payments` 供宿主核对，履约发件箱仅保留一条记录。同一分区的两次尝试共用一个成交流水时，第二次会写入 `settlement_conflicts` 供复核，不会触发履约。升级示例数据库前先排查历史冲突。

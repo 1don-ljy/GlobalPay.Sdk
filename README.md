@@ -406,6 +406,10 @@ public static partial class Examples
 
 Airwallex validates the payment intent, amount and currency on creation and lookup. An echoed request ID, merchant refund ID, merchant order ID or connected account must match the saved values. Metadata is optional. A lookup also requires a matching request ID or merchant refund ID in the response.
 
+Airwallex keeps the event account in `RefundNotification.AccountId`. Any `connected_account_id` on a refund or payment intent must match the original connected account. When the event and connected accounts differ, missing refund account evidence raises `PaymentProtocolException`. Keep the reservation and query the refund under its original binding.
+
+MoMo rejects explicit nonpositive or mismatched amounts on refund submission and matching lookup entries. Use the inner `MomoRefundConflictException` of `PaymentProtocolException` for reconciliation only. Failed or pending refunds may omit the amount or send null. Success requires a positive amount and a valid refund transaction ID.
+
 An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_id` even after midnight in Vietnam. Keep unconfirmed amounts reserved. Missing or null amounts leave `ConfirmedAmount` null. A nonpositive amount or a mismatch with `ExpectedAmount` raises `PaymentProtocolException`. The [SQLite host](samples/Host/ZaloPayHost.cs) demonstrates reservations, restart recovery, deduplication and migration of legacy partitions.
 
 The SQLite host ignores weaker observations after success, failure or expiry and removes stale payment actions. Verified success can still settle an attempt. Two successful attempts for one business order create one fulfillment entry and a `duplicate_payments` record for the host to review. If two attempts claim one settlement in the same scope, the second claim goes to `settlement_conflicts` and cannot trigger fulfillment. Check for existing conflicts before upgrading the sample database.

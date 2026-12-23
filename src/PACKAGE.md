@@ -16,6 +16,8 @@ Save the original description, metadata, statement descriptor and custom order d
 
 All three channels support `QueryRefundAsync`. Supply the original payment and reserved refund amount. Airwallex also needs the provider refund ID. Keep unresolved amounts reserved.
 
+Check the Airwallex event account and connected account separately. If these accounts differ, the refund object must identify the bound connected account. MoMo rejects explicit nonpositive or conflicting refund amounts even on failure. On `PaymentProtocolException`, reconcile the original refund before changing the reservation.
+
 Use trusted HTTPS API endpoints. SDK clients disable automatic redirects and cookies. Apply the same settings to custom clients.
 
 ## Migrating from 1.x
