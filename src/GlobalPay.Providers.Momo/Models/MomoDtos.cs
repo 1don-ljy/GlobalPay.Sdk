@@ -185,6 +185,36 @@ internal sealed class MomoRefundResponse : GlobalPay.Http.IPaymentResponseDiagno
     public long ResponseTime { get; set; }
 }
 
+internal sealed class MomoRefundQueryResponse : GlobalPay.Http.IPaymentResponseDiagnostics
+{
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ResultCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    [JsonPropertyName("partnerCode")]
+    public string PartnerCode { get; set; } = string.Empty;
+    [JsonPropertyName("requestId")]
+    public string RequestId { get; set; } = string.Empty;
+    [JsonPropertyName("orderId")]
+    public string OrderId { get; set; } = string.Empty;
+    [JsonRequired, JsonPropertyName("resultCode")]
+    public int ResultCode { get; set; }
+    [JsonPropertyName("message")]
+    public string? Message { get; set; }
+    [JsonPropertyName("refundTrans")]
+    public List<MomoRefundTransaction>? Refunds { get; set; }
+}
+
+internal sealed class MomoRefundTransaction
+{
+    [JsonRequired, JsonPropertyName("orderId")]
+    public string OrderId { get; set; } = string.Empty;
+    [JsonRequired, JsonPropertyName("resultCode")]
+    public int ResultCode { get; set; }
+    [JsonPropertyName("amount")]
+    public long? Amount { get; set; }
+    [JsonPropertyName("transId")]
+    public long? TransId { get; set; }
+}
+
 internal sealed class MomoIpnPayload
 {
     [JsonRequired, JsonPropertyName("partnerCode")]
@@ -236,6 +266,8 @@ internal sealed class MomoIpnPayload
 [JsonSerializable(typeof(MomoQueryResponse))]
 [JsonSerializable(typeof(MomoRefundRequest))]
 [JsonSerializable(typeof(MomoRefundResponse))]
+[JsonSerializable(typeof(MomoRefundQueryResponse))]
+[JsonSerializable(typeof(MomoRefundTransaction))]
 [JsonSerializable(typeof(MomoIpnPayload))]
 internal partial class MomoJsonContext : JsonSerializerContext
 {

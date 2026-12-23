@@ -152,15 +152,12 @@ static async Task Exercise(IPaymentGateway gateway)
         else
         {
             Check(refund.Status == RefundStatus.Succeeded, "refund");
-            if (key == PaymentProviders.Airwallex)
+            var queried = await gateway.QueryRefundAsync(binding, new QueryRefundRequest
             {
-                var queried = await gateway.QueryRefundAsync(binding, new QueryRefundRequest
-                {
-                    MerchantRefundId = "r", ProviderRefundRequestId = refund.Identifiers!.ProviderRefundRequestId,
-                    ProviderRefundId = refund.Identifiers.ProviderRefundId, ExpectedAmount = value, Payment = paid.Identifiers
-                });
-                Check(queried.Status == RefundStatus.Succeeded && queried.ConfirmedAmount == value, "refund retrieval");
-            }
+                MerchantRefundId = "r", ProviderRefundRequestId = refund.Identifiers!.ProviderRefundRequestId,
+                ProviderRefundId = refund.Identifiers.ProviderRefundId, ExpectedAmount = value, Payment = paid.Identifiers
+            });
+            Check(queried.Status == RefundStatus.Succeeded && queried.ConfirmedAmount == value, "refund retrieval");
         }
     }
 
@@ -224,6 +221,13 @@ static WebhookRawContext Signed(string json)
 
 internal sealed class RecordedChannel : HttpMessageHandler
 {
+    private static string RefundLookup(string body)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(body);
+        var query = doc.RootElement.GetProperty("requestId").GetString();
+        return $$"""{"partnerCode":"p","requestId":"{{query}}","orderId":"r","resultCode":0,"refundTrans":[{"orderId":"r","resultCode":0,"amount":50000,"transId":88}]}""";
+    }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         var body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(token);
@@ -254,6 +258,7 @@ internal sealed class RecordedChannel : HttpMessageHandler
             "/api/v1/pa/refunds/create" or "/api/v1/pa/refunds/rf" => """{"id":"rf","request_id":"r","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}""",
             "/v2/gateway/api/create" when body.Contains("\"autoCapture\":false") => """{"resultCode":0,"orderId":"order","requestId":"order","amount":50000,"payUrl":"https://pay"}""",
             "/v2/gateway/api/query" => """{"resultCode":0,"orderId":"order","transId":77,"amount":50000}""",
+            "/v2/gateway/api/refund/query" => RefundLookup(body),
             "/v2/gateway/api/refund" => """{"resultCode":0,"orderId":"r","requestId":"r","transId":88,"amount":50000}""",
             "/v2/create" when body.Contains("international_card") &&
                 Uri.UnescapeDataString(body).Contains("\"redirecturl\":\"https://merchant.example/return\"") => """{"return_code":1,"order_url":"https://pay","zp_trans_token":"token"}""",

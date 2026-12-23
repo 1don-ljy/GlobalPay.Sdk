@@ -11,7 +11,7 @@ namespace GlobalPay.Providers.Momo;
 /// Official Vietnam MoMo Pay v2 payment provider implementation.
 /// Supports PayUrl, App-to-App DeepLink, VietQR/MoMo QR, Query, Refund, and alphabetical HMAC-SHA256 IPN verification.
 /// </summary>
-public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
+public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly MomoOptions _options;
@@ -306,12 +306,7 @@ public sealed class MomoPaymentProvider : IRefundablePaymentProvider, IWebhookPa
             MerchantRefundId = request.MerchantRefundId,
             ProviderRefundId = response.TransId.ToString(CultureInfo.InvariantCulture),
             RefundAmount = request.RefundAmount,
-            Status = response.ResultCode switch
-            {
-                0 => RefundStatus.Succeeded,
-                _ when IsFinalRejection(response.ResultCode) => RefundStatus.Failed,
-                _ => RefundStatus.Pending
-            },
+            Status = MapRefundStatus(response.ResultCode),
             RawStatusCode = response.ResultCode.ToString(CultureInfo.InvariantCulture),
             StatusMessage = response.Message
         };
