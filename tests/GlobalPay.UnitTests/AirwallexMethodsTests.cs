@@ -84,6 +84,46 @@ public sealed class AirwallexMethodsTests
     }
 
     [Fact]
+    public async Task PinSoleAllowlistedMethodAndRejectAmbiguousOrChangedCheckoutBeforeLogin()
+    {
+        var handler = new RecordedHttpMessageHandler((req, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            req.RequestUri!.AbsolutePath.EndsWith("/login", StringComparison.Ordinal) ? """{"token":"t"}""" :
+            """{"id":"pi","merchant_order_id":"o","amount":10,"currency":"USD","status":"REQUIRES_PAYMENT_METHOD","client_secret":"s"}"""));
+        using var client = new HttpClient(handler);
+        IPaymentGateway Build(params string[] methods) => new PaymentGatewayBuilder()
+            .UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddAirwallex(o =>
+            {
+                o.ClientId = "c"; o.ApiKey = "k"; o.CheckoutMethodCodes = methods.Length == 0 ? null : methods;
+            }).Build();
+        var scope = GatewayScenarios.Sandbox;
+        var key = PaymentProviders.Airwallex;
+        var request = new CreatePaymentRequest { MerchantOrderId = "o", PaymentAttemptId = "a", Amount = Money.Usd(10) };
+        var open = await Build().ResolveBindingAsync(scope, key, request);
+        Assert.Null(open.Request.PaymentMethodCode);
+        var sole = Build("alipay");
+        var choice = await sole.ResolveBindingAsync(scope, key, request);
+        Assert.Equal("alipay", choice.Request.PaymentMethodCode);
+        Assert.Equal("alipay", choice.Request.SelectedRoute!.PaymentMethodCode);
+        var changed = Build("card");
+        foreach (var saved in new[] { open, choice })
+        {
+            var failure = await Assert.ThrowsAsync<GlobalPayException>(() => changed.CreatePaymentAsync(saved));
+            Assert.Equal("PAYMENT_ROUTE_CHANGED", failure.ProviderErrorCode);
+        }
+        var multi = Build("alipay", "card");
+        await Assert.ThrowsAsync<ArgumentException>(() => multi.ResolveBindingAsync(scope, key, request));
+        await Assert.ThrowsAsync<ArgumentException>(() => multi.CreatePaymentAsync(choice.Binding, request));
+        await Assert.ThrowsAsync<GlobalPayException>(() => multi.ResolveBindingAsync(scope, new PaymentRouteCriteria(), request));
+        var card = await multi.ResolveBindingAsync(scope, new PaymentRouteCriteria { PaymentMethod = PaymentMethodType.Card }, request);
+        Assert.Equal("card", card.Request.PaymentMethodCode);
+        Assert.Empty(handler.Requests);
+        var result = await multi.CreatePaymentAsync(choice);
+        Assert.Equal("alipay", result.Identifiers!.PaymentMethodCode);
+        Assert.Equal("alipay", result.NextAction.PaymentMethodCode);
+    }
+
+    [Fact]
     public async Task ConfiguredCheckoutSelectionReachesClientAndConflictsNeverAuthenticate()
     {
         var handler = new RecordedHttpMessageHandler((req, _, _) => RecordedHttpMessageHandler.JsonResponse(

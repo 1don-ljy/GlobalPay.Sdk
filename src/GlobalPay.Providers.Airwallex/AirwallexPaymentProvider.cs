@@ -416,6 +416,15 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         private readonly bool _dynamic;
         public Checkout(bool dynamicMethods) => _dynamic = dynamicMethods;
 
+        protected override bool CanAutoSelect(PaymentRouteCriteria criteria, PaymentProviderDescriptor descriptor) =>
+            _dynamic || descriptor.Methods.Count(m => criteria.PaymentMethod == PaymentMethodType.Any ||
+                criteria.PaymentMethod == m.Category) == 1;
+
+        // A previous open checkout (including a legacy reservation without a product)
+        // cannot silently inherit the new merchant allowlist.
+        protected override string? GetChannelTerms(CreatePaymentRequest request) =>
+            !_dynamic && request.PaymentMethodCode == null ? "restricted" : null;
+
         public override bool SupportsExplicitProduct(PaymentRouteCriteria criteria) =>
             _dynamic && !string.IsNullOrWhiteSpace(criteria.PaymentMethodCode) &&
             (criteria.PaymentMethod == PaymentMethodType.Any ||
@@ -436,7 +445,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         if (!string.IsNullOrWhiteSpace(request.NotifyUrl))
             throw new ArgumentException("Airwallex requires a webhook subscription. Order-level NotifyUrl is unsupported.", nameof(request));
         string? code = request.PaymentMethodCode;
-        if (code == null && request.PreferredMethod == PaymentMethodType.Any) return null;
+        if (dynamicMethods && code == null && request.PreferredMethod == PaymentMethodType.Any) return null;
         var available = descriptor.Methods.Where(m =>
             (code == null || m.MethodCode == code) &&
             (request.PreferredMethod == PaymentMethodType.Any || request.PreferredMethod == m.Category)).ToArray();
