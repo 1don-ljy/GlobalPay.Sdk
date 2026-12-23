@@ -11,14 +11,40 @@
 5. **调整渠道处理。** Airwallex 拒绝订单级 `NotifyUrl`。未列在静态描述中的动态产品需要显式指定商户，创建前查询实时可用性。管理或验签服务可单独配置相应凭据，不需要支付密钥。MoMo 创建、查询和退款的请求错误如 `10`、`42` 保留在 `GlobalPayException.ProviderErrorCode`。`40`、`41`、`43` 和未知交易状态按 `Pending` 处理。验签后的非终态通知也不能覆盖已确认终态。
 6. **核对读取成本。** 点查和分页共用 `MaxConcurrentMetadataReads`，完整读取用 `MaxConcurrentLoads`，默认分别为 16。`LoadTimeout` 覆盖排队。监控 `OnStoreReadCompleted` 了解等待、耗时与异常。建议保留 `MetadataLifetime = 0`，实测后再决定是否接受短暂旧配置。
 
+### 本次预览版升级检查
+
+**先检查商户配置，再切换交易服务。** 结合[可编译的示例](README.zh-CN.md#实扣金额与授权确认)核对宿主的入账、退款和履约逻辑。
+
+| 位置 | 升级前的操作 |
+| --- | --- |
+| Airwallex 验签 | 固定和外部配置均需订阅密钥、预期账户（优先 `WebhookAccountId`，否则 `OnBehalfOfAccountId`）和正的 `WebhookTimestampTolerance`。仅提供密钥也会启用验签。只做支付且不接收回调的服务可显式设 `EnableWebhooks = false` |
+| API 传输 | SDK 默认客户端和 DI 命名客户端都关闭自动重定向和 Cookie。自备客户端或传输要自行应用相同策略。固定支付注册的 `CustomBaseUrl` 须为可信的 HTTPS 绝对地址，不能包含用户信息、查询或片段。宿主控制允许的域名。外部配置仍禁止覆盖主机 |
+| 自动路由 | `Any` 在商户排序前检查 MoMo 默认产品的金额限制。显式指定产品或商户时不回退。Airwallex 白名单仅有一个匹配产品时自动固定，有多个时请指定代码，前端按 `NextAction.PaymentMethodCode` 限制收银台 |
+| 支付状态 | Airwallex 的 `Amount` 仍为意图金额。`CapturedAmount` 表示实扣，缺失时为 `null`。创建、查单和支付通知均保留渠道原码。`SUCCEEDED` 但实扣缺失或不等于订单金额时返回 `Pending`。核对历史部分扣款，暂停自动履约，禁止据此重扣。退款额度按已核实的实扣与历史退款计算 |
+| MoMo 两步支付 | `AutoCapture = false` 仅适用于 `captureWallet` 和 `payWithCC`。沿原绑定带预期金额查单，收到 `Authorized`（`9000`）后先持久化扣款或取消的决策和独立请求号，再用 `ConfirmMomoPaymentAsync` 提交。确认超时先查原单，禁止换号重试或改为相反操作 |
+| 退款查询 | 用 `QueryRefundAsync` 传原绑定、原付款标识、商户退款号、原退款请求号、已知的渠道退款号和预留退款金额。Airwallex 必须有渠道退款号，缺失时用已验签的通知或后台对账。MoMo 未找到对应退款明细时保持待核对。ZaloPay 沿用原 `m_refund_id`。结果未知时保留额度 |
+
+**使用 SQLite 示例的宿主**可先在现有库执行只读检查。生产系统如将同一收款主体映射到多个注册，应按真实收款主体和环境定义唯一范围。
+
+```sql
+SELECT scope, settlement, COUNT(*) AS claims
+FROM attempts
+WHERE settlement IS NOT NULL
+GROUP BY scope, settlement
+HAVING COUNT(*) > 1;
+```
+
+存在历史重复归属时，示例会停止初始化，保留记录供核对。先确认实际收款与履约归属，再迁移。唯一索引生效后，同一分区的第二次认领将记入 `settlement_conflicts`，不会产生新的履约任务。另一个方向的重复支付，即同一业务订单收到两笔独立付款，仍记入 `duplicate_payments`。
+
 ### 从旧的 2.1 预览版迁移预留
 
 此次变更保持 `IPaymentGateway`、注册方式和 `SelectionFingerprint` 的 44 个 Base64 字符长度。只改变有新增交易条件的渠道。应用把指纹作为不透明值原样存取，不能截断、补齐或根据当前默认值重算。
 
 | 原预留 | 恢复与提交规则 |
 | --- | --- |
-| Airwallex 或没有额外条件的旧渠道 | 保持原始指纹格式。仅轮换凭据且有效条件不变时仍可提交 |
-| MoMo | 保存生效的 `AutoCapture` 布尔值。未传入时新预留默认自动扣款。手动扣款授权后还需对接确认或取消流程。`Authorized` 不能直接按已结算履约 |
+| Airwallex | 原产品仍有效时保留原指纹。旧预留没有产品且当前商户有白名单时返回 `PAYMENT_ROUTE_CHANGED`。确认从未发送后再按下文重新准备 |
+| 没有额外条件的旧渠道 | 仅轮换凭据且有效条件不变时仍可提交 |
+| MoMo | 保存生效的 `AutoCapture` 布尔值。未传入时新预留默认自动扣款。手动授权后用 `ConfirmMomoPaymentAsync` 确认或取消。`Authorized` 不能直接按已结算履约 |
 | ZaloPay | 保存准备后的 `ReturnUrl`、原始 `app_trans_id`、生效的 `BankCode` 和业务扩展字段。显式 ATM、CC 与空银行码加支付偏好属于不同条件 |
 
 新格式解码后为版本字节 2 和完整 SHA-256 摘要，旧格式为 32 字节摘要。已有的 MoMo 或 ZaloPay 旧指纹无法证明原扣款模式或银行条件。网关拒绝提交这类预留并返回 `PAYMENT_ROUTE_CHANGED`。已确认成交的查单、验签和退款走原绑定，不需要重建下单指纹。
@@ -45,8 +71,8 @@
 
 | 渠道 | 操作 | 验收条件 |
 | --- | --- | --- |
-| Airwallex | 原代收账户建单、查询、退款、支付和退款通知、凭据轮换 | 意图、账户、金额与币种一致，退款通知不会重复履约 |
-| MoMo | 分别预留自动扣款与手动扣款，重启后还原，验证授权、确认或取消、延迟 IPN 和退款 | 模式与原预留一致，授权和成功分别处理，确认流水可追溯 |
+| Airwallex | 原代收账户建单，测试全额和部分扣款、查单与通知乱序、退款查询、凭据轮换 | 只对足额扣款履约一次，缺少实扣转复核，退款金额与原预留一致 |
+| MoMo | 分别预留自动扣款与手动扣款，重启后还原，验证授权、确认或取消、延迟 IPN 和同单多笔退款 | 授权不履约，确认流水可追溯，每次退款仅按匹配明细核对 |
 | ZaloPay | 核对回跳和银行模式，模拟建单超时、跨越越南零点、延迟通知、退款受理及查询 | 按原编号核对，未知结果保留额度，重复事件只履约一次 |
 | 动态商户 | 多节点轮换和停用、漏收失效、读源落后、缓存淘汰和重启 | 各节点在承诺时限内停用。无法取得可信新版本时拒绝调用 |
 
@@ -75,7 +101,7 @@
 
 - 单一外部 Store 提供按地址读取元数据、按绑定和版本读取密钥快照的能力。按渠道调用无参注册方法。参见 [SQLite 商户存储](samples/Host/SqliteAirwallexStore.cs)。同一主体从固定注册迁到数据库时保持绑定不变，撤出固定地址前冻结写入并排空在途操作，禁止两个来源同时接管地址。
 - 默认逐次读取权威元数据。每次配置、状态或密钥变化都递增版本，提交后把地址和最低版本发到每个节点。`Draining` 拒绝新支付，允许处理原单。`Revoked` 拒绝使用相关凭据，连回调也应隔离复核。切换密钥前为延迟通知准备查单或人工复核流程。
-- 外部配置禁用自定义渠道主机。MoMo 及 ZaloPay 的建单通知地址必须预先绑定为 HTTPS。Airwallex 外部回调必须设置订阅密钥、校验账户和正的时间容差。订阅身份不能用于授权代收。验签后才可按原绑定查单和去重。
+- 外部配置禁用自定义渠道主机。MoMo 及 ZaloPay 的建单通知地址必须预先绑定为 HTTPS。Airwallex 固定和外部回调均须设置订阅密钥、校验账户和正的时间容差。订阅身份不能用于授权代收。验签后才可按原绑定查单和去重。
 - 首先只读比较新旧系统选出的注册、环境、账户及产品。通过沙箱后按注册切换新单。任一时刻，同一笔支付、退款或通知只交给一个写入方。回滚时停新单、核对在途请求并保留新版的原单服务。只有确认身份、凭据和去重数据均可恢复，才将新单交给旧系统。配置回滚也要使用更高版本。
 - [包检查](eng/Verify-Packages.ps1)验证两个主版本各自的二进制兼容性和[跨版本诊断](eng/ApiChanges-2.0.txt)。同主版本换 DLL 的结果不能外推到 1.x → 2.0。
 
@@ -106,9 +132,9 @@
 
 - 每个商户和环境分配不同的 `PaymentProviderKey`。键不区分大小写，空键或重复键会在网关构造时失败。配置在注册时复制。更换凭据时重建注册实例，以更换实例内的令牌缓存。
 - 同渠道多商户的回调地址由服务端绑定注册键。自动识别遇到多个候选会拒绝。按环境、商户键和稳定事件标识去重。MoMo 的事件标识现在包含请求号及结果码，历史去重表需核对旧请求号记录和已完成状态。验签后核对订单、金额、币种及交易号，将去重、状态更新和履约任务写入同一个事务。终态与新结果冲突时保留审计记录并复核。
-- Airwallex 仅用支付 API 可关闭回调。显式设置 `EnableWebhooks = true` 时需配置订阅密钥和正数时间容差。旧配置只提供密钥仍可验签，未设置容差时不会做时间窗口拦截。配置 `WebhookAccountId` 校验订阅账户，否则回退到绑定的代收账户。两者都未设置时依赖商户专属订阅密钥和宿主核对。注入 `UtcNow` 可测试边界。用签名头的投递时间校验窗口，并按原事件 ID 去重。灰度前校准服务器时钟，验证自动重试和人工重投。本 SDK 没有为所有商户统一指定五分钟容差。
+- Airwallex 仅用支付 API 可关闭回调。升级至当前预览版时，启用验签须配置订阅密钥、正数时间容差和预期账户。配置 `WebhookAccountId` 校验订阅账户，否则回退到绑定的代收账户。注入 `UtcNow` 可测试边界。用签名头的投递时间校验窗口，并按原事件 ID 去重。灰度前校准服务器时钟，验证自动重试和人工重投。本 SDK 没有为所有商户统一指定五分钟容差。
 - 支付专用回调接口收到有效退款或不支持的事件会抛出 `NonPaymentWebhookException`。订阅多种事件的实例使用 `IWebhookNotificationProvider` 分类。退款事件按原支付编号及退款流水更新退款。已验签且不支持的事件记录后按协议确认。
-- 路由先筛选再按优先级数值升序、注册键顺序选择。多环境或同渠道多商户有歧义时需指定范围。展示列表中的 `RequiresExplicitProvider` 表示必须指定商户。Airwallex 自动路由默认仅选卡，可通过 `CheckoutMethodCodes` 配置签约产品。动态方式以实时查询结果为准。客户端须将 `NextAction.PaymentMethodCode` 传给收银台。
+- 路由先筛选再按优先级数值升序、注册键顺序选择。多环境或同渠道多商户有歧义时需指定范围。展示列表中的 `RequiresExplicitProvider` 表示必须指定商户。Airwallex 静态目录默认仅列卡，可通过 `CheckoutMethodCodes` 限制收银台产品。动态方式以实时查询结果为准。客户端须将 `NextAction.PaymentMethodCode` 传给收银台。
 - MoMo 和 ZaloPay 的国际卡、国内卡分别使用 `EnableInternationalCard`、`EnableDomesticCard`。MoMo 的默认请求类型也可显式启用对应产品。ATM 卡归类为卡支付。ZaloPay 网关会在签名前合并回跳地址和支付选项。只有商户已签约并通过沙箱验证后才打开旧 `CC`、`ATM` 的 `EnableLegacyCardBankCodes`。
 - DI 使用短生命周期命名客户端。独立构建器在 .NET 8 使用两分钟的池内连接生命周期。.NET Framework 端点的 `ConnectionLeaseTimeout` 由宿主评估。诊断钩子仅提供服务源地址及关联号、耗时、状态等摘要。异常中的原始响应可能含敏感信息，避免直接记录。
 
@@ -120,6 +146,8 @@
 
 ## 协议与测试依据
 
+- [Airwallex 部分扣款](https://www.airwallex.com/docs/payments/payment-methods/global/klarna/desktopmobile-website-browser-klarna)和[退款读取](https://www.airwallex.com/docs/api/payments/refunds/api)对应 `AirwallexAmountTests` 和 `AirwallexRefundQueryTests`。
+- [MoMo 确认与取消](https://developers.momo.vn/v3/docs/payment/api/payment-api/confirm/)和[退款查询](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)对应 `MomoConfirmationTests` 和 `MomoRefundQueryTests`。
 - [MoMo 状态码](https://developers.momo.vn/v3/docs/payment/api/result-handling/resultcode/)、[查单](https://developers.momo.vn/v3/docs/payment/api/payment-api/query/)和[退款](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)对应 `MomoProtocolTests`。
 - [ZaloPay 建单](https://docs.zalopay.vn/docs/specs/order-create/)、[退款](https://docs.zalopay.vn/docs/specs/order-refund/)、[退款查询](https://docs.zalopay.vn/docs/specs/order-query-refund/)和[子状态码](https://docs.zalopay.vn/docs/developer-tools/knowledge-base/status-codes/)对应 `ZaloPayMethodsTests` 和 `ZaloPayRefundTests`。
 - [Airwallex 投递规则](https://www.airwallex.com/docs/developer-tools/webhooks/webhooks-overview)、[支付及退款通知](https://www.airwallex.com/docs/developer-tools/webhooks/listen-for-webhook-events/online-payments)、[平台代收](https://www.airwallex.com/docs/payments-for-platforms/airwallex-gateway/process-payments-and-manage-funds/collect-payments-on-behalf-of-connected-accounts)和[配置分页](https://www.airwallex.com/docs/api/payments/config/payment_method_types)对应账户、回调及分页测试。

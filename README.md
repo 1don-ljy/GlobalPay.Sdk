@@ -298,6 +298,24 @@ public sealed record SavedPayment(
 }
 ```
 
+## Capture and authorization
+
+Airwallex keeps the order value in `Amount` and reports actual capture in `CapturedAmount` on creation, query and verified payment events. A `SUCCEEDED` intent for EUR 100 with EUR 80 captured returns `Pending`, with `RawStatusCode` preserved. Only a matching full capture maps to `Succeeded`. Zero, missing or different amounts require reconciliation under the original binding. Keep the reservation and hold fulfillment. Never submit another charge solely because the normalized result is pending.
+
+MoMo accepts `AutoCapture = false` for `captureWallet` and `payWithCC`. Query the original order with its expected amount. For `Authorized` (code `9000`), persist one decision (`Capture` or `Cancel`) and a distinct request ID before calling the SDK. Use the bound query result from your server. After a timeout or uncertain result, query the original order before deciding how to proceed. Only a successful capture establishes a settlement.
+
+```csharp
+public static partial class Examples
+{
+    public static Task<PaymentResult> ConfirmHoldAsync(IPaymentGateway gateway, PaymentBinding saved,
+        PaymentResult authorized, MomoConfirmationAction action, string reservedId, CancellationToken ct) =>
+        gateway.ConfirmMomoPaymentAsync(saved, new MomoConfirmationRequest
+        {
+            Authorization = authorized, Action = action, RequestId = reservedId
+        }, ct);
+}
+```
+
 ## Refunds and reconciliation across dates
 
 **Compatibility**　MoMo and ZaloPay query by channel order ID. The top-level `ProviderTransactionId` alone does not check the returned settlement. Supply `Payment.ProviderTransactionId` when known and include `ExpectedAmount`. Legacy refunds without `Payment` treat a numeric legacy value as a settlement ID. Verify the source first. New integrations should pass the original `PaymentIdentifiers` and keep request IDs and checkout tokens out of settlement fields.
@@ -333,15 +351,35 @@ public static partial class Examples
 }
 ```
 
+For all three channels, pass the saved payment and reserved **refund** amount. The SDK compares the amount when the channel supplies it. Airwallex needs the returned `ProviderRefundId`. If a timeout left that ID unknown, reconcile through a verified refund event or the merchant account. MoMo looks up the merchant refund ID and checks the matching `refundTrans` entry. A successful lookup with no matching entry stays `Pending`.
+
+```csharp
+public static partial class Examples
+{
+    public static Task<RefundQueryResult> ReconcileRefundAsync(IPaymentGateway gateway,
+        RefundIdentifiers refund, Money reserved, CancellationToken ct)
+    {
+        var binding = refund.Binding ?? throw new InvalidOperationException("Restore the original binding.");
+        var paid = refund.Payment ?? throw new InvalidOperationException("Restore the original payment.");
+        return gateway.QueryRefundAsync(binding, new QueryRefundRequest
+        {
+            Binding = binding, Payment = paid, ExpectedAmount = reserved,
+            MerchantRefundId = refund.MerchantRefundId, ProviderRefundRequestId = refund.ProviderRefundRequestId,
+            ProviderRefundId = refund.ProviderRefundId
+        }, ct);
+    }
+}
+```
+
 An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_id` even after midnight in Vietnam. Keep unconfirmed amounts reserved. `ConfirmedAmount` is `null` if the channel does not confirm an amount. The [SQLite host](samples/Host/ZaloPayHost.cs) demonstrates reservations, restart recovery, deduplication and migration of legacy partitions.
 
-The SQLite host ignores weaker observations after success, failure or expiry and removes stale payment actions. Verified success can still settle an attempt. Two successful attempts for one business order create one fulfillment entry and a `duplicate_payments` record for the host to review.
+The SQLite host ignores weaker observations after success, failure or expiry and removes stale payment actions. Verified success can still settle an attempt. Two successful attempts for one business order create one fulfillment entry and a `duplicate_payments` record for the host to review. If two attempts claim one settlement in the same scope, the second claim goes to `settlement_conflicts` and cannot trigger fulfillment. Check for existing conflicts before upgrading the sample database.
 
 ## Notifications
 
 Keep your existing HTTP endpoint. Your application selects the merchant and owns durable acceptance. See the [webhook integration guide](docs/webhook-architecture.md) and [compatibility review](docs/webhook-compatibility-review.md) in Chinese.
 
-Map each endpoint to one trusted binding on the server. Supply the original bytes and headers. External Airwallex webhooks require a subscription secret, a bound account and a positive timestamp tolerance. Configure fixed HTTPS callback URLs for external MoMo and ZaloPay registrations before checkout.
+Map each endpoint to one trusted binding on the server. Supply the original bytes and headers. Fixed and external Airwallex verifiers require a subscription secret, an expected account (`WebhookAccountId` or `OnBehalfOfAccountId`) and a positive `WebhookTimestampTolerance`. A secret enables verification unless `EnableWebhooks = false`. Configure fixed HTTPS callback URLs for external MoMo and ZaloPay registrations before checkout.
 
 ```csharp
 public static partial class Examples
@@ -435,7 +473,7 @@ public static partial class Examples
 
 Inspect `IsComplete` and `BindingFailures`. `GetAllAvailablePaymentMethodsAsync` stops at the first channel error. Use the selected registration's `Category` and `MethodCode` as `PreferredMethod` and `PaymentMethodCode`. Pass `NextAction.PaymentMethodCode` and the client secret to Airwallex checkout. Keep secrets and raw callbacks out of logs.
 
-With no Airwallex `CheckoutMethodCodes` configured, automatic routing defaults to cards. For live products marked `RequiresExplicitProvider`, specify the registration key and product code. The provider checks current availability before creating the intent. An explicit allowlist remains binding. Order-level `NotifyUrl` is rejected before login. MoMo request errors such as `10` and `42` surface through `GlobalPayException.ProviderErrorCode`. Reconcile codes `40`, `41`, `43` and unknown outcomes against the original order.
+For `Any`, the router checks MoMo's default product limits before ranking merchants. With no Airwallex `CheckoutMethodCodes` configured, the static catalog advertises cards and an unspecified checkout can remain open. With an allowlist, a single matching product is saved automatically. Specify a product code when several match. Apply `NextAction.PaymentMethodCode` in the client checkout. For live products marked `RequiresExplicitProvider`, specify the registration key and product code. The provider checks current availability before creating the intent. An explicit allowlist remains binding. Order-level `NotifyUrl` is rejected before login. MoMo request errors such as `10` and `42` surface through `GlobalPayException.ProviderErrorCode`. Reconcile codes `40`, `41`, `43` and unknown outcomes against the original order.
 
 ## Verify on Windows x64
 

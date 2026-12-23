@@ -298,6 +298,24 @@ public sealed record SavedPayment(
 }
 ```
 
+## 实扣金额与授权确认
+
+Airwallex 建单、查单和验签后的支付通知用 `Amount` 表示订单金额，用 `CapturedAmount` 表示实扣金额。例如订单 100 欧元、实扣 80 欧元时，`RawStatusCode` 保留 `SUCCEEDED`，统一状态为 `Pending`。只有成功且足额扣款才返回 `Succeeded`。实扣为零、缺失或与订单金额不符时，保留预留并沿原绑定核对，暂停履约。不能仅因状态待核对而再次扣款。
+
+MoMo 的 `captureWallet` 和 `payWithCC` 支持 `AutoCapture = false`。沿原绑定带预期金额查单。若返回 `Authorized`（`9000`），先保存本次决策（`Capture` 扣款或 `Cancel` 取消）和独立请求号，再传入服务端查得的授权结果。超时或结果不明时先核对原单。只有扣款成功才能确认成交。
+
+```csharp
+public static partial class Examples
+{
+    public static Task<PaymentResult> ConfirmHoldAsync(IPaymentGateway gateway, PaymentBinding saved,
+        PaymentResult authorized, MomoConfirmationAction action, string reservedId, CancellationToken ct) =>
+        gateway.ConfirmMomoPaymentAsync(saved, new MomoConfirmationRequest
+        {
+            Authorization = authorized, Action = action, RequestId = reservedId
+        }, ct);
+}
+```
+
 ## 退款与跨日查询
 
 **兼容边界**　MoMo、ZaloPay 查单依赖渠道订单号。单独设置顶层 `ProviderTransactionId` 不校验响应流水。已有确认流水时传 `Payment.ProviderTransactionId` 和 `ExpectedAmount`。旧退款入口在 `Payment` 缺失时会把数字旧值当成成交流水，请先核实来源。新接入始终传原单的 `PaymentIdentifiers`，禁止把请求号或客户端令牌用作退款流水。
@@ -333,15 +351,35 @@ public static partial class Examples
 }
 ```
 
+三个渠道均可传入原付款标识和预留的**退款金额**。渠道返回金额时 SDK 会核对。Airwallex 需要退款响应中的 `ProviderRefundId`，超时未取得该编号时应通过验签后的退款通知或商户后台核对。MoMo 按商户退款号查找 `refundTrans` 中对应的明细，查询成功却没有匹配项时仍为 `Pending`。
+
+```csharp
+public static partial class Examples
+{
+    public static Task<RefundQueryResult> ReconcileRefundAsync(IPaymentGateway gateway,
+        RefundIdentifiers refund, Money reserved, CancellationToken ct)
+    {
+        var binding = refund.Binding ?? throw new InvalidOperationException("Restore the original binding.");
+        var paid = refund.Payment ?? throw new InvalidOperationException("Restore the original payment.");
+        return gateway.QueryRefundAsync(binding, new QueryRefundRequest
+        {
+            Binding = binding, Payment = paid, ExpectedAmount = reserved,
+            MerchantRefundId = refund.MerchantRefundId, ProviderRefundRequestId = refund.ProviderRefundRequestId,
+            ProviderRefundId = refund.ProviderRefundId
+        }, ct);
+    }
+}
+```
+
 ZaloPay 受理后保持 `Pending`，跨越越南当地零点仍使用原 `m_refund_id` 查询。未确认的结果保留额度，渠道没有确认金额时 `ConfirmedAmount` 为 `null`。参见 [SQLite 宿主的预留、重启恢复、去重和历史分区迁移](samples/Host/ZaloPayHost.cs)。
 
-SQLite 示例会保留成功、失败或过期状态，迟到的待处理结果无法重新打开付款入口。经验证的成功可以确认原交易。同一订单有两次成功时，第二笔记录在 `duplicate_payments` 供宿主核对，履约发件箱仅保留一条记录。
+SQLite 示例会保留成功、失败或过期状态，迟到的待处理结果无法重新打开付款入口。经验证的成功可以确认原交易。同一订单有两次成功时，第二笔记录在 `duplicate_payments` 供宿主核对，履约发件箱仅保留一条记录。同一分区的两次尝试共用一个成交流水时，第二次会写入 `settlement_conflicts` 供复核，不会触发履约。升级示例数据库前先排查历史冲突。
 
 ## 回调
 
 调用方保留自己的 HTTP 入口，确定回调对应的商户并负责可靠接收。多商户接入可参考 [Webhook 架构与调用示例](docs/webhook-architecture.md)和[渠道差异与兼容性评审](docs/webhook-compatibility-review.md)。
 
-用服务端保存的端点映射确定唯一绑定，传入原始请求字节和请求头。Airwallex 外部商户启用回调时需要订阅密钥、绑定账户和正的时间容差。MoMo 和 ZaloPay 外部商户建单前需在配置中固定 HTTPS 通知地址。
+用服务端保存的端点映射确定唯一绑定，传入原始请求字节和请求头。Airwallex 固定商户和外部商户启用验签时都需要订阅密钥、预期账户（`WebhookAccountId` 或 `OnBehalfOfAccountId`）和正的 `WebhookTimestampTolerance`。提供密钥会默认启用验签，除非显式指定 `EnableWebhooks = false`。MoMo 和 ZaloPay 外部商户建单前需在配置中固定 HTTPS 通知地址。
 
 ```csharp
 public static partial class Examples
@@ -435,7 +473,7 @@ public static partial class Examples
 
 用 `IsComplete` 和 `BindingFailures` 判断结果是否完整。`GetAllAvailablePaymentMethodsAsync` 遇到首个渠道错误就抛出异常。按选中的注册把 `Category` 和 `MethodCode` 分别传给 `PreferredMethod` 和 `PaymentMethodCode`。Airwallex 收银台还需使用 `NextAction.PaymentMethodCode` 和客户端密钥。避免记录密钥或原始回调。
 
-Airwallex 未配置 `CheckoutMethodCodes` 时，自动路由默认仅使用卡。实时返回的 `RequiresExplicitProvider` 产品需指定注册键和产品代码，提交前会再查有效性。显式白名单仍生效。建单传 `NotifyUrl` 将在登录前被拒绝。MoMo 请求错误（如 `10`、`42`）通过 `GlobalPayException.ProviderErrorCode` 返回，`40`、`41`、`43` 及未知结果需保留原单核对。
+`Any` 自动路由会在排序前检查 MoMo 默认产品的金额限制。Airwallex 未配置 `CheckoutMethodCodes` 时，静态目录仅列出卡，未指定产品的收银台可保留开放选择。配置白名单后，唯一匹配项会写入预留，多项匹配时请明确指定产品代码。客户端按 `NextAction.PaymentMethodCode` 限制收银台选项。实时返回的 `RequiresExplicitProvider` 产品需指定注册键和产品代码，提交前会再查有效性。显式白名单仍生效。建单传 `NotifyUrl` 将在登录前被拒绝。MoMo 请求错误（如 `10`、`42`）通过 `GlobalPayException.ProviderErrorCode` 返回，`40`、`41`、`43` 及未知结果需保留原单核对。
 
 ## 在 Windows x64 上验证
 
