@@ -16,6 +16,21 @@ public sealed record MomoConfirmationRequest
     public string? Description { get; init; }
 }
 
+// Only the provider's validated order query issues this snapshot. Rebinding or editing a result invalidates it.
+internal sealed class MomoAuthorization : IPaymentAuthorization
+{
+    public string ProviderAuthorizationId { get; }
+    internal PaymentIdentifiers Payment { get; }
+    internal Money Amount { get; }
+
+    internal MomoAuthorization(PaymentIdentifiers payment, Money amount, string transaction)
+    {
+        Payment = payment;
+        Amount = amount;
+        ProviderAuthorizationId = transaction;
+    }
+}
+
 public static partial class MomoGatewayBuilderExtensions
 {
     // Finishing an existing hold is permitted while draining. Revoked registrations are always blocked.
@@ -31,12 +46,11 @@ public static partial class MomoGatewayBuilderExtensions
         if (binding == null) throw new ArgumentNullException(nameof(binding));
         if (request == null) throw new ArgumentNullException(nameof(request));
         var authorization = request.Authorization;
-        if (authorization?.Identifiers is not { } ids || authorization.Status != PaymentStatus.Authorized ||
-            authorization.RawStatusCode != "9000" || authorization.ProviderKey != binding.ProviderKey ||
-            ids.Binding != binding || ids.ProviderKey != binding.ProviderKey || ids.AccountId != null ||
-            ids.ProviderTransactionId != null || string.IsNullOrWhiteSpace(ids.ProviderOrderId) ||
-            ids.ProviderOrderId != authorization.MerchantOrderId ||
-            !long.TryParse(authorization.ProviderTransactionId, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0)
+        if (authorization?.Authorization is not MomoAuthorization hold || authorization.Identifiers is not { } ids ||
+            authorization.Status != PaymentStatus.Authorized || authorization.RawStatusCode != "9000" ||
+            authorization.ProviderKey != binding.ProviderKey || ids.Binding != binding || ids != hold.Payment ||
+            authorization.Amount != hold.Amount || authorization.MerchantOrderId != ids.ProviderOrderId ||
+            authorization.ProviderTransactionId != hold.ProviderAuthorizationId)
             throw new ArgumentException("A bound MoMo authorization from the original order query is required.");
         if (string.IsNullOrWhiteSpace(request.RequestId) || request.RequestId == ids.ProviderRequestId ||
             request.Action is not (MomoConfirmationAction.Capture or MomoConfirmationAction.Cancel))
@@ -52,10 +66,11 @@ public sealed partial class MomoPaymentProvider
     internal async Task<PaymentResult> ConfirmAsync(MomoConfirmationRequest request, CancellationToken cancellationToken)
     {
         var authorization = request.Authorization;
-        var ids = authorization.Identifiers!;
+        var hold = (MomoAuthorization)authorization.Authorization!;
+        var ids = hold.Payment;
         string order = ids.ProviderOrderId!;
         string action = request.Action == MomoConfirmationAction.Capture ? "capture" : "cancel";
-        long amount = authorization.Amount.ToMinorUnits();
+        long amount = hold.Amount.ToMinorUnits();
         string description = request.Description ?? string.Empty;
         var signed = $"accessKey={_options.AccessKey}&amount={amount.ToString(CultureInfo.InvariantCulture)}" +
             $"&description={description}&orderId={order}&partnerCode={_options.PartnerCode}" +
@@ -76,10 +91,10 @@ public sealed partial class MomoPaymentProvider
         var transaction = response.TransId?.ToString(CultureInfo.InvariantCulture);
         if ((response.ResultCode == 0 && (response.PartnerCode != _options.PartnerCode ||
                 response.OrderId != order || response.RequestId != request.RequestId || response.RequestType != action ||
-                response.Amount != amount || transaction != authorization.ProviderTransactionId)) ||
+                response.Amount != amount || transaction != hold.ProviderAuthorizationId)) ||
             (!string.IsNullOrEmpty(response.RequestType) && response.RequestType != action) ||
             (response.Amount is > 0 && response.Amount != amount) ||
-            (response.TransId is > 0 && transaction != authorization.ProviderTransactionId))
+            (response.TransId is > 0 && transaction != hold.ProviderAuthorizationId))
             throw new PaymentProtocolException("MoMo confirmation does not match the authorization.", ProviderKey);
 
         // A declined or duplicate command cannot establish the final state of the original hold.
@@ -87,7 +102,7 @@ public sealed partial class MomoPaymentProvider
             request.Action == MomoConfirmationAction.Capture ? PaymentStatus.Succeeded : PaymentStatus.Cancelled;
         return new PaymentResult
         {
-            ProviderKey = ProviderKey, MerchantOrderId = order, Amount = authorization.Amount, Status = status,
+            ProviderKey = ProviderKey, MerchantOrderId = order, Amount = hold.Amount, Status = status,
             Identifiers = ids with { ProviderTransactionId = status == PaymentStatus.Succeeded ? transaction : null },
             ProviderTransactionId = status == PaymentStatus.Succeeded ? transaction! : string.Empty,
             RawStatusCode = response.ResultCode.ToString(CultureInfo.InvariantCulture), StatusMessage = response.Message

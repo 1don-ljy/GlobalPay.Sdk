@@ -158,12 +158,13 @@ static async Task Exercise(IPaymentGateway gateway)
         });
         if (key == PaymentProviders.Momo)
         {
-            Check(paid.Status == PaymentStatus.Authorized && paid.Identifiers!.ProviderTransactionId == null, "hold");
+            Check(order.Authorization == null && paid.Authorization?.ProviderAuthorizationId == "77" &&
+                paid.Status == PaymentStatus.Authorized && paid.Identifiers!.ProviderTransactionId == null, "hold");
             paid = await gateway.ConfirmMomoPaymentAsync(binding, new MomoConfirmationRequest
             {
                 Authorization = paid, Action = MomoConfirmationAction.Capture, RequestId = "capture-1"
             });
-            Check(paid.Identifiers!.ProviderTransactionId == "77", "capture");
+            Check(paid.Authorization == null && paid.Identifiers!.ProviderTransactionId == "77", "capture");
         }
         Check(paid.Status == PaymentStatus.Succeeded && paid.Amount == value, "payment");
         if (key == PaymentProviders.Airwallex) Check(paid.CapturedAmount == value, "captured amount");

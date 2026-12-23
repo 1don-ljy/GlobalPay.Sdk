@@ -173,7 +173,8 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
         if (request.ProviderTransactionId is { } legacy && request.Payment?.ProviderTransactionId is { } confirmed && legacy != confirmed)
             throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
 
-        string orderId = request.ResolveOrderId(ProviderKey) ??
+        string? originalOrder = request.ResolveOrderId(ProviderKey);
+        string orderId = originalOrder ??
             (request.Payment?.PaymentAttemptId == null ? request.MerchantOrderId :
                 throw new ArgumentException("An identified payment attempt requires its original ProviderOrderId.",
                     nameof(request.ProviderOrderId)));
@@ -216,20 +217,32 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
             (response.Amount > 0 && request.ExpectedAmount is { } expected && Money.Vnd(response.Amount) != expected))
             throw new PaymentProtocolException("MoMo query returned an incomplete or mismatched transaction.", ProviderKey);
 
+        var ids = new PaymentIdentifiers
+        {
+            ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId, PaymentAttemptId = request.Payment?.PaymentAttemptId,
+            ProviderOrderId = orderId, ProviderRequestId = request.Payment?.ProviderRequestId,
+            PaymentMethodCode = request.Payment?.PaymentMethodCode,
+            ProviderTransactionId = status == PaymentStatus.Succeeded ? transaction : null
+        };
+        var amount = Money.Vnd(response.Amount);
+        // A status-only query can report a hold, but cannot authorize an operation against an unverified reservation.
+        MomoAuthorization? authorization = null;
+        if (status == PaymentStatus.Authorized && transaction != null && originalOrder != null &&
+            request.ExpectedAmount == amount &&
+            request.Payment is { Binding: { } binding, ProviderTransactionId: null, AccountId: null } &&
+            binding.ChannelKey == PaymentProviders.Momo && binding.ProviderKey == ProviderKey && binding.AccountId == null &&
+            binding.MerchantId == _options.PartnerCode && binding.Address.UseSandbox == _options.UseSandbox)
+            authorization = new MomoAuthorization(ids with { Binding = binding }, amount, transaction);
+
         return new PaymentResult
         {
             ProviderKey = ProviderKey,
             MerchantOrderId = orderId,
             ProviderTransactionId = response.TransId.ToString(CultureInfo.InvariantCulture),
-            Identifiers = new PaymentIdentifiers
-            {
-                ProviderKey = ProviderKey, MerchantOrderId = request.MerchantOrderId, PaymentAttemptId = request.Payment?.PaymentAttemptId,
-                ProviderOrderId = orderId, ProviderRequestId = request.Payment?.ProviderRequestId,
-                PaymentMethodCode = request.Payment?.PaymentMethodCode,
-                ProviderTransactionId = status == PaymentStatus.Succeeded ? transaction : null
-            },
+            Identifiers = ids,
+            Authorization = authorization,
             Status = status,
-            Amount = Money.Vnd(response.Amount),
+            Amount = amount,
             RawStatusCode = response.ResultCode.ToString(CultureInfo.InvariantCulture),
             StatusMessage = response.Message
         };
