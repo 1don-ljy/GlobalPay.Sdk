@@ -55,6 +55,9 @@ internal sealed class AirwallexPaymentIntentResponse : GlobalPay.Http.IPaymentRe
 {
     string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => Status;
 
+    [JsonPropertyName("connected_account_id")]
+    public string? ConnectedAccountId { get; set; }
+
     [JsonPropertyName("id")]
     public string Id { get; set; } = string.Empty;
 
@@ -107,6 +110,9 @@ internal sealed class AirwallexCreateRefundRequest
 internal sealed class AirwallexRefundResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
     string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => Status;
+
+    [JsonPropertyName("connected_account_id")]
+    public string? ConnectedAccountId { get; set; }
 
     [JsonPropertyName("metadata")]
     public Dictionary<string, string>? Metadata { get; set; }

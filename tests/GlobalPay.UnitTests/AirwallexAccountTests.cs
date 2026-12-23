@@ -21,7 +21,7 @@ public sealed class AirwallexAccountTests
             if (path.EndsWith("/refunds/create", StringComparison.Ordinal))
                 return RecordedHttpMessageHandler.JsonResponse("""{"id":"rf","payment_intent_id":"pi","amount":1,"currency":"USD","status":"ACCEPTED"}""");
             return RecordedHttpMessageHandler.JsonResponse(
-                """{"id":"pi","merchant_order_id":"order","amount":50,"captured_amount":50,"currency":"USD","status":"SUCCEEDED","request_id":"stable"}""");
+                """{"id":"pi","connected_account_id":"acct","merchant_order_id":"order","amount":50,"captured_amount":50,"currency":"USD","status":"SUCCEEDED","request_id":"stable"}""");
         });
         using var client = new HttpClient(handler);
         var options = new AirwallexOptions { ClientId = "id", ApiKey = "original", OnBehalfOfAccountId = configured ? "acct" : null };
@@ -57,6 +57,23 @@ public sealed class AirwallexAccountTests
         Assert.Contains("\"amount\":50", handler.Requests[1].Body);
         Assert.Contains("\"currency\":\"USD\"", handler.Requests[1].Body);
         Assert.Contains("\"payment_intent_id\":\"pi\"", handler.Requests[^1].Body);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("acct")]
+    public async Task CreateAndQueryRejectUnrequestedConnectedAccounts(string? account)
+    {
+        var handler = new RecordedHttpMessageHandler((req, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            req.RequestUri!.AbsolutePath.EndsWith("/login", StringComparison.Ordinal) ? """{"token":"abc"}""" :
+                """{"id":"pi","merchant_order_id":"o","amount":50,"currency":"USD","captured_amount":50,"status":"SUCCEEDED","connected_account_id":"other"}"""));
+        using var client = new HttpClient(handler);
+        var provider = new AirwallexPaymentProvider(new DefaultPaymentHttpTransport(client),
+            new AirwallexOptions { ClientId = "c", ApiKey = "k", OnBehalfOfAccountId = account });
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.CreatePaymentAsync(
+            new CreatePaymentRequest { MerchantOrderId = "o", Amount = Money.Usd(50) }));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.QueryPaymentAsync(
+            new QueryPaymentRequest { MerchantOrderId = "o", ProviderTransactionId = "pi" }));
     }
 
     [Fact]

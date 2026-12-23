@@ -147,6 +147,31 @@ public sealed class DynamicAirwallexTests
     }
 
     [Fact]
+    public async Task SharedPlatformSignatureCannotMoveARefundBetweenDynamicMerchants()
+    {
+        var store = new TestMerchantStore();
+        var original = Binding("hk");
+        var other = Binding("sg");
+        foreach (var binding in new[] { original, other })
+        {
+            var options = Options(binding, 1);
+            options.WebhookAccountId = "platform";
+            store.Set(new PaymentRegistration(binding, 1, MerchantState.Draining, AirwallexPaymentProvider.Describe(options)),
+                () => new AirwallexConfiguration(binding, 1, options));
+        }
+        var gateway = new PaymentGatewayBuilder().AddAirwallex().UseConfigurationStore(store).Build();
+        var raw = AirwallexWebhookTests.Sign("""
+            {"id":"event","name":"refund.settled","accountId":"platform","data":{"object":{
+              "connected_account_id":"acct-hk","id":"rf","payment_intent_id":"pi","status":"SETTLED","amount":1,"currency":"USD"}}}
+            """, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), "secret-1");
+
+        var refund = Assert.IsType<RefundNotification>(await gateway.VerifyNotificationAsync(original, raw));
+        Assert.Equal("platform", refund.AccountId);
+        Assert.Equal(original.ProviderKey, refund.ProviderKey);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.VerifyNotificationAsync(other, raw));
+    }
+
+    [Fact]
     public async Task ANewerDirectoryVersionInvalidatesAnOtherwiseFreshInstance()
     {
         var store = new TestMerchantStore();

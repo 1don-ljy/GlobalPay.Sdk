@@ -254,10 +254,16 @@ static async Task Exercise(IPaymentGateway gateway)
     Check(partial.PaymentStatus == PaymentStatus.Pending && partial.Amount == Money.Usd(50) &&
         partial.CapturedAmount == Money.Usd(40), "partial capture");
     const string settled = """
-        {"id":"rf","name":"refund.settled","accountId":"acct","data":{"object":{"id":"r","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}}}
+        {"id":"rf","name":"refund.settled","accountId":"acct","data":{"object":{"id":"r","connected_account_id":"acct","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}}}
         """;
     var notification = await gateway.VerifyNotificationAsync(aw, Signed(settled));
     Check(notification is RefundNotification { RefundStatus: RefundStatus.Succeeded }, "Airwallex refund");
+    try
+    {
+        await gateway.VerifyNotificationAsync(aw, Signed(settled.Replace("\"connected_account_id\":\"acct\"", "\"connected_account_id\":\"other\"")));
+        throw new InvalidOperationException("Airwallex refund accepted a different connected account.");
+    }
+    catch (PaymentProtocolException) { }
     Check(await gateway.VerifyNotificationAsync(aw, Signed("""{"id":"u","name":"account.updated","account_id":"acct"}"""))
         is UnsupportedNotification, "unsupported webhook");
     Check(m.RecommendedAckStatusCode == 204 && m.RecommendedAckBody == "" &&

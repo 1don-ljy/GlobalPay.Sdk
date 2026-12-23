@@ -235,10 +235,31 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         };
     }
 
+    private void ValidateConnectedAccount(string? reported, string? expected)
+    {
+        if (reported != null && reported != expected)
+            throw new PaymentProtocolException("Unexpected Airwallex connected account.", ProviderKey);
+    }
+
+    private void ValidateRefundAccount(AirwallexRefundResponse item, string? account, string? eventAccount = null)
+    {
+        ValidateConnectedAccount(item.ConnectedAccountId, account);
+        // Retain the existing account_id check even when connected_account_id matches.
+        if (item.AccountId is { } owner && (string.IsNullOrWhiteSpace(owner) ||
+            ((account ?? eventAccount) is { } expected && owner != expected)))
+            throw new PaymentProtocolException("Unexpected Airwallex refund account.", ProviderKey);
+
+        // Unlike an API call scoped by x-on-behalf-of, a platform event may cover several merchants.
+        if (eventAccount != null && account != null && eventAccount != account &&
+            item.ConnectedAccountId == null && item.AccountId == null)
+            throw new PaymentProtocolException("Missing Airwallex refund account. Query the original refund.", ProviderKey);
+    }
+
     private (Money Amount, string? MerchantOrderId) ValidateRefundResponse(AirwallexRefundResponse item,
         string requestId, string merchantRefundId, string? merchantOrderId, string? intent, string? account,
         Money? expectedAmount, string? refundId = null)
     {
+        ValidateRefundAccount(item, account);
         string? refund = null, order = null;
         bool hasRefund = item.Metadata?.TryGetValue("merchant_refund_id", out refund) == true;
         bool hasOrder = item.Metadata?.TryGetValue("merchant_order_id", out order) == true;
@@ -250,7 +271,6 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             (item.RequestId != null && item.RequestId != requestId) ||
             (hasRefund && refund != merchantRefundId) ||
             (hasOrder && (string.IsNullOrWhiteSpace(order) || (merchantOrderId != null && order != merchantOrderId))) ||
-            (account != null && item.AccountId != null && item.AccountId != account) ||
             (expectedAmount != null && amount != expectedAmount))
             throw new PaymentProtocolException("Airwallex refund does not match the reservation.", ProviderKey);
         return (amount, order);
@@ -636,7 +656,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     private PaymentResult MapToPaymentResult(AirwallexPaymentIntentResponse response, string order,
         Money? expected, PaymentIdentifiers identifiers)
     {
-        var (amount, captured, status, closed) = ReadIntent(response, expected?.Currency);
+        var (amount, captured, status, closed) = ReadIntent(response, identifiers.AccountId, expected?.Currency);
         if (string.IsNullOrWhiteSpace(response.Id) || response.MerchantOrderId != order || string.IsNullOrWhiteSpace(response.Status) ||
             (expected.HasValue && amount != expected.Value))
             throw new PaymentProtocolException("Airwallex payment does not match the order.", ProviderKey);
@@ -681,8 +701,9 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     }
 
     private (Money Amount, Money? Captured, PaymentStatus Status, bool Closed) ReadIntent(
-        AirwallexPaymentIntentResponse intent, Currency? originalCurrency = null)
+        AirwallexPaymentIntentResponse intent, string? account, Currency? originalCurrency = null)
     {
+        ValidateConnectedAccount(intent.ConnectedAccountId, account);
         var amount = ParseMoney(intent.Amount, intent.Currency, originalCurrency);
         Money? captured = intent.CapturedAmount is { } value
             ? ParseMoney(value, intent.Currency, amount.Currency, allowZero: true) : null;

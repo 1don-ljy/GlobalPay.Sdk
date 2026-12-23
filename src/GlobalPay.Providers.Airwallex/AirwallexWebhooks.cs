@@ -72,6 +72,7 @@ public sealed partial class AirwallexPaymentProvider
             if (item == null || string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.PaymentIntentId) ||
                 string.IsNullOrWhiteSpace(item.Status) || name != "refund." + item.Status.ToLowerInvariant())
                 throw new PaymentProtocolException("Incomplete or inconsistent Airwallex refund event.", ProviderKey);
+            ValidateRefundAccount(item, _options.OnBehalfOfAccountId, account);
             string? merchantRefund = null;
             item.Metadata?.TryGetValue("merchant_refund_id", out merchantRefund);
             return new RefundNotification(ProviderKey, envelope.Id, name, account, item.PaymentIntentId!, item.Id,
@@ -86,7 +87,7 @@ public sealed partial class AirwallexPaymentProvider
             string.IsNullOrWhiteSpace(intent.Status) || name != "payment_intent." + intent.Status.ToLowerInvariant())
             throw new PaymentProtocolException("Incomplete or inconsistent Airwallex payment event.", ProviderKey);
 
-        var (amount, captured, status, _) = ReadIntent(intent);
+        var (amount, captured, status, _) = ReadIntent(intent, _options.OnBehalfOfAccountId);
         return new PaymentNotification(new WebhookEvent
         {
             ProviderKey = ProviderKey, EventId = envelope.Id, EventType = name, SubscriptionAccountId = account,

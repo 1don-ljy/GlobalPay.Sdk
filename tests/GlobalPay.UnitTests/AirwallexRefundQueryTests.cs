@@ -79,6 +79,9 @@ public sealed class AirwallexRefundQueryTests
     [InlineData("\"USD\"", "\"EUR\"")]
     [InlineData("5", "6")]
     [InlineData("\"rf\"", "\"rf\",\"account_id\":\"other\"")]
+    [InlineData("\"rf\"", "\"rf\",\"connected_account_id\":\"other\"")]
+    [InlineData("\"rf\"", "\"rf\",\"connected_account_id\":\"\"")]
+    [InlineData("\"rf\"", "\"rf\",\"connected_account_id\":\"account\",\"account_id\":\"other\"")]
     public async Task CreateAndQueryRejectTheSameContradictoryEvidence(string field, string replacement)
     {
         var handler = Respond(Response.Replace(field, replacement));
@@ -96,7 +99,7 @@ public sealed class AirwallexRefundQueryTests
     [InlineData(false, false)]
     public async Task OptionalMetadataIsNotRequiredWhenTheRefundIsOtherwiseIdentified(bool hasMetadata, bool hasRequestId)
     {
-        var json = """{"id":"rf","account_id":"account","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":5""";
+        var json = """{"id":"rf","connected_account_id":"account","account_id":"account","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":5""";
         if (hasRequestId) json += ",\"request_id\":\"rr\"";
         if (hasMetadata) json += ""","metadata":{"merchant_order_id":"order","merchant_refund_id":"refund"}""";
         var handler = Respond(json + "}");

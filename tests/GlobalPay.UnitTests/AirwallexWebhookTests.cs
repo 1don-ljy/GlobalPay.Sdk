@@ -117,6 +117,98 @@ public sealed class AirwallexWebhookTests
         Assert.Equal("connected", platform.Payment.Identifiers!.AccountId);
     }
 
+    private static string WithAccounts(string body, string fields) =>
+        body.Replace("\"object\":{", "\"object\":{" + fields + ",");
+
+    [Theory]
+    [InlineData("\"connected_account_id\":\"other\"")]
+    [InlineData("\"connected_account_id\":\"merchant\"")]
+    [InlineData("\"connected_account_id\":\"\"")]
+    [InlineData("\"account_id\":\"other\"")]
+    [InlineData("\"account_id\":\"connected\",\"connected_account_id\":\"other\"")]
+    [InlineData("\"connected_account_id\":\"connected\",\"account_id\":\"other\"")]
+    public async Task SignedRefundCannotSwitchTheBoundConnectedAccount(string fields)
+    {
+        var options = Options();
+        options.OnBehalfOfAccountId = "connected";
+        var gateway = new PaymentGatewayBuilder().AddAirwallex(options).Build();
+        var binding = await gateway.BindingAsync(PaymentProviders.Airwallex);
+        var body = WithAccounts(Refund, fields);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.VerifyNotificationAsync(binding, Sign(body)));
+        await Assert.ThrowsAsync<WebhookSignatureException>(() => gateway.VerifyNotificationAsync(binding, Sign(body, key: "bad")));
+    }
+
+    [Theory]
+    [InlineData("\"connected_account_id\":\"connected\"")]
+    [InlineData("\"account_id\":\"connected\"")]
+    [InlineData("\"account_id\":\"connected\",\"connected_account_id\":\"connected\"")]
+    public async Task RefundKeepsEventAndConnectedAccountsSeparate(string fields)
+    {
+        var options = Options();
+        options.OnBehalfOfAccountId = "connected";
+        var provider = Provider(options);
+        var body = WithAccounts(Refund, fields);
+        var refund = Assert.IsType<RefundNotification>(await provider.VerifyNotificationAsync(Sign(body)));
+        Assert.Equal("merchant", refund.AccountId);
+        Assert.Equal(RefundStatus.Succeeded, refund.RefundStatus);
+        await Assert.ThrowsAsync<WebhookSignatureException>(() =>
+            provider.VerifyNotificationAsync(Sign(body.Replace("\"merchant\"", "\"connected\""))));
+        await Assert.ThrowsAsync<WebhookSignatureException>(() =>
+            provider.VerifyNotificationAsync(Sign(body.Replace("\"merchant\"", "\"merchant\",\"accountId\":\"other\""))));
+    }
+
+    [Theory]
+    [InlineData("refund.settled", "SETTLED")]
+    [InlineData("refund.failed", "FAILED")]
+    [InlineData("refund.received", "RECEIVED")]
+    public async Task PlatformEventAloneCannotIdentifyTheSeparateRefundAccount(string name, string status)
+    {
+        var options = Options();
+        options.OnBehalfOfAccountId = "connected";
+        var provider = Provider(options);
+        var body = Refund.Replace("refund.settled", name).Replace("SETTLED", status);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.VerifyNotificationAsync(Sign(body)));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.VerifyNotificationAsync(
+            Sign(WithAccounts(body, "\"connected_account_id\":null,\"account_id\":null"))));
+    }
+
+    [Fact]
+    public async Task RefundCanOmitOptionalFieldsWhenTheEventIdentifiesTheAccount()
+    {
+        var options = Options();
+        options.WebhookAccountId = null;
+        options.OnBehalfOfAccountId = "merchant";
+        var refund = Assert.IsType<RefundNotification>(await Provider(options).VerifyNotificationAsync(Sign(Refund)));
+        Assert.Equal("merchant", refund.AccountId);
+        Assert.Equal(RefundStatus.Succeeded, refund.RefundStatus);
+    }
+
+    [Fact]
+    public async Task DirectMerchantRejectsUnboundDelegationAndConflictingRefundOwner()
+    {
+        var provider = Provider();
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.VerifyNotificationAsync(
+            Sign(WithAccounts(Refund, "\"account_id\":\"other\""))));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.VerifyNotificationAsync(
+            Sign(WithAccounts(Refund, "\"connected_account_id\":\"other\""))));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => provider.VerifyNotificationAsync(
+            Sign(WithAccounts(Payment, "\"connected_account_id\":\"other\""))));
+    }
+
+    [Fact]
+    public async Task PaymentIntentChecksAnyConnectedAccountBeforeStampingIdentifiers()
+    {
+        var options = Options();
+        options.OnBehalfOfAccountId = "connected";
+        var provider = Provider(options);
+        var body = WithAccounts(Payment, "\"connected_account_id\":\"connected\",\"captured_amount\":12.50");
+        var verified = await provider.VerifyAndParseWebhookAsync(Sign(body));
+        Assert.Equal("connected", verified.Identifiers!.AccountId);
+        Assert.Equal(PaymentStatus.Succeeded, verified.PaymentStatus);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() =>
+            provider.VerifyAndParseWebhookAsync(Sign(body.Replace("\"connected\"", "\"other\""))));
+    }
+
     [Fact]
     public async Task ValidRefundAndUnknownEventsNeverBecomePaymentEvents()
     {
