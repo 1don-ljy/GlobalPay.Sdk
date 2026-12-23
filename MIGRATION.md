@@ -38,6 +38,12 @@ HAVING COUNT(*) > 1;
 
 存在历史重复归属时，示例会停止初始化，保留记录供核对。先确认实际收款与履约归属，再迁移。唯一索引生效后，同一分区的第二次认领将记入 `settlement_conflicts`，不会产生新的履约任务。另一个方向的重复支付，即同一业务订单收到两笔独立付款，仍记入 `duplicate_payments`。
 
+### 外部商户配置与测试依赖
+
+使用 SQLite 配置示例的节点应先运行 `Initialize` 创建通知游标表。节点 ID 在重启时保持稳定，同时运行的网关各用独立 ID。状态读取始终走主库，按[部署与失效验收](docs/dynamic-multi-merchant.md#部署与失效验收)核验通知、缓存过期与副本滞后。SDK 不提供跨进程消息总线。
+
+测试工程使用 `Microsoft.Data.Sqlite` 10.0.16 和 `SQLitePCLRaw.bundle_e_sqlite3` 3.0.5，并直接检查运行中的 SQLite 版本。复制宿主示例时请独立检查自己的依赖和实际加载版本，参考 [GHSA-2m69-gcr7-jv3q](https://github.com/advisories/GHSA-2m69-gcr7-jv3q)。五个 SDK 包均不引入 SQLite。
+
 ### 复核中断的退款查询
 
 示例初始化时自动新增 `refund_checks` 表。请同步升级访问同一数据库的所有退款进程，旧代码不会检查这张表。旧版本若曾在退款失败后收到协议异常，请先按原 `m_refund_id` 核对渠道记录，升级无法还原过去未保存的冲突。
@@ -89,7 +95,7 @@ v1 是 32 字节摘要。v2 和 v3 是版本字节加完整 SHA-256 摘要。旧
 
 ## 从 1.x 升级到 2.0.0
 
-**需要修改源代码并重新编译所有网关调用方。** 把 Core、DI 和实际使用的渠道包一起升级到相同的 2.x 版本。目标框架仍为 `net462`、`netstandard2.0` 和 `net8.0`。可通过 [中文 README](README.zh-CN.md) 或 [English README](README.md) 获取可编译示例，完整 API 对照见[架构影响评审](docs/payment-gateway-v2-impact.md)。
+**需要修改源代码并重新编译所有网关调用方。** 把 Core、DI 和实际使用的渠道包一起升级到相同的 2.x 版本。目标框架仍为 `net462`、`netstandard2.0` 和 `net8.0`。.NET 6 通过 `netstandard2.0` 使用现有包，.NET 10 使用 `net8.0`。在 Windows x64 上可运行 `./eng/Verify-PackageRuntimes.ps1 -PackageSource artifacts/sdk` 检查程序集选择并执行模拟交易。.NET 6 兼容性测试项目单独关闭旧框架提示，库和宿主不修改该设置。可通过 [中文 README](README.zh-CN.md) 或 [English README](README.md) 获取可编译示例，完整 API 对照见[架构影响评审](docs/payment-gateway-v2-impact.md)。
 
 | 1.x 场景 | 2.0 操作 |
 | --- | --- |

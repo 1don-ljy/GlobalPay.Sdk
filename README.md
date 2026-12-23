@@ -4,7 +4,9 @@
 
 Inject **`IPaymentGateway`** to use Airwallex, MoMo and ZaloPay. Register merchants at startup, load configuration from a database on demand or combine both sources. The same gateway handles checkout, queries, refunds and notifications.
 
-**Upgrading from 1.x requires source changes and recompilation.** See the [migration guide](MIGRATION.md), [architecture](docs/dynamic-multi-merchant.md) and [compatibility review](docs/payment-gateway-v2-impact.md) in Chinese. Supported targets are .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8.
+**Upgrading from 1.x requires source changes and recompilation.** See the [migration guide](MIGRATION.md), [architecture](docs/dynamic-multi-merchant.md) and [compatibility review](docs/payment-gateway-v2-impact.md) in Chinese. All five packages include assemblies for .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8.
+
+**.NET 6 and .NET 10 applications** can reference the same NuGet packages. The [Windows x64 tests](eng/Verify-PackageRuntimes.ps1) verify that .NET 6.0.36 uses `netstandard2.0` and .NET 10 uses `net8.0`, including Native AOT on .NET 10. Microsoft [ended support for .NET 6](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core) on November 12, 2024. Choose a supported runtime for new deployments.
 
 | NuGet package | Purpose |
 | --- | --- |
@@ -183,7 +185,7 @@ Resolve the gateway and run `await gateway.ValidateConfigurationAsync(ct)` at st
 | `LoadAsync` | Match the full binding and expected revision. Return `null` when the revision changed. Resolve secret references here and create the typed configuration snapshot. |
 | Optional `IPaymentRegistrationDirectory.GetPageAsync` | Supply authorized pages with a consistent snapshot ID for routing, listing and aggregation. Explicit keys work without a directory. |
 
-See the [SQLite Airwallex store](samples/Host/SqliteAirwallexStore.cs) and [two-node test](tests/GlobalPay.UnitTests/SqliteMerchantStoreTests.cs). The sample stores versioned secret references and disables webhooks. By default, each external operation checks the current revision and reuses the provider and token for the same revision. Increment the revision on changes and call `IMerchantCacheInvalidator.Invalidate(address, revision)` on every node after commit. A positive `MetadataLifetime` permits temporary staleness. `Draining` stops new payments while keeping existing orders serviceable. `Revoked` blocks use of the credentials.
+See the [SQLite Airwallex store](samples/Host/SqliteAirwallexStore.cs) and [multi-process test](tests/GlobalPay.UnitTests/MerchantProcessTests.cs). The sample stores versioned secret references and disables webhooks. By default, each external operation checks the current revision and reuses the provider and token for the same revision. Increment the revision on changes and call `IMerchantCacheInvalidator.Invalidate(address, revision)` on every node after commit. A positive `MetadataLifetime` permits temporary staleness. `Draining` stops new payments while keeping existing orders serviceable. `Revoked` blocks use of the credentials.
 
 Build each descriptor with the channel's `Describe(options)`. Project the effective products, limits and callback settings from non-secret data. Resolve credentials only inside `LoadAsync`. Migrate handwritten descriptors to `Describe` first. By-key reservation reports `MERCHANT_CONFIG_INVALID` if preparation rules are missing.
 
@@ -202,6 +204,8 @@ With the default `MetadataLifetime = 0`, an explicit key and no retries or concu
 Use `RecoverAsync` with the original binding even if the active route changed. Immediate revocation requires both per-operation checks and authoritative reads. A cold or evicted entry cannot rely on a lagging replica. With a positive lifetime, deliver committed changes to every node. A missed event can leave the previous revision usable until expiry. See the [deployment checks](docs/dynamic-multi-merchant.md#部署与失效验收) in Chinese.
 
 ### Cache and checkout diagnostics
+
+Explicit invalidations retain a separate revision floor for up to `MaxEntries` addresses across provider eviction. Always check the authoritative source after restart or when notification history rolls over. In the SQLite sample, give each gateway a unique stable node ID and call `ApplyPendingChanges` until the cursor stops advancing.
 
 `MaxEntries` defaults to 1,024 distinct tenant, environment and registration key combinations per gateway. At capacity the cache favors older idle entries among up to eight candidates. It scans for another victim if sampling fails. Active reads and loads stay pinned. Idle sweeps still run on access at `IdleLifetime` intervals. Eviction can recreate a provider at the same revision. Size the cache for the working set and available memory.
 
@@ -508,13 +512,16 @@ For `Any`, the router checks MoMo's default product limits before ranking mercha
 
 ## Verify on Windows x64
 
-Use a checkout with full history, the .NET SDK, .NET 8 runtime and Visual Studio C++ desktop tools. Run these commands in PowerShell 7 at the repository root.
+Use a checkout with full history, the .NET 10 SDK, .NET 8 runtime and Visual Studio C++ desktop tools. Run these commands in PowerShell 7 at the repository root. The self-contained .NET 6 test does not need a global .NET 6 installation.
 
 ```powershell
+dotnet restore GlobalPay.sln --force-evaluate -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low -warnaserror
 dotnet build GlobalPay.sln -c Release
 dotnet test tests/GlobalPay.UnitTests/GlobalPay.UnitTests.csproj -c Release
 ./eng/Verify-Readme.ps1
-./eng/Verify-Packages.ps1
+$feed = "artifacts/sdk-$([guid]::NewGuid().ToString('N'))"
+./eng/Verify-Packages.ps1 -OutputDirectory $feed
+./eng/Verify-PackageRuntimes.ps1 -PackageSource $feed
 $smoke = "tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj"
 dotnet run --project $smoke -c Release
 dotnet publish $smoke -c Release -r win-x64 --self-contained true -p:SmokePublishMode=Trimmed -o artifacts/smoke/trim

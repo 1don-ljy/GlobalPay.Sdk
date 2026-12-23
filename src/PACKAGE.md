@@ -24,4 +24,4 @@ Fixed registrations work without a database. For external registrations, enable 
 
 For explicit Airwallex subscription operations, use `AddAirwallexWebhookManagement()` in an authorized host and set `AirwallexOptions.WebhookManagement` to dedicated scoped credentials for that active registration. Checkout and notification verification work independently. Your application owns the HTTP endpoint, authorization, request IDs and signing secret storage.
 
-This package targets .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8.
+This package targets .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8. Windows x64 compatibility tests run .NET 6.0.36 against the .NET Standard 2.0 assemblies and .NET 10 against the .NET 8 assemblies. .NET 6 has reached [end of support](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core).

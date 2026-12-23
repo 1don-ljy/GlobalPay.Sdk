@@ -4,7 +4,9 @@
 
 接入 Airwallex、MoMo 和 ZaloPay 时，业务服务只注入 **`IPaymentGateway`**。可以在启动时注册多个固定商户，也可以让网关按订单读取数据库配置，二者共用同一套下单、查单、退款和通知接口。
 
-**从 1.x 升级需要修改调用代码并重新编译。** 先读[迁移指南](MIGRATION.md)，再看[架构设计](docs/dynamic-multi-merchant.md)和[兼容性评审](docs/payment-gateway-v2-impact.md)。SDK 支持 .NET Framework 4.6.2、.NET Standard 2.0 和 .NET 8。
+**从 1.x 升级需要修改调用代码并重新编译。** 先读[迁移指南](MIGRATION.md)，再看[架构设计](docs/dynamic-multi-merchant.md)和[兼容性评审](docs/payment-gateway-v2-impact.md)。五个包均提供 .NET Framework 4.6.2、.NET Standard 2.0 和 .NET 8 三组程序集。
+
+**.NET 6 和 .NET 10 宿主**可直接引用相同版本的 NuGet 包。Windows x64 的[包消费测试](eng/Verify-PackageRuntimes.ps1)验证 .NET 6.0.36 选择 `netstandard2.0`，.NET 10 选择 `net8.0` 并通过 Native AOT。微软已于 2024 年 11 月 12 日[结束 .NET 6 支持](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core)，建议新部署选用仍受支持的运行时。
 
 | NuGet 包 | 用途 |
 | --- | --- |
@@ -183,7 +185,7 @@ public static partial class Examples
 | `LoadAsync` | 以完整绑定和预期版本为条件读取配置，版本已变返回 `null`。仅在这里解析密钥引用并构造对应渠道的不可变配置 |
 | 可选的 `IPaymentRegistrationDirectory.GetPageAsync` | 路由、枚举和聚合需要同一快照的授权分页。只按键选择商户可以省略目录 |
 
-参考 [Airwallex SQLite 实现](samples/Host/SqliteAirwallexStore.cs)和[双节点测试](tests/GlobalPay.UnitTests/SqliteMerchantStoreTests.cs)。样例只存版本化密钥引用，默认关闭回调。外部来源默认每次操作核验元数据，同版本复用实例和令牌。变更后递增版本，提交后在各节点调用 `IMerchantCacheInvalidator.Invalidate(address, revision)`。设置正数 `MetadataLifetime` 会允许短暂使用旧配置。`Draining` 拒绝新支付，仍可核对原单。`Revoked` 拒绝使用这份配置。
+参考 [Airwallex SQLite 实现](samples/Host/SqliteAirwallexStore.cs)和[多进程验证](tests/GlobalPay.UnitTests/MerchantProcessTests.cs)。样例只存版本化密钥引用，默认关闭回调。外部来源默认每次操作核验元数据，同版本复用实例和令牌。变更后递增版本，提交后在各节点调用 `IMerchantCacheInvalidator.Invalidate(address, revision)`。设置正数 `MetadataLifetime` 会允许短暂使用旧配置。`Draining` 拒绝新支付，仍可核对原单。`Revoked` 拒绝使用这份配置。
 
 用渠道的 `Describe(options)` 生成描述符。元数据包含生效的产品、限额和回调配置摘要，保留生成描述符所需的非密钥配置，密钥只在 `LoadAsync` 中解析。旧 Store 手写描述符时，请先迁移到 `Describe`。按键预留缺少准备规则时会返回 `MERCHANT_CONFIG_INVALID`。
 
@@ -199,7 +201,7 @@ public static partial class Examples
 
 `MaxConcurrentMetadataReads` 限制点查和目录分页，`MaxConcurrentLoads` 单独限制完整读取，每个网关默认各 16。`LoadTimeout` 包含排队时间。可通过 `OnStoreReadCompleted` 统计读取类型、是否开始、等待时间、总耗时和错误码。
 
-数据库商户也用 `RecoverAsync` 恢复原绑定，避免按当前配置重新路由。立即撤销需同时满足逐次校验和权威读取。冷启动、淘汰后不能依赖可能落后的副本。限时缓存的每个节点都应在配置事务提交后消费失效事件，漏收时可能用旧值直至到期。参见[部署验收](docs/dynamic-multi-merchant.md#部署与失效验收)。
+数据库商户也用 `RecoverAsync` 恢复原绑定，避免按当前配置重新路由。立即撤销需同时满足逐次校验和权威读取。显式失效通知会单独保留至多 `MaxEntries` 个地址的版本下限。淘汰商户实例不会清除此记录，历史容量用尽或进程重启后仍须从权威库校验。每个节点用独立稳定的标识调用 `ApplyPendingChanges` 并持续消费到游标不再变化。限时缓存的每个节点都应在配置事务提交后消费失效事件，漏收时可能用旧值直至到期。参见[部署验收](docs/dynamic-multi-merchant.md#部署与失效验收)。
 
 ### 缓存与聚合诊断
 
@@ -508,13 +510,16 @@ public static partial class Examples
 
 ## 在 Windows x64 上验证
 
-使用带完整历史的 Git 仓库，安装 .NET SDK、.NET 8 运行时和 Visual Studio C++ 桌面开发工具。在根目录用 PowerShell 7 执行以下命令。
+使用带完整历史的 Git 仓库，安装 .NET 10 SDK、.NET 8 运行时和 Visual Studio C++ 桌面开发工具。在根目录用 PowerShell 7 执行以下命令。.NET 6 兼容性验证采用自包含发布，无需全局安装旧运行时。
 
 ```powershell
+dotnet restore GlobalPay.sln --force-evaluate -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low -warnaserror
 dotnet build GlobalPay.sln -c Release
 dotnet test tests/GlobalPay.UnitTests/GlobalPay.UnitTests.csproj -c Release
 ./eng/Verify-Readme.ps1
-./eng/Verify-Packages.ps1
+$feed = "artifacts/sdk-$([guid]::NewGuid().ToString('N'))"
+./eng/Verify-Packages.ps1 -OutputDirectory $feed
+./eng/Verify-PackageRuntimes.ps1 -PackageSource $feed
 $smoke = "tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj"
 dotnet run --project $smoke -c Release
 dotnet publish $smoke -c Release -r win-x64 --self-contained true -p:SmokePublishMode=Trimmed -o artifacts/smoke/trim
