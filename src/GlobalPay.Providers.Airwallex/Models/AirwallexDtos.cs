@@ -120,6 +120,9 @@ internal sealed class AirwallexRefundResponse : GlobalPay.Http.IPaymentResponseD
     [JsonPropertyName("payment_intent_id")]
     public string? PaymentIntentId { get; set; }
 
+    [JsonPropertyName("account_id")]
+    public string? AccountId { get; set; }
+
     [JsonPropertyName("amount")]
     public decimal Amount { get; set; }
 

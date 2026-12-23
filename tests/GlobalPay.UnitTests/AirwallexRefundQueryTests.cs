@@ -22,6 +22,12 @@ public sealed class AirwallexRefundQueryTests
         }
     };
 
+    private static readonly RefundRequest Create = new()
+    {
+        Binding = Binding, MerchantOrderId = "order", MerchantRefundId = Query.MerchantRefundId,
+        ProviderRefundRequestId = Query.ProviderRefundRequestId, Payment = Query.Payment, RefundAmount = Money.Usd(5)
+    };
+
     private static IPaymentGateway Gateway(HttpClient client, MerchantState state = MerchantState.Draining) =>
         new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
             .AddAirwallex(Binding, new AirwallexOptions
@@ -56,18 +62,54 @@ public sealed class AirwallexRefundQueryTests
         Assert.Equal(Query.ExpectedAmount, result.ConfirmedAmount);
     }
 
-    [Theory]
-    [InlineData("\"rf\"")]
-    [InlineData("\"rr\"")]
-    [InlineData("\"pi\"")]
-    [InlineData("\"order\"")]
-    [InlineData("\"refund\"")]
-    [InlineData("\"USD\"")]
-    [InlineData("5")]
-    public async Task RejectsConflictingRefundEvidence(string field)
+    [Fact]
+    public async Task QueryRejectsAnotherProviderRefundId()
     {
-        using var client = new HttpClient(Respond(Response.Replace(field, field == "5" ? "6" : "\"EUR\"")));
+        using var client = new HttpClient(Respond(Response.Replace("\"rf\"", "\"other\"")));
         await Assert.ThrowsAsync<PaymentProtocolException>(() => Gateway(client).QueryRefundAsync(Binding, Query));
+    }
+
+    [Theory]
+    [InlineData("\"rr\"", "\"other\"")]
+    [InlineData("\"pi\"", "\"other\"")]
+    [InlineData("\"order\"", "\"other\"")]
+    [InlineData("\"refund\"", "\"other\"")]
+    [InlineData("\"refund\"", "\"\"")]
+    [InlineData("\"order\"", "null")]
+    [InlineData("\"USD\"", "\"EUR\"")]
+    [InlineData("5", "6")]
+    [InlineData("\"rf\"", "\"rf\",\"account_id\":\"other\"")]
+    public async Task CreateAndQueryRejectTheSameContradictoryEvidence(string field, string replacement)
+    {
+        var handler = Respond(Response.Replace(field, replacement));
+        using var client = new HttpClient(handler);
+        var gateway = Gateway(client, MerchantState.Active);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.RefundAsync(Binding, Create));
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.QueryRefundAsync(Binding, Query));
+        Assert.Equal(3, handler.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task OptionalMetadataIsNotRequiredWhenTheRefundIsOtherwiseIdentified(bool hasMetadata, bool hasRequestId)
+    {
+        var json = """{"id":"rf","account_id":"account","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":5""";
+        if (hasRequestId) json += ",\"request_id\":\"rr\"";
+        if (hasMetadata) json += ""","metadata":{"merchant_order_id":"order","merchant_refund_id":"refund"}""";
+        var handler = Respond(json + "}");
+        using var client = new HttpClient(handler);
+        var gateway = Gateway(client, MerchantState.Active);
+        var created = await gateway.RefundAsync(Binding, Create);
+        Assert.Equal(RefundStatus.Succeeded, created.Status);
+        Assert.Equal(Query.Payment, created.Identifiers!.Payment);
+        Assert.Equal("account", handler.Requests[1].Headers["x-on-behalf-of"]);
+        if (hasRequestId || hasMetadata)
+            Assert.Equal(RefundStatus.Succeeded, (await gateway.QueryRefundAsync(Binding, Query)).Status);
+        else
+            await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.QueryRefundAsync(Binding, Query));
     }
 
     [Fact]
@@ -80,6 +122,8 @@ public sealed class AirwallexRefundQueryTests
         await Assert.ThrowsAsync<GlobalPayException>(() => gateway.QueryRefundAsync(Binding,
             Query with { Payment = Query.Payment! with { AccountId = "other" } }));
         await Assert.ThrowsAsync<GlobalPayException>(() => Gateway(client, MerchantState.Revoked).QueryRefundAsync(Binding, Query));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.RefundAsync(Binding,
+            Create with { Payment = Create.Payment! with { AccountId = "other" } }));
         Assert.Empty(handler.Requests);
     }
 }

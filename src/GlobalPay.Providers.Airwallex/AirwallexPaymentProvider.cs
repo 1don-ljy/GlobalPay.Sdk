@@ -178,11 +178,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         var response = await SendAuthenticatedAsync(HttpMethod.Post, "/api/v1/pa/refunds/create", payload,
             AirwallexJsonContext.Default.AirwallexCreateRefundRequest, AirwallexJsonContext.Default.AirwallexRefundResponse,
             account, cancellationToken).ConfigureAwait(false);
-        var amount = ParseMoney(response.Amount, response.Currency, request.RefundAmount.Currency);
-        if (string.IsNullOrWhiteSpace(response.Id) || string.IsNullOrWhiteSpace(response.Status) ||
-            response.PaymentIntentId != intent || amount != request.RefundAmount ||
-            (response.RequestId != null && response.RequestId != requestId))
-            throw new PaymentProtocolException("Airwallex refund does not match the request.", ProviderKey);
+        var (amount, _) = ValidateRefundResponse(response, requestId, request.MerchantRefundId,
+            request.MerchantOrderId, intent, account, request.RefundAmount);
         return new RefundResult
         {
             Identifiers = new RefundIdentifiers
@@ -219,18 +216,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         var item = await SendAuthenticatedAsync<AirwallexCreateRefundRequest, AirwallexRefundResponse>(
             HttpMethod.Get, "/api/v1/pa/refunds/" + Uri.EscapeDataString(id!), null, null,
             AirwallexJsonContext.Default.AirwallexRefundResponse, account, cancellationToken).ConfigureAwait(false);
-        string? refund = null, order = null;
-        item.Metadata?.TryGetValue("merchant_refund_id", out refund);
-        item.Metadata?.TryGetValue("merchant_order_id", out order);
-        var amount = ParseMoney(item.Amount, item.Currency, request.ExpectedAmount?.Currency);
-        if (item.Id != id || string.IsNullOrWhiteSpace(item.Status) || string.IsNullOrWhiteSpace(item.PaymentIntentId) ||
-            (item.RequestId == null && refund == null) ||
-            (item.RequestId != null && item.RequestId != request.ProviderRefundRequestId) ||
-            (refund != null && refund != request.MerchantRefundId) ||
-            (request.Payment?.ProviderOrderId is { } intent && item.PaymentIntentId != intent) ||
-            (order != null && request.Payment?.MerchantOrderId is { } original && order != original) ||
-            (request.ExpectedAmount is { } expected && amount != expected))
-            throw new PaymentProtocolException("Airwallex refund does not match the reservation.", ProviderKey);
+        var (amount, order) = ValidateRefundResponse(item, request.ProviderRefundRequestId, request.MerchantRefundId,
+            request.Payment?.MerchantOrderId, request.Payment?.ProviderOrderId, account, request.ExpectedAmount, id);
 
         return new RefundQueryResult
         {
@@ -246,6 +233,27 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             },
             Status = MapRefundStatus(item.Status), RawStatusCode = item.Status, ConfirmedAmount = amount
         };
+    }
+
+    private (Money Amount, string? MerchantOrderId) ValidateRefundResponse(AirwallexRefundResponse item,
+        string requestId, string merchantRefundId, string? merchantOrderId, string? intent, string? account,
+        Money? expectedAmount, string? refundId = null)
+    {
+        string? refund = null, order = null;
+        bool hasRefund = item.Metadata?.TryGetValue("merchant_refund_id", out refund) == true;
+        bool hasOrder = item.Metadata?.TryGetValue("merchant_order_id", out order) == true;
+        var amount = ParseMoney(item.Amount, item.Currency, expectedAmount?.Currency);
+        // A lookup must independently link the saved provider refund to our request. Creation may omit both echoes.
+        if (string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.Status) ||
+            string.IsNullOrWhiteSpace(item.PaymentIntentId) || (intent != null && item.PaymentIntentId != intent) ||
+            (refundId != null && (item.Id != refundId || (item.RequestId == null && !hasRefund))) ||
+            (item.RequestId != null && item.RequestId != requestId) ||
+            (hasRefund && refund != merchantRefundId) ||
+            (hasOrder && (string.IsNullOrWhiteSpace(order) || (merchantOrderId != null && order != merchantOrderId))) ||
+            (account != null && item.AccountId != null && item.AccountId != account) ||
+            (expectedAmount != null && amount != expectedAmount))
+            throw new PaymentProtocolException("Airwallex refund does not match the reservation.", ProviderKey);
+        return (amount, order);
     }
 
     public async Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(
