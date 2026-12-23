@@ -36,6 +36,7 @@ public static partial class MomoGatewayBuilderExtensions
     public static TBuilder AddMomo<TBuilder>(this TBuilder builder) where TBuilder : IPaymentRegistrationBuilder
     {
         if (builder == null) throw new ArgumentNullException(nameof(builder));
+        builder.AddOperation(ConfirmPayment);
         builder.AddProviderFactory(MomoConfiguration.Factory.Instance);
         return builder;
     }
@@ -45,6 +46,7 @@ public static partial class MomoGatewayBuilderExtensions
     {
         if (builder == null) throw new ArgumentNullException(nameof(builder));
         var snapshot = (options ?? throw new ArgumentNullException(nameof(options))).Snapshot();
+        builder.AddOperation(ConfirmPayment);
         builder.AddFixedProvider(binding, transport => new MomoPaymentProvider(transport, snapshot), state, revision);
         return builder;
     }

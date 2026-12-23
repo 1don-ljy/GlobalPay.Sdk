@@ -185,6 +185,48 @@ internal sealed class MomoRefundResponse : GlobalPay.Http.IPaymentResponseDiagno
     public long ResponseTime { get; set; }
 }
 
+internal sealed class MomoConfirmRequest
+{
+    [JsonPropertyName("partnerCode")]
+    public string PartnerCode { get; set; } = string.Empty;
+    [JsonPropertyName("orderId")]
+    public string OrderId { get; set; } = string.Empty;
+    [JsonPropertyName("requestId")]
+    public string RequestId { get; set; } = string.Empty;
+    [JsonPropertyName("requestType")]
+    public string RequestType { get; set; } = string.Empty;
+    [JsonPropertyName("amount")]
+    public long Amount { get; set; }
+    [JsonPropertyName("lang")]
+    public string Lang { get; set; } = string.Empty;
+    [JsonPropertyName("description")]
+    public string Description { get; set; } = string.Empty;
+    [JsonPropertyName("signature")]
+    public string Signature { get; set; } = string.Empty;
+}
+
+internal sealed class MomoConfirmResponse : GlobalPay.Http.IPaymentResponseDiagnostics
+{
+    string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ResultCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    [JsonPropertyName("partnerCode")]
+    public string PartnerCode { get; set; } = string.Empty;
+    [JsonPropertyName("orderId")]
+    public string OrderId { get; set; } = string.Empty;
+    [JsonPropertyName("requestId")]
+    public string RequestId { get; set; } = string.Empty;
+    [JsonPropertyName("requestType")]
+    public string RequestType { get; set; } = string.Empty;
+    [JsonPropertyName("amount")]
+    public long? Amount { get; set; }
+    [JsonPropertyName("transId")]
+    public long? TransId { get; set; }
+    [JsonRequired, JsonPropertyName("resultCode")]
+    public int ResultCode { get; set; }
+    [JsonPropertyName("message")]
+    public string? Message { get; set; }
+}
+
 internal sealed class MomoRefundQueryResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
     string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => ResultCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -266,6 +308,8 @@ internal sealed class MomoIpnPayload
 [JsonSerializable(typeof(MomoQueryResponse))]
 [JsonSerializable(typeof(MomoRefundRequest))]
 [JsonSerializable(typeof(MomoRefundResponse))]
+[JsonSerializable(typeof(MomoConfirmRequest))]
+[JsonSerializable(typeof(MomoConfirmResponse))]
 [JsonSerializable(typeof(MomoRefundQueryResponse))]
 [JsonSerializable(typeof(MomoRefundTransaction))]
 [JsonSerializable(typeof(MomoIpnPayload))]

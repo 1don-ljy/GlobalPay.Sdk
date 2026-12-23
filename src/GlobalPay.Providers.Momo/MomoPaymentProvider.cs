@@ -366,7 +366,10 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
             (code == null || m.MethodCode == code) && m.SupportsAmount(request.Amount) &&
             (request.PreferredMethod == PaymentMethodType.Any || m.Category == request.PreferredMethod));
         var selected = methods.OrderByDescending(m => m.MethodCode == defaultProduct).FirstOrDefault();
-        return selected?.MethodCode ?? throw new ArgumentException("MoMo product is disabled, conflicting or outside its limits.");
+        if (selected == null) throw new ArgumentException("MoMo product is disabled, conflicting or outside its limits.");
+        if (options?.AutoCapture == false && selected.MethodCode is not ("captureWallet" or "payWithCC"))
+            throw new ArgumentException("Manual capture requires a MoMo wallet or international card.");
+        return selected.MethodCode;
     }
 
     private static long ValidateAmount(Money value, string requestType)
@@ -617,6 +620,7 @@ public static partial class MomoGatewayBuilderExtensions
         if (builder is null) throw new ArgumentNullException(nameof(builder));
         if (options is null) throw new ArgumentNullException(nameof(options));
 
+        if (builder is IPaymentRegistrationBuilder registrations) registrations.AddOperation(ConfirmPayment);
         var snapshot = options.Snapshot();
         builder.AddProvider(transport => new MomoPaymentProvider(transport, snapshot));
         return builder;

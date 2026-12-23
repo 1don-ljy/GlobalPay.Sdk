@@ -131,6 +131,15 @@ static async Task Exercise(IPaymentGateway gateway)
         {
             MerchantOrderId = "order", Payment = order.Identifiers, ExpectedAmount = value
         });
+        if (key == PaymentProviders.Momo)
+        {
+            Check(paid.Status == PaymentStatus.Authorized && paid.Identifiers!.ProviderTransactionId == null, "hold");
+            paid = await gateway.ConfirmMomoPaymentAsync(binding, new MomoConfirmationRequest
+            {
+                Authorization = paid, Action = MomoConfirmationAction.Capture, RequestId = "capture-1"
+            });
+            Check(paid.Identifiers!.ProviderTransactionId == "77", "capture");
+        }
         Check(paid.Status == PaymentStatus.Succeeded && paid.Amount == value, "payment");
         if (key == PaymentProviders.Airwallex) Check(paid.CapturedAmount == value, "captured amount");
         var reserved = new RefundRequest
@@ -257,7 +266,9 @@ internal sealed class RecordedChannel : HttpMessageHandler
             "/api/v1/pa/payment_intents/pi" => """{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":50,"captured_amount":50}""",
             "/api/v1/pa/refunds/create" or "/api/v1/pa/refunds/rf" => """{"id":"rf","request_id":"r","payment_intent_id":"pi","status":"SETTLED","currency":"USD","amount":50}""",
             "/v2/gateway/api/create" when body.Contains("\"autoCapture\":false") => """{"resultCode":0,"orderId":"order","requestId":"order","amount":50000,"payUrl":"https://pay"}""",
-            "/v2/gateway/api/query" => """{"resultCode":0,"orderId":"order","transId":77,"amount":50000}""",
+            "/v2/gateway/api/query" => """{"resultCode":9000,"orderId":"order","transId":77,"amount":50000}""",
+            "/v2/gateway/api/confirm" when body.Contains("\"requestType\":\"capture\"") =>
+                """{"partnerCode":"p","requestId":"capture-1","requestType":"capture","resultCode":0,"orderId":"order","transId":77,"amount":50000}""",
             "/v2/gateway/api/refund/query" => RefundLookup(body),
             "/v2/gateway/api/refund" => """{"resultCode":0,"orderId":"r","requestId":"r","transId":88,"amount":50000}""",
             "/v2/create" when body.Contains("international_card") &&
