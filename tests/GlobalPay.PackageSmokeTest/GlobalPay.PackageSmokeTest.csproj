@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net6.0;net10.0</TargetFrameworks>
+    <IsPackable>false</IsPackable>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <!-- Isolated compatibility check for the last .NET 6 runtime. Do not change the SDK or app defaults. -->
+    <CheckEolTargetFramework Condition="'$(TargetFramework)' == 'net6.0'">false</CheckEolTargetFramework>
+    <IlcTreatWarningsAsErrors>true</IlcTreatWarningsAsErrors>
+    <PublishAot Condition="'$(TargetFramework)' == 'net10.0' and '$(SmokePublishMode)' == 'NativeAot'">true</PublishAot>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../GlobalPay.AotSmokeTest/*.cs" Link="%(Filename)%(Extension)" />
+    <PackageReference Include="GlobalPay.Core" Version="[$(TestPackageVersion)]" />
+    <PackageReference Include="GlobalPay.Extensions.DependencyInjection" Version="[$(TestPackageVersion)]" />
+    <PackageReference Include="GlobalPay.Providers.Airwallex" Version="[$(TestPackageVersion)]" />
+    <PackageReference Include="GlobalPay.Providers.Momo" Version="[$(TestPackageVersion)]" />
+    <PackageReference Include="GlobalPay.Providers.ZaloPay" Version="[$(TestPackageVersion)]" />
+  </ItemGroup>
+</Project>

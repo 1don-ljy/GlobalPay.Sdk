@@ -10,6 +10,12 @@ using Microsoft.Extensions.DependencyInjection;
 
 try
 {
+#if NET6_0
+    Check(Environment.Version.Major == 6, "expected .NET 6 runtime");
+#elif NET10_0
+    Check(Environment.Version.Major == 10, "expected .NET 10 runtime");
+#endif
+    Console.WriteLine($"Running on .NET {Environment.Version}");
     using var client = new HttpClient(new RecordedChannel());
     var builder = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client));
     Configure(builder);
@@ -181,8 +187,13 @@ static async Task Exercise(IPaymentGateway gateway)
         {
             Check(refund.Status == RefundStatus.Pending, "refund acceptance");
             var status = await gateway.QueryRefundAsync(binding,
-                new QueryRefundRequest { MerchantRefundId = "r", ProviderRefundRequestId = saved });
-            Check(status.Status == RefundStatus.Succeeded && status.ConfirmedAmount == null, "refund query");
+                new QueryRefundRequest
+                {
+                    Binding = binding, MerchantRefundId = "r", ProviderRefundRequestId = saved,
+                    Payment = paid.Identifiers, ExpectedAmount = value
+                });
+            Check(status.Status == RefundStatus.Succeeded && status.ConfirmedAmount == null &&
+                status.Identifiers.Payment == paid.Identifiers, "refund query retains original payment");
         }
         else
         {

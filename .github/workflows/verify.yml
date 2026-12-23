@@ -28,6 +28,8 @@ jobs:
         run: ./eng/Verify-Readme.ps1
       - name: Pack once and verify 1.x migration and 2.x compatibility
         run: ./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk
+      - name: Run .NET 6 and .NET 10 consumers using only verified packages
+        run: ./eng/Verify-PackageRuntimes.ps1 -PackageSource artifacts/sdk
       - name: Run framework-dependent smoke test
         run: dotnet run --project tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj -c Release
       - name: Publish trimmed executable
