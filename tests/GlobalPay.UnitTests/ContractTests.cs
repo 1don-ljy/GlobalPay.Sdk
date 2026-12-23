@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Xunit;
 
 namespace GlobalPay.UnitTests;
@@ -98,6 +100,28 @@ public sealed class ContractTests
         Assert.Throws<ArgumentException>(() => (request with { ProviderRequestId = "x", IdempotencyKey = "y" }).ResolveRequestId());
     }
 
+    private sealed record TestAuthorization(string ProviderAuthorizationId) : IPaymentAuthorization;
+
+    [Fact]
+    public void AuthorizationIsSeparateFromPersistentPaymentReferences()
+    {
+        var result = new PaymentResult
+        {
+            ProviderKey = PaymentProviders.Momo, MerchantOrderId = "order", ProviderTransactionId = "12345",
+            Status = PaymentStatus.Authorized, Amount = Money.Vnd(50000),
+            Identifiers = new PaymentIdentifiers { ProviderKey = PaymentProviders.Momo, ProviderRequestId = "12345" }
+        };
+        Assert.Null(result.Authorization);
+        var authorized = result with { Authorization = new TestAuthorization("private-hold") };
+        Assert.Equal("private-hold", authorized.Authorization.ProviderAuthorizationId);
+        Assert.Null(authorized.Identifiers!.ProviderTransactionId);
+        Assert.Equal("12345", authorized.Identifiers.ProviderRequestId);
+        Assert.DoesNotContain("private-hold", authorized.ToString());
+        var serialized = JsonSerializer.Serialize(authorized, PaymentResultTestContext.Default.PaymentResult);
+        Assert.DoesNotContain("private-hold", serialized);
+        Assert.DoesNotContain("\"Authorization\"", serialized);
+    }
+
     [Fact]
     public void CapturedAmountsDistinguishUnknownZeroAndPartialFromOrderValue()
     {
@@ -137,3 +161,6 @@ public sealed class ContractTests
         Assert.Null(result.Identifiers.ProviderRefundId);
     }
 }
+
+[JsonSerializable(typeof(PaymentResult))]
+internal partial class PaymentResultTestContext : JsonSerializerContext { }

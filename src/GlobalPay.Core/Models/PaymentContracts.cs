@@ -101,6 +101,15 @@ public sealed record CreatePaymentRequest
 }
 
 /// <summary>
+/// Provider-issued evidence for a payment hold. Only the issuing provider can validate it.
+/// An authorization ID is distinct from both the creation request and the final settlement.
+/// </summary>
+public interface IPaymentAuthorization
+{
+    string ProviderAuthorizationId { get; }
+}
+
+/// <summary>
 /// Unified result of creating or querying a payment.
 /// </summary>
 public sealed record PaymentResult
@@ -110,6 +119,9 @@ public sealed record PaymentResult
 
     /// <summary>Canonical typed identifiers. The legacy top-level transaction field may contain a checkout token or request ID.</summary>
     public PaymentIdentifiers? Identifiers { get; init; }
+    /// <summary>In-memory evidence from a verified query. Query the original payment again after restart.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IPaymentAuthorization? Authorization { get; init; }
     public string? RawSubStatusCode { get; init; }
     public required PaymentProviderKey ProviderKey { get; init; }
     public required string MerchantOrderId { get; init; }
