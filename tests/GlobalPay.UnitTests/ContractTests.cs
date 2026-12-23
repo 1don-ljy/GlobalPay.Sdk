@@ -74,6 +74,30 @@ public sealed class ContractTests
     }
 
     [Fact]
+    public void CapturedAmountsDistinguishUnknownZeroAndPartialFromOrderValue()
+    {
+        var result = new PaymentResult
+        {
+            ProviderKey = PaymentProviders.Airwallex, MerchantOrderId = "o", ProviderTransactionId = "pi",
+            Amount = Money.Eur(100), Status = PaymentStatus.Pending
+        };
+        var payment = new WebhookEvent
+        {
+            ProviderKey = result.ProviderKey, MerchantOrderId = "o", ProviderTransactionId = "pi",
+            EventId = "e", EventType = "payment_intent.succeeded", Amount = result.Amount, PaymentStatus = result.Status
+        };
+        Assert.Null(result.CapturedAmount);
+        Assert.Null(payment.CapturedAmount);
+        foreach (var value in new[] { Money.Eur(0), Money.Eur(80), Money.Eur(100) })
+        {
+            var observed = new PaymentNotification(payment with { CapturedAmount = value });
+            var updated = result with { CapturedAmount = observed.Payment.CapturedAmount };
+            Assert.Equal(value, updated.CapturedAmount);
+            Assert.Equal(Money.Eur(100), updated.Amount);
+        }
+    }
+
+    [Fact]
     public void RefundQueryDoesNotInventAnAmountOrTransactionId()
     {
         var result = new RefundQueryResult

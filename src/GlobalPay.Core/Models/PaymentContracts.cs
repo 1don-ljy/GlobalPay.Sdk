@@ -110,6 +110,8 @@ public sealed record PaymentResult
     public required string ProviderTransactionId { get; init; }
     public required PaymentStatus Status { get; init; }
     public required Money Amount { get; init; }
+    /// <summary>Amount actually captured when reported separately by the channel. Null means unknown.</summary>
+    public Money? CapturedAmount { get; init; }
     public PaymentNextAction NextAction { get; init; } = PaymentNextAction.None;
     public string? RawStatusCode { get; init; }
     public string? StatusMessage { get; init; }
@@ -253,6 +255,8 @@ public sealed record WebhookEvent
     public required string ProviderTransactionId { get; init; }
     public required PaymentStatus PaymentStatus { get; init; }
     public required Money Amount { get; init; }
+    /// <summary>Amount actually captured when reported separately by the channel. Null means unknown.</summary>
+    public Money? CapturedAmount { get; init; }
     public DateTimeOffset OccurredAt { get; init; } = DateTimeOffset.UtcNow;
     public string? RawMessage { get; init; }
 
