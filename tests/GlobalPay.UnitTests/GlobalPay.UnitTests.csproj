@@ -12,6 +12,7 @@
     <Compile Include="../../samples/MomoQuickstart/Checkout.cs" Link="MomoQuickstart/Checkout.cs" />
     <Compile Include="../../samples/Host/*.cs" Link="Host/%(Filename)%(Extension)" />
     <PackageReference Include="Microsoft.Data.Sqlite" PrivateAssets="all" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" PrivateAssets="all" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio">

@@ -7,6 +7,15 @@ namespace GlobalPay.UnitTests;
 
 public sealed class SqliteMerchantStoreTests
 {
+    [Fact]
+    public void NativeSqliteMeetsTheMinimumPatchedVersion()
+    {
+        using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        var loaded = Version.Parse(connection.ServerVersion);
+        Assert.True(loaded >= new Version(3, 50, 2), $"SQLite {loaded} predates the fix for GHSA-2m69-gcr7-jv3q.");
+    }
+
     [Theory]
     [InlineData(MerchantState.Active)]
     [InlineData(MerchantState.Revoked)]
