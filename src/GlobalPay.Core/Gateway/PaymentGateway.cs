@@ -123,9 +123,10 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
         if (request.Binding != null && request.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
         request.Amount.EnsurePositive();
         request.ResolveRequestId();
-        var provider = await _resolver.GetAsync(binding, true, cancellationToken).ConfigureAwait(false);
+        var provider = await _resolver.GetAsync(binding, true, cancellationToken,
+            requireLegacyDescriptor: request.SelectedRoute != null && request.SelectionFingerprint == null).ConfigureAwait(false);
         if (request.SelectionFingerprint is { } fingerprint &&
-            fingerprint != SelectedPayment.Fingerprint(binding, request, provider.Descriptor.Preparation))
+            (request.SelectedRoute == null || fingerprint != SelectedPayment.Fingerprint(binding, request, provider.Descriptor.Preparation)))
             throw new GlobalPayException("The reserved payment terms have changed.", binding.ProviderKey, "PAYMENT_ROUTE_CHANGED");
         var route = new PaymentRouteCriteria
         {

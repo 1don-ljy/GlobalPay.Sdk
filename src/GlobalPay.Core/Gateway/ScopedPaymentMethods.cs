@@ -7,6 +7,7 @@ public sealed partial class PaymentGateway
     public async Task<IReadOnlyList<AvailablePaymentMethod>> GetAvailablePaymentMethodsAsync(PaymentBinding binding,
         AvailablePaymentMethodsQuery? query = null, CancellationToken cancellationToken = default)
     {
+        ValidateQuery(query);
         var source = await RequireAsync<IPaymentMethodQueryProvider>(binding, true, cancellationToken).ConfigureAwait(false);
         return await ReadMethodsAsync(source, binding, query, cancellationToken).ConfigureAwait(false);
     }
@@ -18,6 +19,23 @@ public sealed partial class PaymentGateway
     public Task<PaymentMethodReport> GetPaymentMethodsReportAsync(PaymentScope scope,
         AvailablePaymentMethodsQuery? query = null, CancellationToken cancellationToken = default) =>
         AggregateAsync(scope, query, true, cancellationToken);
+
+    private static void ValidateQuery(AvailablePaymentMethodsQuery? query)
+    {
+        if (query?.Amount is not { } amount) return;
+        amount.EnsurePositive();
+        if (query.TransactionCurrency.HasValue && query.TransactionCurrency != amount.Currency)
+            throw new ArgumentException("Payment method currency conflicts with the amount.", nameof(query));
+    }
+
+    private static bool MaySupport(PaymentRegistration registration, AvailablePaymentMethodsQuery query)
+    {
+        if (query.UseSandbox is { } sandbox && sandbox != registration.Binding.Address.UseSandbox) return false;
+        var descriptor = registration.Descriptor;
+        var currency = query.TransactionCurrency ?? query.Amount?.Currency;
+        return !currency.HasValue || !descriptor.HasFixedPaymentCurrencies || descriptor.SupportedCurrencies.Count == 0 ||
+            descriptor.SupportedCurrencies.Contains(currency.Value);
+    }
 
     private static async Task<IReadOnlyList<AvailablePaymentMethod>> ReadMethodsAsync(
         IPaymentMethodQueryProvider source, PaymentBinding binding, AvailablePaymentMethodsQuery? query, CancellationToken ct)
@@ -32,7 +50,13 @@ public sealed partial class PaymentGateway
     private async Task<PaymentMethodReport> AggregateAsync(PaymentScope scope,
         AvailablePaymentMethodsQuery? query, bool partial, CancellationToken ct)
     {
+        ValidateQuery(query);
+        // Validate the full authorized snapshot (including revocations and page limits) first.
+        // Never answer a positive match from a directory descriptor.
         var registrations = await _resolver.ListAsync(scope, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        int candidates = registrations.Count;
+        if (query != null) registrations = registrations.Where(r => MaySupport(r, query)).ToArray();
         var results = new List<AvailablePaymentMethod>();
         var errors = new Dictionary<PaymentBinding, GlobalPayException>();
         // The strict operation preserves fail-fast semantics. Partial batches maintain directory order.
@@ -51,7 +75,11 @@ public sealed partial class PaymentGateway
         }
         for (int i = 0; i < registrations.Count; i += batch)
         {
-            var rows = await Task.WhenAll(registrations.Skip(i).Take(batch).Select(r => Read(r.Binding))).ConfigureAwait(false);
+            // Index the validated snapshot once. Older targets enumerate every skipped prefix again.
+            int count = Math.Min(batch, registrations.Count - i);
+            var tasks = new Task<(IReadOnlyList<AvailablePaymentMethod> Methods, GlobalPayException? Error)>[count];
+            for (int j = 0; j < count; j++) tasks[j] = Read(registrations[i + j].Binding);
+            var rows = await Task.WhenAll(tasks).ConfigureAwait(false);
             for (int j = 0; j < rows.Length; j++)
             {
                 var row = rows[j];
@@ -70,6 +98,7 @@ public sealed partial class PaymentGateway
             new ReadOnlyDictionary<PaymentProviderKey, GlobalPayException>(
                 errors.ToDictionary(e => e.Key.ProviderKey, e => e.Value)))
         {
+            PrefilteredCount = candidates - registrations.Count,
             BindingFailures = new ReadOnlyDictionary<PaymentBinding, GlobalPayException>(errors)
         };
     }

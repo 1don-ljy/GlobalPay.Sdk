@@ -39,6 +39,9 @@ public sealed class ZaloPayHost
             CREATE TABLE IF NOT EXISTS refunds(
                 scope TEXT, refund TEXT, attempt TEXT, request TEXT, amount INTEGER, state TEXT, provider_refund TEXT,
                 PRIMARY KEY(scope,refund), UNIQUE(scope,request));
+            CREATE TABLE IF NOT EXISTS refund_reviews(
+                scope TEXT, refund TEXT, prior_state TEXT, observed_state TEXT, observed_refund TEXT,
+                observed_amount INTEGER, code TEXT, subcode TEXT, PRIMARY KEY(scope,refund));
             CREATE TABLE IF NOT EXISTS observations(
                 scope TEXT, event TEXT, reference TEXT, code TEXT, subcode TEXT, PRIMARY KEY(scope,event));
             CREATE TABLE IF NOT EXISTS duplicate_payments(
@@ -239,6 +242,7 @@ public sealed class ZaloPayHost
             if (existing == null) return null;
             if ((string)existing[0] != attempt || (long)existing[1] != amount)
                 throw new InvalidOperationException("Refund ID reused with different terms.");
+            if ((string)existing[2] == "Review") throw ReviewRequired();
             return Enum.Parse<RefundStatus>((string)existing[2]);
         }
 
@@ -248,6 +252,8 @@ public sealed class ZaloPayHost
                 SELECT merchant,channel_order,settlement,amount,product FROM attempts LEFT JOIN selected_terms USING(scope,attempt)
                 WHERE scope=$scope AND attempt=$p0 AND state='Succeeded' AND currency='VND'
                 """, attempt);
+            if (db.Row("SELECT 1 FROM refunds WHERE scope=$scope AND attempt=$p0 AND state='Review' LIMIT 1", attempt) != null)
+                throw ReviewRequired();
             var held = db.Required("""
                 SELECT COALESCE(SUM(amount),0) FROM refunds
                 WHERE scope=$scope AND attempt=$p0 AND state <> 'Failed'
@@ -298,22 +304,35 @@ public sealed class ZaloPayHost
         return RecordRefund(result.Identifiers, result.Status, result.RawStatusCode, result.RawSubStatusCode, result.ConfirmedAmount);
     }
 
+    private static InvalidOperationException ReviewRequired() =>
+        new("Conflicting refund evidence. Review the original payment before issuing further refunds.");
+
     private RefundStatus RecordRefund(RefundIdentifiers ids, RefundStatus state, string? code, string? sub, Money? confirmed)
     {
         using var db = Open();
         var row = db.Required("""
             SELECT amount,state,provider_refund FROM refunds WHERE scope=$scope AND refund=$p0 AND request=$p1
             """, ids.MerchantRefundId, ids.ProviderRefundRequestId);
-        if ((confirmed != null && confirmed != Money.Vnd((long)row[0])) ||
-            (ids.ProviderRefundId != null && row[2] is string saved && saved != ids.ProviderRefundId))
-            throw new InvalidOperationException("Refund mismatch. Review the original request.");
+        string prior = (string)row[1];
         db.Log(null, ids.ProviderRefundRequestId, code, sub);
-        if ((string)row[1] == "Pending")
+        bool conflictingFinal = prior is "Succeeded" or "Failed" && state != RefundStatus.Pending && prior != state.ToString();
+        if (prior == "Review" || conflictingFinal || (confirmed != null && confirmed != Money.Vnd((long)row[0])) ||
+            (ids.ProviderRefundId != null && row[2] is string saved && saved != ids.ProviderRefundId))
+        {
+            // Keep the original refund and first conflict. Later observations cannot release the hold.
+            db.Execute("""
+                INSERT OR IGNORE INTO refund_reviews VALUES($scope,$p0,$p1,$p2,$p3,$p4,$p5,$p6)
+                """, ids.MerchantRefundId, prior, state.ToString(), ids.ProviderRefundId, confirmed?.ToMinorUnits(), code, sub);
+            db.Execute("UPDATE refunds SET state='Review' WHERE scope=$scope AND refund=$p0", ids.MerchantRefundId);
+            db.Commit();
+            throw ReviewRequired();
+        }
+        if (prior == "Pending")
             db.Execute("""
                 UPDATE refunds SET state=$p1, provider_refund=COALESCE($p2,provider_refund)
                 WHERE scope=$scope AND refund=$p0
                 """, ids.MerchantRefundId, state.ToString(), ids.ProviderRefundId);
-        else state = Enum.Parse<RefundStatus>((string)row[1]);
+        else state = Enum.Parse<RefundStatus>(prior);
         db.Commit();
         return state;
     }

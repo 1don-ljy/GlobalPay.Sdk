@@ -86,7 +86,7 @@ public sealed partial class AirwallexPaymentProvider
             string.IsNullOrWhiteSpace(intent.Status) || name != "payment_intent." + intent.Status.ToLowerInvariant())
             throw new PaymentProtocolException("Incomplete or inconsistent Airwallex payment event.", ProviderKey);
 
-        var (amount, captured, status) = ReadIntent(intent);
+        var (amount, captured, status, _) = ReadIntent(intent);
         return new PaymentNotification(new WebhookEvent
         {
             ProviderKey = ProviderKey, EventId = envelope.Id, EventType = name, SubscriptionAccountId = account,

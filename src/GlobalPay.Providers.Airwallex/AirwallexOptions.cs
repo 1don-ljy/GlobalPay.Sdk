@@ -121,6 +121,8 @@ public sealed class AirwallexOptions
 /// </summary>
 public sealed record AirwallexPaymentOptions : IPaymentAccountOptions
 {
+    public override string ToString() => nameof(AirwallexPaymentOptions);
+
     string? IPaymentAccountOptions.AccountId => OnBehalfOfAccountId;
     public PaymentProviderKey ProviderKey => PaymentProviders.Airwallex;
 

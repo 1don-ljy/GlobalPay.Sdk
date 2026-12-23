@@ -42,12 +42,14 @@ public sealed partial class ZaloPayPaymentProvider
     private sealed class Checkout : PaymentPreparation
     {
         private readonly string _defaultBank;
+        private readonly string? _defaultUserDigest;
         private readonly bool _legacyCards;
         private readonly Func<DateTimeOffset> _clock;
 
         public Checkout(ZaloPayOptions options) : base(options.DefaultCallbackUrl)
         {
             _defaultBank = options.DefaultBankCode;
+            _defaultUserDigest = EndpointVersion(options.DefaultAppUser);
             _legacyCards = options.EnableLegacyCardBankCodes;
             _clock = options.UtcNow;
             RequiresExternalCallback = true;
@@ -58,12 +60,15 @@ public sealed partial class ZaloPayPaymentProvider
         protected override string GetChannelTerms(CreatePaymentRequest request) =>
             EffectiveBank((request.ProviderOptions as ZaloPayPaymentOptions)?.BankCode, request.PaymentMethodCode);
 
+        protected override string GetCorrelationTerm(CreatePaymentRequest request) =>
+            EndpointVersion(request.CustomerId) ?? _defaultUserDigest ?? throw new ArgumentException("ZaloPay requires app_user.");
+
         public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request)
         {
             if (request.ProviderOptions is not (null or ZaloPayPaymentOptions))
                 throw new ArgumentException("Expected ZaloPay options.");
             var options = request.ProviderOptions as ZaloPayPaymentOptions;
-            long time = options?.ExplicitAppTimeMs ?? _clock().ToUnixTimeMilliseconds();
+            long time = ResolveCreateTime(_clock(), options?.ExplicitAppTimeMs);
             var id = request.ProviderOrderId ?? FormatAppTransId(request.PaymentAttemptId ?? request.ResolveRequestId()
                 ?? throw new ArgumentException("Reserve a stable payment attempt ID."), time);
             ValidateOrderId(id, time);

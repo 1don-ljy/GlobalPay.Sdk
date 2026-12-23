@@ -21,7 +21,7 @@ public static partial class Examples
         {
             ProviderKey = Key, UseSandbox = Sandbox, PartnerCode = secret("partner-code"),
             AccessKey = secret("access-key"), SecretKey = secret("secret-key"),
-            DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect
+            DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect, RequireCheckoutUrls = true
         }).Build();
     }
 

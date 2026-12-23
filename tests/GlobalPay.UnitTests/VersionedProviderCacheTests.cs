@@ -453,6 +453,119 @@ public sealed class VersionedProviderCacheTests
     }
 
     [Fact]
+    public async Task BusySamplesCannotHideTheOnlyFreeSlotOrRetireInFlightProviders()
+    {
+        const int capacity = 32;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store
+        {
+            Load = async (b, version) =>
+            {
+                if (b.Address.TenantId.StartsWith("pin", StringComparison.Ordinal))
+                    await release.Task;
+                return new Config(b, version);
+            }
+        };
+        var cache = store.Cache(new PaymentResolverOptions
+        {
+            MaxEntries = capacity, MetadataLifetime = TimeSpan.FromMinutes(5), MaxConcurrentLoads = capacity
+        });
+        var pinned = Enumerable.Range(1, capacity - 1).Select(i => Binding("pin" + i)).ToArray();
+        var pending = pinned.Select(b => cache.GetAsync(b, true, default)).ToArray();
+        try
+        {
+            for (int i = 0; i < 100; i++)
+            {
+                var address = Binding("rolling" + i);
+                var provider = await cache.GetAsync(address, true, default);
+                Assert.Equal(address, Assert.IsType<Provider>(provider).Original);
+            }
+        }
+        finally { release.SetResult(); }
+        var completed = await Task.WhenAll(pending);
+        for (int i = 0; i < pinned.Length; i++)
+            Assert.Same(completed[i], await cache.GetAsync(pinned[i], true, default));
+        Assert.Equal(capacity - 1 + 100, store.Creates);
+    }
+
+    [Fact]
+    public void SweepCannotExpireASlotReleasedAfterTheSweepBegan()
+    {
+        long second = System.Diagnostics.Stopwatch.Frequency;
+        var limit = TimeSpan.FromSeconds(1);
+        Assert.True(VersionedProviderCache.IdleAt(2 * second, second, limit));
+        Assert.False(VersionedProviderCache.IdleAt(2 * second, second + 1, limit));
+        Assert.False(VersionedProviderCache.IdleAt(2 * second, 2 * second + 1, limit));
+    }
+
+    [Fact]
+    public async Task FullIdleSweepRemovesAllOldMembersAndAllowsRefill()
+    {
+        var store = new Store();
+        var traces = new List<PaymentCacheTrace>();
+        var cache = store.Cache(new PaymentResolverOptions
+        {
+            MaxEntries = 16, MetadataLifetime = TimeSpan.FromMinutes(5), IdleLifetime = TimeSpan.FromMilliseconds(200),
+            OnCacheResolved = traces.Add
+        });
+        var members = Enumerable.Range(0, 16).Select(i => Binding("idle" + i)).ToArray();
+        foreach (var b in members) await cache.GetAsync(b, true, default);
+        await Task.Delay(300);
+        await cache.GetAsync(members[0], true, default);
+        Assert.Equal(16, traces.Last().IdleEvictions);
+        Assert.Equal(1, traces.Last().Entries);
+        foreach (var b in members) await cache.GetAsync(b, true, default);
+        Assert.Equal(16, traces.Last().Entries);
+        Assert.Equal(32, store.Creates);
+    }
+
+    [Fact]
+    public async Task DiagnosticsReportCoalescingAndSeparateSaturationFromStoreFailure()
+    {
+        var pending = new TaskCompletionSource<PaymentRegistration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pendingLoad = new TaskCompletionSource<PaymentConfiguration?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store { PendingRead = pending.Task, Load = (_, _) => pendingLoad.Task };
+        var traces = new System.Collections.Concurrent.ConcurrentQueue<PaymentCacheTrace>();
+        var cache = store.Cache(new PaymentResolverOptions
+        {
+            MaxEntries = 1, MetadataLifetime = TimeSpan.FromMinutes(5),
+            OnCacheResolved = trace => { traces.Enqueue(trace); throw new Exception("collector failed"); }
+        });
+        var b = Binding("private");
+        var first = cache.GetAsync(b, true, default);
+        var second = cache.GetAsync(b, true, default);
+        var error = await Assert.ThrowsAsync<GlobalPayException>(() => cache.GetAsync(Binding("other"), true, default));
+        var full = Assert.Single(traces);
+        Assert.True(full.CapacityRejected);
+        Assert.Equal(error.ProviderErrorCode, full.ErrorCode);
+        Assert.Equal(0, full.Attempts);
+        Assert.Equal(1, store.Reads);
+
+        pending.SetResult(new PaymentRegistration(b, 1, MerchantState.Active, Descriptor(b)));
+        var metadata = await cache.ReadAsync(b.Address, default);
+        Assert.Equal(b, metadata.Binding);
+        var loading = cache.GetAsync(b, true, default);
+        var joined = cache.GetAsync(b, true, default);
+        pendingLoad.SetResult(new Config(b, 1));
+        var results = await Task.WhenAll(first, second, loading, joined);
+        Assert.All(results, x => Assert.Same(results[0], x));
+        Assert.Contains(traces, t => t.MetadataJoined);
+        Assert.Contains(traces, t => t.LoadJoined);
+        Assert.Single(traces, t => t.LoadStarted);
+        await cache.GetAsync(b, true, default);
+        Assert.True(traces.Last().MetadataHit && traces.Last().ProviderHit);
+        store.PendingRead = null;
+        store.Throw = true;
+        await Assert.ThrowsAsync<GlobalPayException>(() => cache.GetAsync(Binding("next"), true, default));
+        var unavailable = traces.Last();
+        Assert.False(unavailable.CapacityRejected);
+        Assert.Equal(1, unavailable.CapacityEvictions);
+        Assert.Equal(full.ErrorCode, unavailable.ErrorCode);
+        Assert.All(traces, t => Assert.Equal(1, t.Entries));
+        Assert.DoesNotContain("private", unavailable.ToString());
+    }
+
+    [Fact]
     public async Task BoundedCacheEvictsAndRecoversAfterFailuresAndVersionRaces()
     {
         var store = new Store { Load = (_, _) => throw new Exception("secret") };

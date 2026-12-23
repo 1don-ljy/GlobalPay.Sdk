@@ -25,7 +25,10 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     private sealed class TokenCache
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
-        internal volatile BearerToken? Token;
+        private BearerToken? _token;
+        internal BearerToken? Token => Volatile.Read(ref _token);
+        internal void Publish(BearerToken token) => Volatile.Write(ref _token, token);
+        internal void Reject(BearerToken token) => Interlocked.CompareExchange(ref _token, null, token);
     }
 
     public PaymentProviderKey ProviderKey => _options.ProviderKey;
@@ -418,23 +421,32 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         if (_options.WebhookOnly)
             throw new GlobalPayException("Payment API credentials are not configured.", ProviderKey, "PAYMENT_API_DISABLED");
         onBehalfOfAccountId = ValidateAccount(onBehalfOfAccountId);
-        string token = await GetValidBearerTokenAsync(_paymentTokens, _options.GetEffectiveBaseUrl(),
+        var token = await GetValidBearerTokenAsync(_paymentTokens, _options.GetEffectiveBaseUrl(),
             _options.ClientId, _options.ApiKey, null, cancellationToken).ConfigureAwait(false);
-        var headers = BuildAuthHeaders(token, onBehalfOfAccountId);
         string path = relativePathAndQuery.StartsWith("/", StringComparison.Ordinal)
             ? relativePathAndQuery
             : "/" + relativePathAndQuery;
         var uri = new Uri($"{_options.GetEffectiveBaseUrl()}{path}");
 
-        return await _transport.SendJsonAsync(
-            ProviderKey,
-            method,
-            uri,
-            requestBody,
-            requestTypeInfo,
-            responseTypeInfo,
-            headers,
-            cancellationToken).ConfigureAwait(false);
+        return await SendWithTokenAsync(_paymentTokens, token, method, uri, requestBody,
+            requestTypeInfo, responseTypeInfo, onBehalfOfAccountId, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<TResponse> SendWithTokenAsync<TRequest, TResponse>(TokenCache cache, BearerToken token,
+        HttpMethod method, Uri uri, TRequest? body, JsonTypeInfo<TRequest>? requestType, JsonTypeInfo<TResponse> responseType,
+        string? account, CancellationToken ct)
+    {
+        try
+        {
+            return await _transport.SendJsonAsync(ProviderKey, method, uri, body, requestType, responseType,
+                BuildAuthHeaders(token.Value, account), ct).ConfigureAwait(false);
+        }
+        catch (PaymentApiException ex) when (ex.HttpStatusCode == 401)
+        {
+            // A late response must not clear a newer login. Never replay the failed operation.
+            cache.Reject(token);
+            throw;
+        }
     }
 
     private string? ResolveAccount(IProviderPaymentOptions? options, PaymentIdentifiers? payment)
@@ -470,6 +482,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         protected override string? GetChannelTerms(CreatePaymentRequest request) =>
             !_dynamic && request.PaymentMethodCode == null ? "restricted" : null;
 
+        protected override string? GetCorrelationTerm(CreatePaymentRequest request) => request.CustomerId;
+
         public override bool SupportsExplicitProduct(PaymentRouteCriteria criteria) =>
             _dynamic && !string.IsNullOrWhiteSpace(criteria.PaymentMethodCode) &&
             (criteria.PaymentMethod == PaymentMethodType.Any ||
@@ -478,6 +492,8 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request) =>
             request with
             {
+                Metadata = CopyMetadata(request.Metadata) is { } metadata
+                    ? new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(metadata) : null,
                 ProviderRequestId = request.ResolveRequestId() ?? throw new ArgumentException("Reserve a stable Airwallex request ID."),
                 PaymentMethodCode = ResolveCheckoutMethod(request, descriptor, _dynamic)
             };
@@ -519,17 +535,17 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         return PaymentMethodType.Wallet;
     }
 
-    private async Task<string> GetValidBearerTokenAsync(TokenCache cache, string baseUrl,
+    private async Task<BearerToken> GetValidBearerTokenAsync(TokenCache cache, string baseUrl,
         string clientId, string apiKey, string? loginAsAccountId, CancellationToken cancellationToken)
     {
         var cached = cache.Token;
-        if (cached != null && _options.UtcNow() < cached.RefreshAt) return cached.Value;
+        if (cached != null && _options.UtcNow() < cached.RefreshAt) return cached;
 
         await cache.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             cached = cache.Token;
-            if (cached != null && _options.UtcNow() < cached.RefreshAt) return cached.Value;
+            if (cached != null && _options.UtcNow() < cached.RefreshAt) return cached;
 
             var authHeaders = new Dictionary<string, string>
             {
@@ -557,8 +573,19 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             var refreshAt = DateTimeOffset.TryParse(authResp.ExpiresAt, CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal, out var parsedExpiry)
                 ? parsedExpiry.AddSeconds(-60) : _options.UtcNow().AddMinutes(20);
-            cache.Token = new BearerToken(authResp.Token, refreshAt);
-            return authResp.Token;
+            var fresh = new BearerToken(authResp.Token, refreshAt);
+            cache.Publish(fresh);
+            return fresh;
+        }
+        catch (PaymentProtocolException ex)
+        {
+            throw new PaymentProtocolException("Invalid Airwallex authentication response.", ProviderKey,
+                httpStatusCode: ex.HttpStatusCode);
+        }
+        catch (PaymentApiException ex)
+        {
+            throw new PaymentApiException("Airwallex authentication failed.", ProviderKey,
+                ex.HttpStatusCode, SafeErrorCode(ex));
         }
         finally
         {
@@ -599,13 +626,16 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     private PaymentResult MapToPaymentResult(AirwallexPaymentIntentResponse response, string order,
         Money? expected, PaymentIdentifiers identifiers)
     {
-        var (amount, captured, status) = ReadIntent(response, expected?.Currency);
+        var (amount, captured, status, closed) = ReadIntent(response, expected?.Currency);
         if (string.IsNullOrWhiteSpace(response.Id) || response.MerchantOrderId != order || string.IsNullOrWhiteSpace(response.Status) ||
             (expected.HasValue && amount != expected.Value))
             throw new PaymentProtocolException("Airwallex payment does not match the order.", ProviderKey);
         PaymentNextAction nextAction;
-
-        if (response.NextAction is not null && (!string.IsNullOrWhiteSpace(response.NextAction.Url) ||
+        if (closed)
+        {
+            nextAction = PaymentNextAction.None;
+        }
+        else if (response.NextAction is not null && (!string.IsNullOrWhiteSpace(response.NextAction.Url) ||
             !string.IsNullOrWhiteSpace(response.NextAction.QrCode)))
         {
             nextAction = new PaymentNextAction
@@ -640,17 +670,18 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         };
     }
 
-    private (Money Amount, Money? Captured, PaymentStatus Status) ReadIntent(
+    private (Money Amount, Money? Captured, PaymentStatus Status, bool Closed) ReadIntent(
         AirwallexPaymentIntentResponse intent, Currency? originalCurrency = null)
     {
         var amount = ParseMoney(intent.Amount, intent.Currency, originalCurrency);
         Money? captured = intent.CapturedAmount is { } value
             ? ParseMoney(value, intent.Currency, amount.Currency, allowZero: true) : null;
         var status = MapPaymentStatus(intent.Status);
-        // A terminal intent can be partially captured. Older hosts fulfill on Succeeded alone.
+        // A closed intent must not offer another payment, even when the capture needs reconciliation.
+        bool closed = status is PaymentStatus.Succeeded or PaymentStatus.Cancelled or PaymentStatus.Failed;
         if (status == PaymentStatus.Succeeded && captured != amount)
             status = PaymentStatus.Pending;
-        return (amount, captured, status);
+        return (amount, captured, status, closed);
     }
 
     private static PaymentStatus MapPaymentStatus(string? status) => status?.ToUpperInvariant() switch

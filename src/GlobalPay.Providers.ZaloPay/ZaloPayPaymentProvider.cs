@@ -42,6 +42,7 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             DisplayName = "ZaloPay E-Wallet (Vietnam)",
             Priority = options.Priority,
             SupportedCountries = new[] { "VN" },
+            HasFixedPaymentCurrencies = true,
             SupportedCurrencies = new[] { Currency.VND },
             Methods = BuildMethods(options),
             SupportedWalletBrands = new[] { "zalopay" }
@@ -69,11 +70,12 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         var requestId = request.ResolveRequestId();
         if (request.Binding != null && string.IsNullOrWhiteSpace(request.ProviderOrderId))
             throw new ArgumentException("Reserve app_trans_id before gateway submission.", nameof(request));
-        long appTime = zpOptions?.ExplicitAppTimeMs ?? _options.UtcNow().ToUnixTimeMilliseconds();
+        long appTime = ResolveCreateTime(_options.UtcNow(), zpOptions?.ExplicitAppTimeMs);
         long amount = request.Amount.ToMinorUnits();
         string appTransId = request.ProviderOrderId ?? FormatAppTransId(requestId ?? request.MerchantOrderId, appTime);
         ValidateOrderId(appTransId, appTime);
         string appUser = string.IsNullOrWhiteSpace(request.CustomerId) ? _options.DefaultAppUser : request.CustomerId!;
+        if (string.IsNullOrWhiteSpace(appUser)) throw new ArgumentException("ZaloPay requires app_user.");
         string itemsJson = string.IsNullOrWhiteSpace(zpOptions?.ItemsJson) ? "[]" : zpOptions!.ItemsJson!;
 
         var (bankCode, embedDataJson, methodCode, _) = SelectMethod(request, zpOptions, Descriptor,
@@ -175,6 +177,15 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         return id;
     }
 
+    private static long ResolveCreateTime(DateTimeOffset now, long? supplied)
+    {
+        var current = now.ToUnixTimeMilliseconds();
+        if (supplied.HasValue && VietnamDate(supplied.Value) != VietnamDate(current))
+            throw new ArgumentException("Explicit app_time must fall on the current Vietnam date.",
+                nameof(ZaloPayPaymentOptions.ExplicitAppTimeMs));
+        return supplied ?? current;
+    }
+
     private static void ValidateOrderId(string id, long time)
     {
         if (!HasDatePrefix(id) || id.Length > 40 ||
@@ -192,7 +203,10 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
 
         if (request.ProviderOptions is not (null or ZaloPayPaymentOptions)) throw new ArgumentException("Expected ZaloPay options.");
-        string appTransId = request.ResolveOrderId(ProviderKey) ?? request.MerchantOrderId;
+        string appTransId = request.ResolveOrderId(ProviderKey) ??
+            (request.Payment?.PaymentAttemptId == null ? request.MerchantOrderId :
+                throw new ArgumentException("An identified payment attempt requires its original ProviderOrderId.",
+                    nameof(request.ProviderOrderId)));
         if (string.IsNullOrWhiteSpace(appTransId)) throw new ArgumentException("An app_trans_id is required.");
         string mac = ComputeQueryOrderMac(_options.Key1, _options.AppId, appTransId);
 

@@ -53,7 +53,7 @@ public static partial class Examples
         {
             ProviderKey = Key, UseSandbox = Sandbox, PartnerCode = secret("partner-code"),
             AccessKey = secret("access-key"), SecretKey = secret("secret-key"),
-            DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect
+            DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect, RequireCheckoutUrls = true
         }).Build();
     }
 
@@ -144,7 +144,8 @@ Authorize the registration key on the server. After a timeout, restore the origi
 public static partial class Examples
 {
     public static void FromDatabase<TStore>(IServiceCollection services,
-        Func<IServiceProvider, TStore> open) where TStore : class, IPaymentConfigurationStore
+        Func<IServiceProvider, TStore> open, Action<PaymentCacheTrace>? cache = null,
+        Action<PaymentStoreReadTrace>? reads = null) where TStore : class, IPaymentConfigurationStore
     {
         services.AddScoped(open);
         services.AddGlobalPay()
@@ -156,6 +157,7 @@ public static partial class Examples
                 // Opt in to five minutes of caching. Omit for independent reads on every operation.
                 MetadataLifetime = TimeSpan.FromMinutes(5),
                 MaxConcurrentMetadataReads = 16, MaxConcurrentLoads = 16,
+                OnCacheResolved = cache, OnStoreReadCompleted = reads,
                 LoadTimeout = TimeSpan.FromSeconds(10)
             });
     }
@@ -199,6 +201,18 @@ With the default `MetadataLifetime = 0`, an explicit key and no retries or concu
 
 Use `RecoverAsync` with the original binding even if the active route changed. Immediate revocation requires both per-operation checks and authoritative reads. A cold or evicted entry cannot rely on a lagging replica. With a positive lifetime, deliver committed changes to every node. A missed event can leave the previous revision usable until expiry. See the [deployment checks](docs/dynamic-multi-merchant.md#部署与失效验收) in Chinese.
 
+### Cache and checkout diagnostics
+
+`MaxEntries` defaults to 1,024 distinct tenant, environment and registration key combinations per gateway. At capacity the cache favors older idle entries among up to eight candidates. It scans for another victim if sampling fails. Active reads and loads stay pinned. Idle sweeps still run on access at `IdleLifetime` intervals. Eviction can recreate a provider at the same revision. Size the cache for the working set and available memory.
+
+| Signal | How to use it |
+| --- | --- |
+| `MetadataHit`, `ProviderHit`, `MetadataJoined`, `LoadJoined` in `OnCacheResolved` | Count hits separately from requests waiting on a shared task. The callback runs once after each external resolution. Exclude metadata-only lookups from the provider hit rate |
+| `Entries`, `IdleEvictions`, `CapacityEvictions`, `CapacityRejected` | A full cache with every entry busy still raises `MERCHANT_STORE_UNAVAILABLE`. Use `CapacityRejected` to distinguish this condition from a store outage |
+| `Attempts`, `Elapsed`, `ErrorCode` | Track revision retries and resolution p95 and p99. Resolution time excludes payment HTTP. Count actual store reads and queue time with `OnStoreReadCompleted`. Keep both callbacks fast and thread safe |
+
+`GetPaymentMethodsReportAsync` reports the number of active authorized registrations excluded by environment or invariant currency limits in `PrefilteredCount`. Directory validation and revision invalidation still run. MoMo and ZaloPay declare fixed currencies. Third parties should set `HasFixedPaymentCurrencies` only for exhaustive limits across products and revisions. Dynamic products still use the provider. Both bound and aggregate method queries reject conflicting amounts and currencies. Automatic routing now distinguishes `PAYMENT_ROUTE_NOT_FOUND` from `PAYMENT_ROUTE_AMBIGUOUS`.
+
 ## Select, reserve, submit and query
 
 Derive a `PaymentScope` from server-side authorization, for example `new PaymentScope(PaymentScope.DefaultTenant, true, new[] { new PaymentProviderKey("awx-hk") })`. An empty allowlist grants no keys. Omitting it allows the entire tenant and environment. Never accept executable bindings from clients.
@@ -241,11 +255,20 @@ The prepared `choice.Request` contains the effective product and all IDs known b
 
 | Channel | Additional fields from the prepared `choice.Request` |
 | --- | --- |
-| MoMo | `((MomoPaymentOptions)r.ProviderOptions!).AutoCapture`. Preserve `false` for manual capture, including across restarts |
-| ZaloPay | `r.ReturnUrl` includes the effective embedded redirect. Keep `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`, required extension fields and `app_trans_id` |
-| Airwallex | Original connected account, stable request ID, product and, after creation, PaymentIntent ID |
+| MoMo | `((MomoPaymentOptions)r.ProviderOptions!).AutoCapture`. Preserve `false` for manual capture and keep the original `ExtraData` |
+| ZaloPay | `r.ReturnUrl` includes the effective embedded redirect. Keep `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`, required extension fields, effective `app_user` and `app_trans_id` |
+| Airwallex | Original connected account, stable request ID, `CustomerId`, product and, after creation, PaymentIntent ID |
 
-Here `r` is the prepared request. When restoring a known unsent attempt, submit the original `PaymentSelection` with its stored terms intact. Earlier preview fingerprints for MoMo and ZaloPay cannot prove these terms. Submission fails with `PAYMENT_ROUTE_CHANGED`. Keep the fingerprint and reconcile using the [migration guide](MIGRATION.md). Never bypass the check by stripping it and submitting directly by binding.
+Here `r` is the prepared request. Establish whether the attempt was sent. Keep the complete `PaymentSelection` for any unsent attempt. Airwallex with a supplied customer, MoMo with nonempty `ExtraData` and ZaloPay with its effective user require newer fingerprints. Pause submission if an old reservation cannot establish these values. Follow the [migration guide](MIGRATION.md). Never strip the fingerprint to resubmit. Airwallex snapshots metadata at preparation. The fingerprint does not cover every display or extension field. Log only approved fields and avoid expanding request objects.
+
+**Original payments.** MoMo and ZaloPay queries with `Payment.PaymentAttemptId` require the original channel order ID in `Payment.ProviderOrderId` or top-level `ProviderOrderId`. They must agree when both are present. Missing IDs raise `ArgumentException` before HTTP. The legacy scalar query retains its merchant order fallback.
+
+**Channel recovery.**
+
+- Airwallex success, cancellation and failure carry no payment action. A 401 invalidates only the rejected bearer. The next call logs in again. No request is automatically replayed. See [authentication errors](https://www.airwallex.com/docs/api/errors).
+- After an interrupted Airwallex creation, query by intent ID on the original binding when available. With only a request ID, verify the same account, original payload, exclusive execution and [channel idempotency conditions](https://www.airwallex.com/docs/payments/get-started/using-payments-intent-api). Only then may the host explicitly recover the create result using the original UUID and identical parameters. Otherwise leave it unresolved.
+- The MoMo quickstart enables `RequireCheckoutUrls` to check that order overrides and defaults supply both URLs. The default is off for existing integrations. External merchants still need a trusted notification endpoint. Do not fulfill on `Authorized`. The host handles confirmation or cancellation for manual capture.
+- ZaloPay checks the [current date in Vietnam](https://docs.zalopay.vn/docs/specs/order-create/) for new orders. Inject `UtcNow` for tests. `ExplicitAppTimeMs` cannot backdate an order.
 
 ### Recover an order from stored fields
 
@@ -374,6 +397,8 @@ public static partial class Examples
 An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_id` even after midnight in Vietnam. Keep unconfirmed amounts reserved. `ConfirmedAmount` is `null` if the channel does not confirm an amount. The [SQLite host](samples/Host/ZaloPayHost.cs) demonstrates reservations, restart recovery, deduplication and migration of legacy partitions.
 
 The SQLite host ignores weaker observations after success, failure or expiry and removes stale payment actions. Verified success can still settle an attempt. Two successful attempts for one business order create one fulfillment entry and a `duplicate_payments` record for the host to review. If two attempts claim one settlement in the same scope, the second claim goes to `settlement_conflicts` and cannot trigger fulfillment. Check for existing conflicts before upgrading the sample database.
+
+Conflicting final outcomes for one refund create a `refund_reviews` record in the SQLite example. It marks the refund `Review`, blocks new refunds for that attempt and throws `InvalidOperationException`. The host must review the evidence and reconcile any requests already sent.
 
 ## Notifications
 

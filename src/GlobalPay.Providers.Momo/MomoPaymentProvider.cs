@@ -42,6 +42,7 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
             DisplayName = "MoMo E-Wallet (Vietnam)",
             Priority = options.Priority,
             SupportedCountries = new[] { "VN" },
+            HasFixedPaymentCurrencies = true,
             SupportedCurrencies = new[] { Currency.VND },
             Methods = BuildMethods(options),
             SupportedWalletBrands = new[] { "momo" }
@@ -76,6 +77,8 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
             ? request.NotifyUrl!
             : _options.DefaultIpnUrl;
         string requestType = SelectRequestType(request, momoExt, Descriptor, _options.DefaultRequestType);
+        if (_options.RequireCheckoutUrls && (string.IsNullOrWhiteSpace(ipnUrl) || string.IsNullOrWhiteSpace(redirectUrl)))
+            throw new ArgumentException("MoMo checkout requires both IPN and redirect URLs.", nameof(request));
         string extraData = momoExt.ExtraData ?? string.Empty;
         string orderInfo = string.IsNullOrWhiteSpace(request.Description)
             ? $"Payment for order {request.MerchantOrderId}"
@@ -170,7 +173,10 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
         if (request.ProviderTransactionId is { } legacy && request.Payment?.ProviderTransactionId is { } confirmed && legacy != confirmed)
             throw new ArgumentException("Conflicting settlement transaction IDs.", nameof(request));
 
-        string orderId = request.ResolveOrderId(ProviderKey) ?? request.MerchantOrderId;
+        string orderId = request.ResolveOrderId(ProviderKey) ??
+            (request.Payment?.PaymentAttemptId == null ? request.MerchantOrderId :
+                throw new ArgumentException("An identified payment attempt requires its original ProviderOrderId.",
+                    nameof(request.ProviderOrderId)));
         if (string.IsNullOrWhiteSpace(orderId)) throw new ArgumentException("MoMo orderId is required.");
         string requestId = Guid.NewGuid().ToString("N");
         string signature = ComputeQuerySignature(
@@ -328,9 +334,13 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
     private sealed class Checkout : PaymentPreparation
     {
         private readonly string _defaultProduct;
+        private readonly bool _needsIpn;
+        private readonly bool _needsRedirect;
         public Checkout(MomoOptions options) : base(options.DefaultIpnUrl, options.DefaultRedirectUrl)
         {
             _defaultProduct = options.DefaultRequestType;
+            _needsIpn = options.RequireCheckoutUrls && string.IsNullOrWhiteSpace(options.DefaultIpnUrl);
+            _needsRedirect = options.RequireCheckoutUrls && string.IsNullOrWhiteSpace(options.DefaultRedirectUrl);
             RequiresExternalCallback = true;
         }
 
@@ -341,8 +351,14 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
         protected override string GetChannelTerms(CreatePaymentRequest request) =>
             GetOptions(request.ProviderOptions).AutoCapture ? "auto" : "manual";
 
+        protected override string? GetCorrelationTerm(CreatePaymentRequest request) =>
+            GetOptions(request.ProviderOptions).ExtraData is { Length: > 0 } value ? value : null;
+
         public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request)
         {
+            if ((_needsIpn && string.IsNullOrWhiteSpace(request.NotifyUrl)) ||
+                (_needsRedirect && string.IsNullOrWhiteSpace(request.ReturnUrl)))
+                throw new ArgumentException("MoMo checkout requires both IPN and redirect URLs.", nameof(request));
             var options = GetOptions(request.ProviderOptions);
             string product = SelectRequestType(request, options, descriptor, _defaultProduct);
             string order = request.ProviderOrderId ?? request.PaymentAttemptId ?? request.MerchantOrderId;

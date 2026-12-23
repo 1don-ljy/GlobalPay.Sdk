@@ -53,7 +53,7 @@ public static partial class Examples
         {
             ProviderKey = Key, UseSandbox = Sandbox, PartnerCode = secret("partner-code"),
             AccessKey = secret("access-key"), SecretKey = secret("secret-key"),
-            DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect
+            DefaultIpnUrl = ipn, DefaultRedirectUrl = redirect, RequireCheckoutUrls = true
         }).Build();
     }
 
@@ -144,7 +144,8 @@ public static partial class Examples
 public static partial class Examples
 {
     public static void FromDatabase<TStore>(IServiceCollection services,
-        Func<IServiceProvider, TStore> open) where TStore : class, IPaymentConfigurationStore
+        Func<IServiceProvider, TStore> open, Action<PaymentCacheTrace>? cache = null,
+        Action<PaymentStoreReadTrace>? reads = null) where TStore : class, IPaymentConfigurationStore
     {
         services.AddScoped(open);
         services.AddGlobalPay()
@@ -156,6 +157,7 @@ public static partial class Examples
                 // 示例启用 5 分钟缓存。省略此项时每次操作独立读取。
                 MetadataLifetime = TimeSpan.FromMinutes(5),
                 MaxConcurrentMetadataReads = 16, MaxConcurrentLoads = 16,
+                OnCacheResolved = cache, OnStoreReadCompleted = reads,
                 LoadTimeout = TimeSpan.FromSeconds(10)
             });
     }
@@ -199,6 +201,18 @@ public static partial class Examples
 
 数据库商户也用 `RecoverAsync` 恢复原绑定，避免按当前配置重新路由。立即撤销需同时满足逐次校验和权威读取。冷启动、淘汰后不能依赖可能落后的副本。限时缓存的每个节点都应在配置事务提交后消费失效事件，漏收时可能用旧值直至到期。参见[部署验收](docs/dynamic-multi-merchant.md#部署与失效验收)。
 
+### 缓存与聚合诊断
+
+`MaxEntries` 默认 1,024，统计单个网关内不同的租户、环境、注册键组合。满载时在最多 8 个候选中优先淘汰较久未使用的空闲项。抽样无法确定可用项时再扫描，其间不淘汰在途读取或加载。空闲清理仍按 `IdleLifetime` 周期触发。缓存淘汰可能导致同版本实例重建。请按工作集和内存预算调整容量。
+
+| 观测 | 建议处理 |
+| --- | --- |
+| `OnCacheResolved` 的 `MetadataHit`、`ProviderHit`、`MetadataJoined`、`LoadJoined` | 分开统计命中和合并等待。外部解析结束后回调一次。只读取元数据时不统计实例命中率 |
+| `Entries`、`IdleEvictions`、`CapacityEvictions`、`CapacityRejected` | 容量用尽且所有条目被占用时，仍抛出 `MERCHANT_STORE_UNAVAILABLE`。用 `CapacityRejected` 区分容量问题与 Store 故障 |
+| `Attempts`、`Elapsed`、`ErrorCode` | 跟踪版本重试和解析 p95、p99。解析耗时不含支付 HTTP。用 `OnStoreReadCompleted` 统计实际读取及排队。两个回调都应快速返回且能并发执行 |
+
+`GetPaymentMethodsReportAsync` 的 `PrefilteredCount` 统计已授权且启用的商户中，环境或固定币种明确不匹配的数量。目录分页、授权和版本失效仍执行。MoMo 和 ZaloPay 声明固定币种。第三方渠道仅在所有产品和版本均满足同一币种限制时设置 `HasFixedPaymentCurrencies`。动态产品仍查询渠道。聚合与按绑定查询均拒绝金额和币种冲突。自动路由无匹配时返回 `PAYMENT_ROUTE_NOT_FOUND`，存在歧义时返回 `PAYMENT_ROUTE_AMBIGUOUS`。
+
 ## 选商户、预留、下单和查单
 
 服务端授权后构造 `PaymentScope`，例如 `new PaymentScope(PaymentScope.DefaultTenant, true, new[] { new PaymentProviderKey("awx-hk") })`。允许列表为空时禁止所有键，省略时允许整个租户和环境。不要从客户端接收可直接执行的绑定。
@@ -241,11 +255,20 @@ public static partial class Examples
 
 | 渠道 | 从准备后的 `choice.Request` 额外保留 |
 | --- | --- |
-| MoMo | `((MomoPaymentOptions)r.ProviderOptions!).AutoCapture`。`false` 表示手动扣款，不能因丢字段改成默认的 `true` |
-| ZaloPay | `r.ReturnUrl` 已包含嵌入的有效回跳地址。另存 `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`、所需扩展字段与 `app_trans_id` |
-| Airwallex | 原代收账户、稳定请求号、有效产品，成功建单后补存 PaymentIntent ID |
+| MoMo | `((MomoPaymentOptions)r.ProviderOptions!).AutoCapture`。手动扣款保留 `false`，另存原 `ExtraData` |
+| ZaloPay | `r.ReturnUrl` 已包含嵌入的有效回跳地址。另存 `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`、所需扩展字段、实际 `app_user` 和 `app_trans_id` |
+| Airwallex | 原代收账户、稳定请求号、`CustomerId` 和产品，成功建单后补存 PaymentIntent ID |
 
-表中 `r` 指准备后的请求。使用下单前已保存的条件恢复时，提交原 `PaymentSelection`，不要用新配置覆盖原请求。MoMo 与 ZaloPay 在旧预览版生成的指纹无法证明这些条件，提交会返回 `PAYMENT_ROUTE_CHANGED`。不要删掉指纹改走按绑定直接提交。按[迁移指南](MIGRATION.md)核对历史预留。
+表中 `r` 指准备后的请求。恢复前确认是否已经出站。提交未发送的预留时，保留完整 `PaymentSelection`。Airwallex 非空客户字段、MoMo 非空 `ExtraData` 和 ZaloPay 的实际用户需要新版指纹。旧记录无法证明这些内容时，暂停提交，按[迁移指南](MIGRATION.md)核对。切勿删指纹重发。Airwallex 准备时复制元数据，指纹不覆盖所有展示或扩展字段。日志只记录允许的字段，切勿展开请求对象。
+
+**原单查询。** MoMo、ZaloPay 的 `Payment.PaymentAttemptId` 一旦提供，须在 `Payment.ProviderOrderId` 或顶层 `ProviderOrderId` 提供原渠道订单号，同时提供时必须一致。缺号会在 HTTP 前抛出 `ArgumentException`。旧标量入口保留业务号回退。
+
+**渠道恢复。**
+
+- Airwallex 返回成功、取消或失败时不再提供支付动作。收到 401 只失效本次使用的令牌，后续调用重新登录，原请求不会自动重发。[认证错误说明](https://www.airwallex.com/docs/api/errors)
+- 如果创建 Airwallex 意图时断连，已拿到意图 ID 就按原绑定查单。仅有请求号时，先核实同一账户、完整原始请求、唯一执行权及[渠道幂等条件](https://www.airwallex.com/docs/payments/get-started/using-payments-intent-api)。条件均满足后，宿主可显式用原 UUID 和原参数恢复创建结果。无法确认时保持待核对。
+- MoMo 快速示例开启 `RequireCheckoutUrls`，检查订单和配置合并后的通知与跳转地址是否齐全。默认关闭以兼容旧接入，外部注册的受信任通知地址要求始终有效。`Authorized` 不触发履约。手动扣款由宿主按签约产品完成确认或取消。
+- ZaloPay 按[越南当日](https://docs.zalopay.vn/docs/specs/order-create/)校验新单。测试可注入 `UtcNow`。`ExplicitAppTimeMs` 不能把昨日订单当成今日新单。
 
 ### 按字段恢复原单
 
@@ -374,6 +397,8 @@ public static partial class Examples
 ZaloPay 受理后保持 `Pending`，跨越越南当地零点仍使用原 `m_refund_id` 查询。未确认的结果保留额度，渠道没有确认金额时 `ConfirmedAmount` 为 `null`。参见 [SQLite 宿主的预留、重启恢复、去重和历史分区迁移](samples/Host/ZaloPayHost.cs)。
 
 SQLite 示例会保留成功、失败或过期状态，迟到的待处理结果无法重新打开付款入口。经验证的成功可以确认原交易。同一订单有两次成功时，第二笔记录在 `duplicate_payments` 供宿主核对，履约发件箱仅保留一条记录。同一分区的两次尝试共用一个成交流水时，第二次会写入 `settlement_conflicts` 供复核，不会触发履约。升级示例数据库前先排查历史冲突。
+
+同一退款出现相互矛盾的终态时，SQLite 示例记录 `refund_reviews`，将退款置为 `Review`，暂停该支付尝试的新退款并抛出 `InvalidOperationException`。请由宿主人工复核。已在冲突发现前发出的请求仍需单独对账。
 
 ## 回调
 

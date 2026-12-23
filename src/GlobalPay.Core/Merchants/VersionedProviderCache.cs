@@ -9,6 +9,8 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
 {
     private sealed class Slot
     {
+        public Slot(PaymentAddress address) => Address = address;
+        public readonly PaymentAddress Address;
         public bool Retired;
         public int Users;
         public long LastUse;
@@ -31,6 +33,8 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     }
 
     private readonly object _maintenance = new();
+    private readonly List<Slot> _members = new();
+    private readonly Random _random = new();
     private int _count;
     private volatile bool _evicting;
     private readonly ConcurrentDictionary<PaymentAddress, Slot> _slots = new();
@@ -70,6 +74,10 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     private static bool Fresh(long now, long since, TimeSpan limit) =>
         limit > TimeSpan.Zero && since != 0 && now >= since && now - since < limit.TotalSeconds * Stopwatch.Frequency;
 
+    // A caller can release a slot after a sweep starts but before that sweep locks it.
+    internal static bool IdleAt(long sweepStarted, long lastUse, TimeSpan lifetime) =>
+        lastUse <= sweepStarted && !Fresh(sweepStarted, lastUse, lifetime);
+
     // A shared read can start before or after the caller reaches the cache.
     private bool ValidFor(Slot slot, long requestedAt) =>
         slot.ValidatedAt >= requestedAt || Fresh(requestedAt, slot.ValidatedAt, _options.MetadataLifetime);
@@ -86,7 +94,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         }
     }
 
-    private Slot Acquire(PaymentAddress address)
+    private Slot Acquire(PaymentAddress address, PaymentCacheTrace? trace)
     {
         if (Fresh(Stopwatch.GetTimestamp(), Volatile.Read(ref _lastSweep), _options.IdleLifetime)
             && TryAcquire(address) is { } hit) return hit;
@@ -99,54 +107,102 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
             if (!Fresh(now, _lastSweep, _options.IdleLifetime))
             {
                 Volatile.Write(ref _lastSweep, now);
-                foreach (var pair in _slots)
+                for (int i = _count - 1; i >= 0; i--)
                 {
-                    lock (pair.Value)
+                    var idle = _members[i];
+                    lock (idle)
                     {
-                        if (pair.Value.CanEvict && !Fresh(now, pair.Value.LastUse, _options.IdleLifetime))
-                            Remove(pair.Key, pair.Value);
+                        if (idle.CanEvict && IdleAt(now, idle.LastUse, _options.IdleLifetime))
+                        {
+                            RemoveAt(i);
+                            if (trace != null) trace.IdleEvictions++;
+                        }
                     }
                 }
             }
 
             if (TryAcquire(address) is { } current) return current;
-            if (_count >= _options.MaxEntries) EvictOldest(address.ProviderKey);
-            var slot = new Slot { Users = 1 };
+            if (_count >= _options.MaxEntries)
+            {
+                if (!TryEvict())
+                {
+                    if (trace != null) trace.CapacityRejected = true;
+                    throw MerchantErrors.Unavailable(address.ProviderKey);
+                }
+                if (trace != null) trace.CapacityEvictions++;
+            }
+            var slot = new Slot(address) { Users = 1 };
+            _members.Add(slot);
             _slots[address] = slot;
             _count++;
             return slot;
         }
     }
 
-    private void Remove(PaymentAddress address, Slot slot)
+    // Only _maintenance mutates this dense index. Swap removal keeps sampling O(1) without
+    // adding a global recency list or requiring the hot path to take a second lock.
+    private void RemoveAt(int index)
     {
+        var slot = _members[index];
         slot.Retired = true;
-        _slots.TryRemove(address, out _);
+        _slots.TryRemove(slot.Address, out _);
         _count--;
+        _members[index] = _members[_count];
+        _members.RemoveAt(_count);
     }
 
-    // _maintenance serializes admissions. While choosing a victim, hits that would
-    // pin it must wait outside the slot lock. Already pinned calls can still finish.
-    private void EvictOldest(PaymentProviderKey key)
+    private bool TryEvict()
     {
+        // Sample one address per region. Exact LRU also evicts the next request on every
+        // miss of a cyclic capacity+1 scan. Sampling avoids that deterministic pattern.
+        const int sampleSize = 8;
+        int samples = Math.Min(_count, sampleSize);
+        long oldest = long.MaxValue;
+        int victim = -1;
+        for (int i = 0; i < samples; i++)
+        {
+            int index = _count <= sampleSize ? i :
+                _random.Next((int)((long)i * _count / samples), (int)((long)(i + 1) * _count / samples));
+            var candidate = _members[index];
+            if (Volatile.Read(ref candidate.LastUse) >= oldest) continue;
+            lock (candidate)
+            {
+                if (!candidate.CanEvict || candidate.LastUse >= oldest) continue;
+                oldest = candidate.LastUse;
+                victim = index;
+            }
+        }
+
+        // Hits can still pin or refresh a sampled slot. Recheck before retiring it.
+        if (victim >= 0)
+        {
+            var slot = _members[victim];
+            lock (slot)
+            {
+                if (slot.CanEvict && slot.LastUse == oldest)
+                {
+                    RemoveAt(victim);
+                    return true;
+                }
+            }
+        }
+
+        // A busy sample is not evidence of saturation. Only on this slow path temporarily
+        // defer new pins, checking every slot before rejecting admission.
         _evicting = true;
         try
         {
-            long oldest = long.MaxValue;
-            PaymentAddress? victim = null;
-            foreach (var pair in _slots)
+            for (int i = 0; i < _count; i++)
             {
-                if (Volatile.Read(ref pair.Value.LastUse) >= oldest) continue;
-                lock (pair.Value)
+                var slot = _members[i];
+                lock (slot)
                 {
-                    if (!pair.Value.CanEvict || pair.Value.LastUse >= oldest) continue;
-                    victim = pair.Key;
-                    oldest = pair.Value.LastUse;
+                    if (!slot.CanEvict) continue;
+                    RemoveAt(i);
+                    return true;
                 }
             }
-            if (victim == null) throw MerchantErrors.Unavailable(key);
-            var slot = _slots[victim];
-            lock (slot) Remove(victim, slot);
+            return false;
         }
         finally { _evicting = false; }
     }
@@ -157,9 +213,10 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         return result.Registration;
     }
 
-    internal async Task<IPaymentProvider> GetAsync(PaymentBinding binding, bool activeOnly, CancellationToken ct)
+    internal async Task<IPaymentProvider> GetAsync(PaymentBinding binding, bool activeOnly, CancellationToken ct,
+        bool requireLegacyDescriptor = false)
     {
-        var result = await ResolveAsync(binding.Address, binding, activeOnly, ct).ConfigureAwait(false);
+        var result = await ResolveAsync(binding.Address, binding, activeOnly, ct, requireLegacyDescriptor).ConfigureAwait(false);
         return result.Provider!;
     }
 
@@ -177,15 +234,19 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     }
 
     private async Task<PaymentRegistration?> ReadCachedAsync(Slot slot, PaymentAddress address, long requestedAt,
-        CancellationToken ct)
+        PaymentCacheTrace? trace, CancellationToken ct)
     {
         TaskCompletionSource<PaymentRegistration?> refresh;
         bool owner;
         lock (slot)
         {
             if (slot.Registration is { } current && ValidFor(slot, requestedAt))
+            {
+                if (trace != null) trace.MetadataHit = true;
                 return current;
+            }
             owner = slot.Refreshing == null;
+            if (!owner && trace != null) trace.MetadataJoined = true;
             refresh = slot.Refreshing ??= new TaskCompletionSource<PaymentRegistration?>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -231,21 +292,25 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     }
 
     private async Task<(PaymentRegistration Registration, IPaymentProvider? Provider)> ResolveAsync(
-        PaymentAddress address, PaymentBinding? expected, bool activeOnly, CancellationToken ct)
+        PaymentAddress address, PaymentBinding? expected, bool activeOnly, CancellationToken ct, bool requireLegacyDescriptor = false)
     {
         ct.ThrowIfCancellationRequested();
         var key = address.ProviderKey;
         bool cacheMetadata = _options.MetadataLifetime > TimeSpan.Zero;
-        var slot = Acquire(address);
+        var trace = _options.OnCacheResolved == null ? null : new PaymentCacheTrace();
+        var started = trace == null ? 0 : Stopwatch.GetTimestamp();
+        Slot? slot = null;
         try
         {
+            slot = Acquire(address, trace);
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
+                if (trace != null) trace.Attempts++;
                 // Strict mode must never join a read started before this caller arrived.
                 var requestedAt = cacheMetadata ? Stopwatch.GetTimestamp() : 0;
                 var metadata = cacheMetadata
-                    ? await ReadCachedAsync(slot, address, requestedAt, ct).ConfigureAwait(false)
+                    ? await ReadCachedAsync(slot, address, requestedAt, trace, ct).ConfigureAwait(false)
                     : await Reads.RunAsync(token => _store.GetRevisionAsync(address, token),
                         PaymentStoreReadKind.Metadata, key, ct).ConfigureAwait(false) ?? throw MerchantErrors.NotFound(key);
                 if (metadata == null) continue;
@@ -267,9 +332,20 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                     if (metadata.State == MerchantState.Revoked || (activeOnly && metadata.State != MerchantState.Active))
                         throw MerchantErrors.Disabled(key);
                     if (!_factories.ContainsKey(binding.ChannelKey)) throw MerchantErrors.Invalid(key);
-                    if (expected == null || slot.Provider != null) return (metadata, slot.Provider);
+                    if (requireLegacyDescriptor) PaymentProviderResolver.RequireLegacyDescriptor(metadata);
+                    if (expected == null) return (metadata, null);
+                    if (slot.Provider != null)
+                    {
+                        if (trace != null) trace.ProviderHit = true;
+                        return (metadata, slot.Provider);
+                    }
 
                     owner = slot.Loading == null;
+                    if (trace != null)
+                    {
+                        if (owner) trace.LoadStarted = true;
+                        else trace.LoadJoined = true;
+                    }
                     load = slot.Loading ??= new TaskCompletionSource<IPaymentProvider?>(
                         TaskCreationOptions.RunContinuationsAsynchronously);
                 }
@@ -291,12 +367,33 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
             }
             throw MerchantErrors.Unavailable(key);
         }
+        catch (GlobalPayException ex) when (trace != null)
+        {
+            trace.ErrorCode = ex.ProviderErrorCode;
+            throw;
+        }
+        catch (OperationCanceledException) when (trace != null)
+        {
+            trace.ErrorCode = "CANCELLED";
+            throw;
+        }
         finally
         {
-            lock (slot)
+            if (slot != null)
             {
-                slot.Users--;
-                slot.LastUse = Stopwatch.GetTimestamp();
+                lock (slot)
+                {
+                    slot.Users--;
+                    slot.LastUse = Stopwatch.GetTimestamp();
+                }
+            }
+            if (trace != null)
+            {
+                trace.Entries = Volatile.Read(ref _count);
+                trace.Elapsed = TimeSpan.FromTicks((long)((Stopwatch.GetTimestamp() - started) *
+                    ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency)));
+                try { _options.OnCacheResolved!(trace); }
+                catch (Exception) { /* Diagnostics are best effort and cannot change the outcome. */ }
             }
         }
     }

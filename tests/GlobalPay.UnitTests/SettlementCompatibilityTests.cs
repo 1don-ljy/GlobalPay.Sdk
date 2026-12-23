@@ -56,6 +56,47 @@ public sealed class SettlementCompatibilityTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IdentifiedAttemptCannotFallBackToEarlierOrderWithTheSameAmount(bool momo)
+    {
+        string first = momo ? "business" : "261215_business";
+        string second = momo ? "attempt2" : "261215_attempt2";
+        var handler = new RecordedHttpMessageHandler((_, body, _) =>
+        {
+            var id = body.Contains(second) ? second : first;
+            long transaction = id == first ? 111 : 222;
+            return RecordedHttpMessageHandler.JsonResponse(momo
+                ? $$"""{"orderId":"{{id}}","transId":{{transaction}},"amount":50000,"resultCode":0}"""
+                : $$"""{"return_code":1,"amount":50000,"zp_trans_id":{{transaction}}}""");
+        });
+        using var client = new HttpClient(handler);
+        var gateway = Gateway(client);
+        var binding = await gateway.BindingAsync(momo ? PaymentProviders.Momo : PaymentProviders.ZaloPay);
+        var attempt = new PaymentIdentifiers
+        {
+            Binding = binding, ProviderKey = binding.ProviderKey, MerchantOrderId = first, PaymentAttemptId = "attempt2"
+        };
+        var request = new QueryPaymentRequest { MerchantOrderId = first, Payment = attempt, ExpectedAmount = Money.Vnd(50000) };
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => gateway.QueryPaymentAsync(binding, request));
+        Assert.Equal(nameof(request.ProviderOrderId), error.ParamName);
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.QueryPaymentAsync(binding, request with
+        {
+            Payment = attempt with { ProviderOrderId = second }, ProviderOrderId = first
+        }));
+        Assert.Empty(handler.Requests);
+        foreach (var valid in new[] { request with { ProviderOrderId = second },
+            request with { Payment = attempt with { ProviderOrderId = second } } })
+        {
+            var result = await gateway.QueryPaymentAsync(binding, valid);
+            Assert.Equal("222", result.Identifiers!.ProviderTransactionId);
+            Assert.Equal("attempt2", result.Identifiers.PaymentAttemptId);
+        }
+        var legacy = await gateway.QueryPaymentAsync(binding, request with { Payment = null });
+        Assert.Equal("111", legacy.Identifiers!.ProviderTransactionId);
+    }
+
+    [Theory]
     [InlineData(true, true)]
     [InlineData(true, false)]
     [InlineData(false, true)]

@@ -89,6 +89,8 @@ public sealed class ZaloPayOptions
 /// </summary>
 public sealed record ZaloPayPaymentOptions : IProviderPaymentOptions
 {
+    public override string ToString() => nameof(ZaloPayPaymentOptions);
+
     public PaymentProviderKey ProviderKey => PaymentProviders.ZaloPay;
 
     /// <summary>
@@ -107,7 +109,7 @@ public sealed record ZaloPayPaymentOptions : IProviderPaymentOptions
     public string? ItemsJson { get; init; }
 
     /// <summary>
-    /// Optional explicit app_time (Unix timestamp in milliseconds). Useful for deterministic testing.
+    /// Optional Unix milliseconds within the current Vietnam day. Set UtcNow to control the day in tests.
     /// </summary>
     public long? ExplicitAppTimeMs { get; init; }
 }

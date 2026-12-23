@@ -108,7 +108,10 @@ public sealed record PaymentRegistration
     }
 }
 
-public sealed record PaymentSelection(PaymentBinding Binding, long Revision, CreatePaymentRequest Request);
+public sealed record PaymentSelection(PaymentBinding Binding, long Revision, CreatePaymentRequest Request)
+{
+    public override string ToString() => $"PaymentSelection(Revision={Revision})";
+}
 
 internal static class MerchantErrors
 {

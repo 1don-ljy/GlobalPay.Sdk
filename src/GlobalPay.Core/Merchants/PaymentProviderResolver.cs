@@ -115,7 +115,8 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
         return await _cache.ReadAsync(address, ct).ConfigureAwait(false);
     }
 
-    internal async Task<IPaymentProvider> GetAsync(PaymentBinding binding, bool activeOnly, CancellationToken ct)
+    internal async Task<IPaymentProvider> GetAsync(PaymentBinding binding, bool activeOnly, CancellationToken ct,
+        bool requireLegacyDescriptor = false)
     {
         if (binding == null) throw new ArgumentNullException(nameof(binding));
         await ValidateAsync(ct).ConfigureAwait(false);
@@ -125,10 +126,19 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
             if (fixedMetadata.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
             if (fixedMetadata.State == MerchantState.Revoked || (activeOnly && fixedMetadata.State != MerchantState.Active))
                 throw MerchantErrors.Disabled(binding.ProviderKey);
+            if (requireLegacyDescriptor) RequireLegacyDescriptor(fixedMetadata);
             return item.Provider;
         }
         if (_cache == null) throw MerchantErrors.NotFound(binding.ProviderKey);
-        return await _cache.GetAsync(binding, activeOnly, ct).ConfigureAwait(false);
+        return await _cache.GetAsync(binding, activeOnly, ct, requireLegacyDescriptor).ConfigureAwait(false);
+    }
+
+    // Only a legacy directory descriptor could have selected a route without issuing a fingerprint.
+    // Check the registration used by this resolution, not the factory's richer provider descriptor.
+    internal static void RequireLegacyDescriptor(PaymentRegistration registration)
+    {
+        if (registration.Descriptor.Preparation != null)
+            throw new GlobalPayException("Missing reserved payment terms.", registration.Binding.ProviderKey, "PAYMENT_ROUTE_CHANGED");
     }
 
     internal async Task<IReadOnlyList<PaymentRegistration>> ListAsync(PaymentScope scope, CancellationToken ct)

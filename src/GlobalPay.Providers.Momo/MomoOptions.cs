@@ -45,6 +45,10 @@ public sealed class MomoOptions
     /// </summary>
     public string DefaultIpnUrl { get; set; } = string.Empty;
 
+    /// <summary>Require both IPN and redirect URLs for this merchant's checkout products.
+    /// The default is false for compatibility. External registrations always require a trusted IPN endpoint.</summary>
+    public bool RequireCheckoutUrls { get; set; }
+
     public bool EnableDomesticCard { get; set; }
     public bool EnableInternationalCard { get; set; }
     public bool EnablePayWithMethod { get; set; }
@@ -81,6 +85,8 @@ public sealed class MomoOptions
 /// </summary>
 public sealed record MomoPaymentOptions : IPaymentProductOptions
 {
+    public override string ToString() => nameof(MomoPaymentOptions);
+
     string? IPaymentProductOptions.PaymentMethodCode => RequestType;
     public PaymentProviderKey ProviderKey => PaymentProviders.Momo;
 
