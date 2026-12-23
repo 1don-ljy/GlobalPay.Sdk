@@ -115,6 +115,27 @@ public sealed class ZaloPayRefundTests
     }
 
     [Fact]
+    public async Task InvalidReservationAmountStopsEvenWhenTheChannelOmitsTheAmount()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) =>
+            RecordedHttpMessageHandler.JsonResponse("""{"return_code":1}"""));
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        var gateway = new PaymentGateway(new[] { provider });
+        var binding = await gateway.BindingAsync(provider.ProviderKey);
+        var request = new QueryRefundRequest
+        {
+            MerchantRefundId = "r", ProviderRefundRequestId = provider.GenerateRefundRequestId("r"),
+            ExpectedAmount = Money.Usd(10)
+        };
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.QueryRefundAsync(binding, request));
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.QueryRefundAsync(request));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            provider.QueryRefundAsync(request with { ExpectedAmount = Money.Vnd(0) }));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async Task GatewayChecksRefundReservationAndOnlyComparesReportedAmounts()
     {
         var json = """{"return_code":1}""";

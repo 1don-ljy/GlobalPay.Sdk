@@ -366,6 +366,11 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
         if (string.IsNullOrWhiteSpace(request.MerchantRefundId)) throw new ArgumentException("A merchant refund ID is required.");
+        if (request.ExpectedAmount is { } reserved)
+        {
+            reserved.EnsurePositive();
+            if (reserved.Currency != Currency.VND) throw new ArgumentException("ZaloPay refunds require VND.", nameof(request));
+        }
         var binding = request.Binding ?? request.Payment?.Binding;
         if ((request.Payment is { } payment && (payment.ProviderKey != ProviderKey || payment.AccountId != null ||
                 (payment.Binding != null && payment.Binding != binding))) ||
