@@ -23,6 +23,15 @@ public sealed class PaymentHttpOptions
             throw new ArgumentException("Configure an absolute HTTPS payment API base URL without credentials, query or fragment.", nameof(value));
     }
 
+    private int _maxResponseBytes = 1024 * 1024;
+
+    /// <summary>Maximum bytes read per response, including HTTP errors, after handler decompression. Default 1 MiB.</summary>
+    public int MaxResponseBytes
+    {
+        get => _maxResponseBytes;
+        set => _maxResponseBytes = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(MaxResponseBytes));
+    }
+
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
     public string UserAgent { get; set; } = "GlobalPay-DotNet-Sdk/2.0";
 
@@ -184,7 +193,6 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
         string? correlation = null;
 #endif
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(_options.Timeout);
         int status = 0;
         string? code = null;
         TResponse? result = default;
@@ -193,10 +201,23 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
             cancellationToken.ThrowIfCancellationRequested();
             using var ownedClient = _createClient?.Invoke();
             var client = ownedClient ?? _httpClient!;
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cts.Token)
+            // Headers-only completion ends HttpClient's timer early. Keep the shorter deadline through the body.
+            var timeout = _options.Timeout;
+            if (client.Timeout != Timeout.InfiniteTimeSpan && (timeout == Timeout.InfiniteTimeSpan || client.Timeout < timeout))
+                timeout = client.Timeout;
+            cts.CancelAfter(timeout);
+            int limit = (int)Math.Min(client.MaxResponseContentBufferSize, _options.MaxResponseBytes);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 .ConfigureAwait(false);
             status = (int)response.StatusCode;
-            string body = response.Content is null ? string.Empty : await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var body = response.Content == null ? string.Empty :
+                await ReadBoundedAsync(response.Content, limit, cts.Token).ConfigureAwait(false);
+            cts.Token.ThrowIfCancellationRequested();
+            if (body == null)
+            {
+                code = "RESPONSE_TOO_LARGE";
+                throw new PaymentApiException($"Response from '{providerKey}' exceeded {limit} bytes.", providerKey, status, code);
+            }
             if (!response.IsSuccessStatusCode)
             {
                 code = "HTTP_ERROR";
@@ -251,6 +272,53 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
                 }
             }
         }
+    }
+
+    // Null means the limit was exceeded. Do not decode, deserialize or retain a prefix on this path.
+    private static async Task<string?> ReadBoundedAsync(HttpContent content, int limit, CancellationToken token)
+    {
+        long? declared = content.Headers.ContentLength;
+        if (declared > limit) return null;
+#if NET8_0_OR_GREATER
+        var stream = await content.ReadAsStreamAsync(token).ConfigureAwait(false);
+#else
+        var stream = await content.ReadAsStreamAsync().ConfigureAwait(false);
+#endif
+        // A legacy response stream may not interrupt an outstanding read on token cancellation.
+        // The response owns the stream and disposes it on every exit.
+        using var stop = token.Register(() =>
+        {
+            try { stream.Dispose(); }
+            catch (Exception) { /* The original cancellation takes precedence. */ }
+        });
+        var bytes = new byte[(int)Math.Min(Math.Min(8192, limit), (declared ?? 8191) + 1)];
+        int count = 0;
+        try
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (count == limit)
+                {
+                    if (await stream.ReadAsync(new byte[1], 0, 1, token).ConfigureAwait(false) != 0) return null;
+                    break;
+                }
+                if (count == bytes.Length) Array.Resize(ref bytes, (int)Math.Min(limit, 2L * count));
+                int read = await stream.ReadAsync(bytes, count, bytes.Length - count, token).ConfigureAwait(false);
+                if (read == 0) break;
+                count += read;
+            }
+        }
+        catch (Exception ex) when (token.IsCancellationRequested && ex is IOException or ObjectDisposedException or HttpRequestException)
+        {
+            throw new OperationCanceledException("Response read cancelled.", ex, token);
+        }
+
+        token.ThrowIfCancellationRequested();
+        // Keep HttpContent's charset and BOM handling on all target frameworks.
+        using var bounded = new ByteArrayContent(bytes, 0, count);
+        bounded.Headers.ContentType = content.Headers.ContentType;
+        return await bounded.ReadAsStringAsync().ConfigureAwait(false);
     }
 
     private static HttpClient CreatePooledHttpClient() =>

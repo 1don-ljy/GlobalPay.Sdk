@@ -17,6 +17,17 @@ try
 #endif
     Console.WriteLine($"Running on .NET {Environment.Version}");
     using var client = new HttpClient(new RecordedChannel());
+    var limited = new MomoPaymentProvider(new DefaultPaymentHttpTransport(client, new PaymentHttpOptions
+    {
+        MaxResponseBytes = 8
+    }), new MomoOptions { PartnerCode = "p", AccessKey = "a", SecretKey = "s" });
+    try
+    {
+        await limited.QueryPaymentAsync(new QueryPaymentRequest { MerchantOrderId = "order" });
+        throw new InvalidOperationException("Oversized response accepted.");
+    }
+    catch (PaymentApiException error) when (error.ProviderErrorCode == "RESPONSE_TOO_LARGE" && error.RawResponseBody == null) { }
+
     var builder = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client));
     Configure(builder);
     await Exercise(builder.Build());
