@@ -35,6 +35,10 @@ public sealed record RefundIdentifiers
 
 public sealed record QueryRefundRequest
 {
+    /// <summary>Original payment identity, including the bound account and channel order ID when available.</summary>
+    public PaymentIdentifiers? Payment { get; init; }
+    /// <summary>Reserved refund amount. Compare only when the channel returns an amount.</summary>
+    public Money? ExpectedAmount { get; init; }
     public PaymentBinding? Binding { get; init; }
     public required string MerchantRefundId { get; init; }
     public required string ProviderRefundRequestId { get; init; }

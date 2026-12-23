@@ -172,9 +172,20 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
         if (binding == null) throw new ArgumentNullException(nameof(binding));
         if (request == null) throw new ArgumentNullException(nameof(request));
         if (request.Binding != null && request.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
+        ValidateIdentity(binding, null, request.Payment);
+        request.ExpectedAmount?.EnsurePositive();
+        if (string.IsNullOrWhiteSpace(request.MerchantRefundId) || string.IsNullOrWhiteSpace(request.ProviderRefundRequestId) ||
+            (request.ProviderRefundId != null && string.IsNullOrWhiteSpace(request.ProviderRefundId)))
+            throw new ArgumentException("Original refund identifiers are required.", nameof(request));
         var provider = await RequireAsync<IRefundQueryProvider>(binding, false, cancellationToken).ConfigureAwait(false);
         var result = await provider.QueryRefundAsync(request, cancellationToken).ConfigureAwait(false);
-        return result with { Identifiers = BindRefund(binding, result.Identifiers)! };
+        var ids = result.Identifiers;
+        if (ids.MerchantRefundId != request.MerchantRefundId || ids.ProviderRefundRequestId != request.ProviderRefundRequestId ||
+            (request.ProviderRefundId != null && ids.ProviderRefundId != null && request.ProviderRefundId != ids.ProviderRefundId) ||
+            (request.Payment?.ProviderOrderId is { } original && ids.Payment?.ProviderOrderId is { } order && original != order) ||
+            (request.ExpectedAmount is { } expected && result.ConfirmedAmount is { } amount && amount != expected))
+            throw new PaymentProtocolException("Refund query does not match the reservation.", binding.ProviderKey);
+        return result with { Identifiers = BindRefund(binding, ids)! };
     }
 
     public async Task<WebhookNotification> VerifyNotificationAsync(PaymentBinding binding, WebhookRawContext context,

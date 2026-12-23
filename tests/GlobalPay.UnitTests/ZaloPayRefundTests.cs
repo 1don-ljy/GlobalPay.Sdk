@@ -56,6 +56,34 @@ public sealed class ZaloPayRefundTests
     }
 
     [Fact]
+    public async Task GatewayChecksRefundReservationAndOnlyComparesReportedAmounts()
+    {
+        var json = """{"return_code":1}""";
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(json));
+        using var client = new HttpClient(handler);
+        var provider = Create(client);
+        var gateway = new PaymentGateway(new[] { provider });
+        var binding = await gateway.BindingAsync(provider.ProviderKey);
+        var query = new QueryRefundRequest
+        {
+            MerchantRefundId = "r", ProviderRefundRequestId = provider.GenerateRefundRequestId("r"),
+            ExpectedAmount = Money.Vnd(50000)
+        };
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.QueryRefundAsync(binding, query with
+        {
+            Payment = new PaymentIdentifiers { ProviderKey = PaymentProviders.Momo }
+        }));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            gateway.QueryRefundAsync(binding, query with { ExpectedAmount = Money.Vnd(0) }));
+        Assert.Empty(handler.Requests);
+        Assert.Null((await gateway.QueryRefundAsync(binding, query)).ConfirmedAmount);
+        json = """{"return_code":1,"amount":50001}""";
+        await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.QueryRefundAsync(binding, query));
+        json = """{"return_code":1,"amount":50000}""";
+        Assert.Equal(query.ExpectedAmount, (await gateway.QueryRefundAsync(binding, query)).ConfirmedAmount);
+    }
+
+    [Fact]
     public async Task TimeoutThenRestartAfterVietnamMidnightUsesOnlyPersistedId()
     {
         var handler = new RecordedHttpMessageHandler((req, _, _) => req.RequestUri!.AbsolutePath == "/v2/refund"
