@@ -197,14 +197,14 @@ public sealed class HostLifecycleTests : IDisposable
         Assert.Equal(2L, Scalar("SELECT count(*) FROM attempts WHERE settlement='777'"));
     }
 
-    private sealed class DelayedCreate(HttpMessageHandler inner) : DelegatingHandler(inner)
+    private sealed class DelayedRequest(HttpMessageHandler inner, string path) : DelegatingHandler(inner)
     {
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
-            if (request.RequestUri!.AbsolutePath == "/v2/create")
+            if (request.RequestUri!.AbsolutePath == path)
             {
                 Started.TrySetResult();
                 await Release.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
@@ -218,7 +218,7 @@ public sealed class HostLifecycleTests : IDisposable
     [InlineData(false)]
     public async Task LateCreateReturnsCommittedStateAndNeverOffersAnotherPayment(bool callback)
     {
-        var delay = new DelayedCreate(_handler);
+        var delay = new DelayedRequest(_handler, "/v2/create");
         using var client = new HttpClient(delay);
         var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
             .AddZaloPay(o => { o.AppId = 42; o.Key1 = "k1"; o.Key2 = "k2"; o.UtcNow = () => _now; }).Build();
@@ -359,6 +359,56 @@ public sealed class HostLifecycleTests : IDisposable
         Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConcurrentReplacementWaitsForARecheckOfReleasedFunds(bool conflicting)
+    {
+        var host = await Paid();
+        await host.RefundAsync("attempt", "r", Money.Vnd(50000));
+        _refundCode = -14;
+        Assert.Equal(RefundStatus.Failed, await host.ReconcileAsync("r"));
+
+        var delay = new DelayedRequest(_handler, "/v2/query_refund");
+        using var client = new HttpClient(delay);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddZaloPay(o => { o.AppId = 42; o.Key1 = "k1"; o.Key2 = "k2"; o.UtcNow = () => _now; }).Build();
+        var check = new ZaloPayHost(gateway, Binding, _path).ReconcileAsync("r");
+        await delay.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // A faster recheck must not remove the marker for the delayed one.
+        Assert.Equal(RefundStatus.Failed, await Restart().ReconcileAsync("r"));
+        var concurrent = await Record.ExceptionAsync(() => Restart().RefundAsync("attempt", "other", Money.Vnd(50000)));
+        if (conflicting) _refundLookup = """{"return_code":1,"refund_id":101,"amount":50000}""";
+        delay.Release.SetResult();
+        if (conflicting)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => check);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => host.RefundAsync("attempt", "next", Money.Vnd(50000)));
+        }
+        else Assert.Equal(RefundStatus.Failed, await check);
+        Assert.IsType<InvalidOperationException>(concurrent);
+        Assert.Equal(0L, Scalar("SELECT count(*) FROM refund_checks"));
+        Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
+        if (!conflicting)
+            Assert.Equal(RefundStatus.Pending, await Restart().RefundAsync("attempt", "other", Money.Vnd(50000)));
+    }
+
+    [Fact]
+    public async Task InterruptedCheckRequiresReviewBeforeReleasedFundsAreReused()
+    {
+        var host = await Paid();
+        await host.RefundAsync("attempt", "r", Money.Vnd(50000));
+        _refundCode = -14;
+        Assert.Equal(RefundStatus.Failed, await host.ReconcileAsync("r"));
+        // Simulate a crash between sending the query and persisting its result.
+        Scalar("INSERT INTO refund_checks(scope,refund,check_id) SELECT scope,refund,'interrupted' FROM refunds; SELECT 1");
+        var restarted = Restart();
+        Assert.Equal(RefundStatus.Failed, await restarted.ReconcileAsync("r"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.RefundAsync("attempt", "next", Money.Vnd(50000)));
+        Assert.Equal("interrupted", Scalar("SELECT check_id FROM refund_checks"));
+        Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
+    }
+
     [Fact]
     public async Task WrongMerchantRefundReferenceFreezesTheReservedAttempt()
     {
@@ -379,6 +429,7 @@ public sealed class HostLifecycleTests : IDisposable
         _lookupTimeout = true;
         var error = await Assert.ThrowsAsync<PaymentApiException>(() => host.ReconcileAsync("r"));
         Assert.Equal("TIMEOUT", error.ProviderErrorCode);
+        Assert.Equal(0L, Scalar("SELECT count(*) FROM refund_checks"));
         Assert.Equal("Pending", Scalar("SELECT state FROM refunds"));
         Assert.Equal(0L, Scalar("SELECT count(*) FROM refund_reviews"));
         _lookupTimeout = false;

@@ -39,6 +39,9 @@ public sealed class ZaloPayHost
             CREATE TABLE IF NOT EXISTS refunds(
                 scope TEXT, refund TEXT, attempt TEXT, request TEXT, amount INTEGER, state TEXT, provider_refund TEXT,
                 PRIMARY KEY(scope,refund), UNIQUE(scope,request));
+            CREATE TABLE IF NOT EXISTS refund_checks(
+                scope TEXT, refund TEXT, check_id TEXT, started_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(scope,refund,check_id));
             CREATE TABLE IF NOT EXISTS refund_reviews(
                 scope TEXT, refund TEXT, prior_state TEXT, observed_state TEXT, observed_refund TEXT,
                 observed_amount INTEGER, code TEXT, subcode TEXT, PRIMARY KEY(scope,refund));
@@ -254,6 +257,12 @@ public sealed class ZaloPayHost
                 """, attempt);
             if (db.Row("SELECT 1 FROM refunds WHERE scope=$scope AND attempt=$p0 AND state='Review' LIMIT 1", attempt) != null)
                 throw ReviewRequired();
+            // A concurrent query may contradict a failure that previously released the balance.
+            if (db.Row("""
+                SELECT 1 FROM refunds JOIN refund_checks USING(scope,refund)
+                WHERE scope=$scope AND attempt=$p0 AND state='Failed' LIMIT 1
+                """, attempt) != null)
+                throw new InvalidOperationException("Reconcile outstanding refund checks before reusing released funds.");
             var held = db.Required("""
                 SELECT COALESCE(SUM(amount),0) FROM refunds
                 WHERE scope=$scope AND attempt=$p0 AND state <> 'Failed'
@@ -295,8 +304,15 @@ public sealed class ZaloPayHost
     public async Task<RefundStatus> ReconcileAsync(string refund)
     {
         object[] row;
+        string checkId = Guid.NewGuid().ToString("N");
         using (var db = Open())
+        {
             row = db.Required("SELECT request,provider_refund,amount FROM refunds WHERE scope=$scope AND refund=$p0", refund);
+            // One durable marker per reader. A faster query cannot release another reader's hold.
+            db.Execute("INSERT INTO refund_checks(scope,refund,check_id) VALUES($scope,$p0,$p1)", refund, checkId);
+            db.Commit();
+        }
+
         RefundQueryResult result;
         try
         {
@@ -315,22 +331,32 @@ public sealed class ZaloPayHost
                 ProviderRefundId = conflict.ObservedRefundId
             };
             return RecordRefund(ids, conflict.ObservedStatus, conflict.RawStatusCode, conflict.RawSubStatusCode,
-                conflict.ObservedAmount, error);
+                conflict.ObservedAmount, checkId, error);
         }
-        return RecordRefund(result.Identifiers, result.Status, result.RawStatusCode, result.RawSubStatusCode, result.ConfirmedAmount);
+        catch
+        {
+            // No conflicting observation was returned. Preserve the previous state, including any pending funds.
+            using var db = Open();
+            db.EndCheck(refund, checkId);
+            db.Commit();
+            throw;
+        }
+        return RecordRefund(result.Identifiers, result.Status, result.RawStatusCode, result.RawSubStatusCode,
+            result.ConfirmedAmount, checkId);
     }
 
     private static InvalidOperationException ReviewRequired(Exception? cause = null) =>
         new("Conflicting refund evidence. Review the original payment before issuing further refunds.", cause);
 
     private RefundStatus RecordRefund(RefundIdentifiers ids, RefundStatus state, string? code, string? sub,
-        Money? confirmed, PaymentProtocolException? conflict = null)
+        Money? confirmed, string? checkId = null, PaymentProtocolException? conflict = null)
     {
         using var db = Open();
         var row = db.Required("""
             SELECT amount,state,provider_refund FROM refunds WHERE scope=$scope AND refund=$p0 AND request=$p1
             """, ids.MerchantRefundId, ids.ProviderRefundRequestId);
         string prior = (string)row[1];
+        if (checkId != null) db.EndCheck(ids.MerchantRefundId, checkId);
         db.Log(null, ids.ProviderRefundRequestId, code, sub);
         bool conflictingFinal = prior is "Succeeded" or "Failed" && state != RefundStatus.Pending && prior != state.ToString();
         if (conflict != null || prior == "Review" || conflictingFinal || (confirmed != null && confirmed != Money.Vnd((long)row[0])) ||
@@ -376,6 +402,9 @@ public sealed class ZaloPayHost
             _transaction = _connection.BeginTransaction(deferred: false);
             _scope = scope;
         }
+
+        public void EndCheck(string refund, string checkId) =>
+            Execute("DELETE FROM refund_checks WHERE scope=$scope AND refund=$p0 AND check_id=$p1", refund, checkId);
 
         public void Log(string? id, string reference, string? code, string? sub) =>
             Execute("INSERT INTO observations VALUES($scope,$p0,$p1,$p2,$p3)", id ?? Guid.NewGuid().ToString("N"), reference, code, sub);
