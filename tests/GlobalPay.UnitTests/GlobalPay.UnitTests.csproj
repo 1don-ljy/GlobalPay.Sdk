@@ -10,7 +10,8 @@
 
   <ItemGroup>
     <Compile Include="../../samples/MomoQuickstart/Checkout.cs" Link="MomoQuickstart/Checkout.cs" />
-    <Compile Include="../../samples/Host/*.cs" Link="Host/%(Filename)%(Extension)" />
+    <Compile Include="../../samples/Host/ZaloPayHost.cs" Link="Host/ZaloPayHost.cs" />
+    <ProjectReference Include="../GlobalPay.CacheNode/GlobalPay.CacheNode.csproj" />
     <PackageReference Include="Microsoft.Data.Sqlite" PrivateAssets="all" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" PrivateAssets="all" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
