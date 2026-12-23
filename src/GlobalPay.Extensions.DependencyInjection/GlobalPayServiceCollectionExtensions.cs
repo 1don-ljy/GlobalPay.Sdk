@@ -121,6 +121,21 @@ public static class GlobalPayServiceCollectionExtensions
         services.AddHttpClient(HttpClientName, client =>
         {
             client.Timeout = Timeout.InfiniteTimeSpan; // Managed per-call by DefaultPaymentHttpTransport
+        }).ConfigurePrimaryHttpMessageHandler((handler, _) =>
+        {
+            // Keep the factory's handler pool and any host-supplied transport.
+            if (handler is HttpClientHandler http)
+            {
+                http.AllowAutoRedirect = false;
+                http.UseCookies = false;
+            }
+#if NET8_0_OR_GREATER
+            else if (handler is SocketsHttpHandler sockets)
+            {
+                sockets.AllowAutoRedirect = false;
+                sockets.UseCookies = false;
+            }
+#endif
         });
 
         services.TryAddSingleton<IPaymentHttpTransport>(sp =>

@@ -243,23 +243,28 @@ public sealed class DefaultPaymentHttpTransport : IPaymentHttpTransport
         }
     }
 
-    private static HttpClient CreatePooledHttpClient()
+    private static HttpClient CreatePooledHttpClient() =>
+        new(CreatePooledHandler(), disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+
+    internal static HttpMessageHandler CreatePooledHandler()
     {
 #if NET8_0_OR_GREATER
-        var handler = new SocketsHttpHandler
+        return new SocketsHttpHandler
         {
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(1),
             MaxConnectionsPerServer = 128,
+            AllowAutoRedirect = false,
+            UseCookies = false,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
         };
-        return new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
 #else
-        var handler = new HttpClientHandler
+        return new HttpClientHandler
         {
+            AllowAutoRedirect = false,
+            UseCookies = false,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
         };
-        return new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
 #endif
     }
 }

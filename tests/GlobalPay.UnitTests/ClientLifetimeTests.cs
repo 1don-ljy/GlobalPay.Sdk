@@ -8,6 +8,33 @@ namespace GlobalPay.UnitTests;
 public sealed class ClientLifetimeTests
 {
     [Fact]
+    public void DefaultHandlersNeverFollowRedirectsOrShareCookies()
+    {
+        using var pooled = Assert.IsType<SocketsHttpHandler>(DefaultPaymentHttpTransport.CreatePooledHandler());
+        Assert.False(pooled.AllowAutoRedirect);
+        Assert.False(pooled.UseCookies);
+
+        var services = new ServiceCollection();
+        services.AddGlobalPay();
+        using var sp = services.BuildServiceProvider();
+        var factory = sp.GetRequiredService<IHttpMessageHandlerFactory>();
+        using var pipeline = factory.CreateHandler(GlobalPayServiceCollectionExtensions.HttpClientName);
+        HttpMessageHandler primary = pipeline;
+        while (primary is DelegatingHandler wrapper) primary = wrapper.InnerHandler!;
+        if (primary is SocketsHttpHandler sockets)
+        {
+            Assert.False(sockets.AllowAutoRedirect);
+            Assert.False(sockets.UseCookies);
+        }
+        else
+        {
+            var http = Assert.IsType<HttpClientHandler>(primary);
+            Assert.False(http.AllowAutoRedirect);
+            Assert.False(http.UseCookies);
+        }
+    }
+
+    [Fact]
     public async Task SingletonTransportReleasesFactoryClientsAndSharesHandler()
     {
         var services = new ServiceCollection();
