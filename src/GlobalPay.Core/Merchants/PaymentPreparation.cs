@@ -51,12 +51,28 @@ public abstract class PaymentPreparation
     /// <summary>Effective customer or signed correlation data. Null preserves the earlier fingerprint.</summary>
     protected internal virtual string? GetCorrelationTerm(CreatePaymentRequest request) => null;
 
+    /// <summary>Additional ordered fields sent with this order. Return null when all are implicit defaults.</summary>
+    protected internal virtual IReadOnlyList<string?>? GetOrderDetails(CreatePaymentRequest request) => null;
+
     /// <summary>Only consulted for a named merchant and product after the scope and currency checks.</summary>
     public virtual bool SupportsExplicitProduct(PaymentRouteCriteria criteria) => false;
 }
 
 internal static class SelectedPayment
 {
+    // Deserialized requests can contain caller-owned dictionaries. Hash and dispatch the same snapshot
+    // even when a provider awaits another operation (for example a live product lookup) before sending.
+    internal static CreatePaymentRequest SnapshotMetadata(CreatePaymentRequest request)
+    {
+        if (request.Metadata == null) return request;
+        var copy = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var item in request.Metadata) copy.Add(item.Key, item.Value);
+        return request with
+        {
+            Metadata = copy.Count == 0 ? null : new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(copy)
+        };
+    }
+
     // A stable comparison of terms, not an authentication token. Use length-delimited fields
     // so embedded separators cannot alias different IDs. Never persist a configured URL here.
     internal static string Fingerprint(PaymentBinding binding, CreatePaymentRequest request, PaymentPreparation? rules)
@@ -71,7 +87,10 @@ internal static class SelectedPayment
 
         var channelTerms = rules?.GetChannelTerms(request);
         var correlation = rules?.GetCorrelationTerm(request);
-        byte version = correlation != null ? (byte)3 : channelTerms != null ? (byte)2 : (byte)1;
+        var description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description;
+        var details = rules?.GetOrderDetails(request);
+        byte version = description != null || request.Metadata is { Count: > 0 } || details is { Count: > 0 }
+            ? (byte)4 : correlation != null ? (byte)3 : channelTerms != null ? (byte)2 : (byte)1;
         writer.Write((int)version);
         Field(binding.Address.TenantId);
         writer.Write(binding.Address.UseSandbox);
@@ -96,8 +115,27 @@ internal static class SelectedPayment
         writer.Write(rules != null);
         Field(rules?.NotificationVersion);
         if (string.IsNullOrWhiteSpace(request.ReturnUrl)) Field(rules?.ReturnVersion);
-        if (channelTerms != null) Field(channelTerms);
-        if (correlation != null) Field(correlation);
+        if (version == 4)
+        {
+            Field(channelTerms);
+            Field(correlation);
+            Field(description);
+            writer.Write(request.Metadata?.Count ?? 0);
+            if (request.Metadata != null)
+                foreach (var pair in request.Metadata.OrderBy(x => x.Key, StringComparer.Ordinal))
+                {
+                    Field(pair.Key);
+                    Field(pair.Value);
+                }
+            writer.Write(details?.Count ?? 0);
+            if (details != null)
+                foreach (var detail in details) Field(detail);
+        }
+        else
+        {
+            if (channelTerms != null) Field(channelTerms);
+            if (correlation != null) Field(correlation);
+        }
         writer.Flush();
         using var hash = SHA256.Create();
         var digest = hash.ComputeHash(bytes.ToArray());

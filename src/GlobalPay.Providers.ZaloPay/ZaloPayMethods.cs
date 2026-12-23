@@ -63,6 +63,23 @@ public sealed partial class ZaloPayPaymentProvider
         protected override string GetCorrelationTerm(CreatePaymentRequest request) =>
             EndpointVersion(request.CustomerId) ?? _defaultUserDigest ?? throw new ArgumentException("ZaloPay requires app_user.");
 
+        protected override IReadOnlyList<string?>? GetOrderDetails(CreatePaymentRequest request)
+        {
+            if (request.ProviderOptions is not ZaloPayPaymentOptions options) return null;
+            var items = string.IsNullOrWhiteSpace(options.ItemsJson) || options.ItemsJson == "[]" ? null : options.ItemsJson;
+            string? custom = null;
+            if (!string.IsNullOrWhiteSpace(options.EmbedDataJson))
+            {
+                // Redirect and preferred methods already map to reserved first-class fields. A restored
+                // request may omit their original JSON. Preserve the complete source when it has extra data.
+                using var document = JsonDocument.Parse(options.EmbedDataJson!);
+                if (document.RootElement.EnumerateObject().Any(p => p.Name is not ("redirecturl" or "preferred_payment_method")))
+                    custom = options.EmbedDataJson;
+            }
+            if (items == null && custom == null && options.ExplicitAppTimeMs == null) return null;
+            return new[] { items, custom, options.ExplicitAppTimeMs?.ToString(System.Globalization.CultureInfo.InvariantCulture) };
+        }
+
         public override CreatePaymentRequest Prepare(PaymentProviderDescriptor descriptor, CreatePaymentRequest request)
         {
             if (request.ProviderOptions is not (null or ZaloPayPaymentOptions))

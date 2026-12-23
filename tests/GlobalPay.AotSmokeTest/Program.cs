@@ -141,6 +141,8 @@ static async Task Exercise(IPaymentGateway gateway)
             PreferredMethod = key == PaymentProviders.ZaloPay ? PaymentMethodType.Card : PaymentMethodType.Any
         });
         Check(choice.Binding == binding && !string.IsNullOrEmpty(choice.Request.SelectionFingerprint), "prepared terms");
+        await RejectChange(gateway, choice, choice.Request with { Description = "changed" });
+        await RejectChange(gateway, choice, choice.Request with { Metadata = new Dictionary<string, string> { ["k"] = "v" } });
         if (key == PaymentProviders.Airwallex || key == PaymentProviders.ZaloPay)
             await RejectChange(gateway, choice, choice.Request with { CustomerId = "other" });
         if (key == PaymentProviders.ZaloPay)

@@ -97,7 +97,7 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
         if (rules != null)
         {
             if (_resolver.IsExternal(selected.Binding.Address)) rules.CheckExternalCallback(request.NotifyUrl);
-            prepared = rules.Prepare(selected.Descriptor, prepared);
+            prepared = SelectedPayment.SnapshotMetadata(rules.Prepare(selected.Descriptor, prepared));
             if (prepared.Binding != selected.Binding || prepared.Amount != request.Amount ||
                 prepared.MerchantOrderId != request.MerchantOrderId || prepared.PaymentAttemptId != request.PaymentAttemptId ||
                 (code != null && prepared.PaymentMethodCode != code))
@@ -123,6 +123,7 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
         if (request.Binding != null && request.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
         request.Amount.EnsurePositive();
         request.ResolveRequestId();
+        if (request.SelectionFingerprint != null) request = SelectedPayment.SnapshotMetadata(request);
         var provider = await _resolver.GetAsync(binding, true, cancellationToken,
             requireLegacyDescriptor: request.SelectedRoute != null && request.SelectionFingerprint == null).ConfigureAwait(false);
         if (request.SelectionFingerprint is { } fingerprint &&

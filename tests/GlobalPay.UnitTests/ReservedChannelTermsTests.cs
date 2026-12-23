@@ -138,7 +138,7 @@ public sealed class ReservedChannelTermsTests
         var labels = new Dictionary<string, string> { ["label"] = "old" };
         var choice = await gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Airwallex,
             Order with { Amount = Money.Usd(10), CustomerId = "customer", Metadata = labels });
-        Assert.Equal(3, Convert.FromBase64String(choice.Request.SelectionFingerprint!)[0]);
+        Assert.Equal(4, Convert.FromBase64String(choice.Request.SelectionFingerprint!)[0]);
         await Reject(gateway, choice, choice.Request with { CustomerId = null });
         await Reject(gateway, choice, choice.Request with { CustomerId = "other" });
         Assert.Empty(handler.Requests);
@@ -189,6 +189,115 @@ public sealed class ReservedChannelTermsTests
             var error = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.CreatePaymentAsync(choice.Binding, changed));
             Assert.Equal("PAYMENT_ROUTE_CHANGED", error.ProviderErrorCode);
         }
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task RecoveredAirwallexOrderRejectsReplacementDetailsBeforeLogin()
+    {
+        var handler = new RecordedHttpMessageHandler((r, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            r.RequestUri!.AbsolutePath.EndsWith("/login", StringComparison.Ordinal)
+                ? """{"token":"test","expires_at":"2099-01-01T00:00:00Z"}"""
+                : """{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":10}"""));
+        using var client = new HttpClient(handler);
+        IPaymentGateway Build() => new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddAirwallex(new AirwallexOptions { ClientId = "test", ApiKey = "test" }).Build();
+        var before = Build();
+        var clean = await before.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Airwallex,
+            Order with { Amount = Money.Usd(10) });
+        var original = await before.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Airwallex,
+            Order with
+            {
+                Amount = Money.Usd(10), Description = "Invoice",
+                Metadata = new Dictionary<string, string> { ["a=b"] = "c", ["A"] = "值" }
+            });
+        var gateway = Build();
+        var saved = original.Request;
+        foreach (var changed in new[]
+        {
+            saved with { Description = "other" }, saved with { Description = "" },
+            saved with { ProviderOptions = new AirwallexPaymentOptions { StatementDescriptor = "override" } },
+            saved with { Metadata = new Dictionary<string, string> { ["a"] = "b=c", ["A"] = "值" } },
+            saved with { Metadata = new Dictionary<string, string> { ["a=b"] = "c", ["A"] = "changed" } },
+            saved with { Metadata = null }, saved with { SelectionFingerprint = clean.Request.SelectionFingerprint }
+        })
+            await Reject(gateway, original, changed);
+        await Reject(gateway, clean, clean.Request with { Metadata = saved.Metadata });
+        await Reject(gateway, clean, clean.Request with { Description = "added" });
+        Assert.Empty(handler.Requests);
+        Assert.Equal(4, Convert.FromBase64String(saved.SelectionFingerprint!)[0]);
+        Assert.Equal(44, saved.SelectionFingerprint!.Length);
+        var restored = saved with { Metadata = new Dictionary<string, string> { ["A"] = "值", ["a=b"] = "c" } };
+        await gateway.CreatePaymentAsync(original.Binding, restored);
+        using var body = JsonDocument.Parse(handler.Requests.Last().Body);
+        Assert.Equal("Invoice", body.RootElement.GetProperty("descriptor").GetString());
+        Assert.Equal("值", body.RootElement.GetProperty("metadata").GetProperty("A").GetString());
+        await gateway.CreatePaymentAsync(clean.Binding, clean.Request with { Metadata = new Dictionary<string, string>() });
+    }
+
+    [Fact]
+    public async Task ACallerCannotChangeRestoredMetadataDuringTheLiveProductLookup()
+    {
+        var restored = new Dictionary<string, string> { ["ref"] = "original" };
+        var handler = new RecordedHttpMessageHandler((r, _, _) =>
+        {
+            var path = r.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/login", StringComparison.Ordinal))
+                return RecordedHttpMessageHandler.JsonResponse("""{"token":"test"}""");
+            if (path.EndsWith("/create", StringComparison.Ordinal))
+                return RecordedHttpMessageHandler.JsonResponse(
+                    """{"id":"pi","merchant_order_id":"order","status":"SUCCEEDED","currency":"USD","amount":10}""");
+            restored["ref"] = "changed";
+            return RecordedHttpMessageHandler.JsonResponse("""{"has_more":false,"items":[{"name":"alipay"}]}""");
+        });
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddAirwallex(new AirwallexOptions { ClientId = "test", ApiKey = "test" }).Build();
+        var choice = await gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Airwallex,
+            Order with { Amount = Money.Usd(10), PaymentMethodCode = "alipay", Metadata = restored });
+        await gateway.CreatePaymentAsync(choice.Binding, choice.Request with { Metadata = restored });
+        Assert.Equal("changed", restored["ref"]);
+        using var body = JsonDocument.Parse(handler.Requests.Last().Body);
+        Assert.Equal("original", body.RootElement.GetProperty("metadata").GetProperty("ref").GetString());
+    }
+
+    [Fact]
+    public async Task DescriptorAloneCannotBeReplacedOrDropped()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddAirwallex(new AirwallexOptions { ClientId = "test", ApiKey = "test" }).Build();
+        var options = new AirwallexPaymentOptions { StatementDescriptor = "reserved" };
+        var selected = await gateway.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Airwallex,
+            Order with { Amount = Money.Usd(10), ProviderOptions = options });
+        await Reject(gateway, selected, selected.Request with { ProviderOptions = null });
+        await Reject(gateway, selected, selected.Request with { ProviderOptions = options with { StatementDescriptor = "" } });
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task SignedAndDisplayedDetailsSurviveRecoveryOnBothVietnameseChannels()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException());
+        using var client = new HttpClient(handler);
+        var momo = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddMomo(new MomoOptions { PartnerCode = "p", AccessKey = "a", SecretKey = "s" }).Build();
+        var hold = await momo.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.Momo, Order with
+        {
+            Description = "original", ProviderOptions = new MomoPaymentOptions { AutoCapture = false, ExtraData = "correlation" }
+        });
+        await Reject(momo, hold, hold.Request with { Description = "changed" });
+        await Reject(momo, hold, hold.Request with { ProviderOptions = new MomoPaymentOptions { ExtraData = "correlation" } });
+        await Reject(momo, hold, hold.Request with { ProviderOptions = new MomoPaymentOptions { AutoCapture = false } });
+
+        var zalo = ZaloGateway(client);
+        var details = new ZaloPayPaymentOptions { ItemsJson = "[1]", EmbedDataJson = """{"tracking":"one"}""" };
+        var choice = await zalo.ResolveBindingAsync(GatewayScenarios.Sandbox, PaymentProviders.ZaloPay,
+            Order with { Description = "original", ProviderOptions = details });
+        await Reject(zalo, choice, choice.Request with { Description = "changed" });
+        await Reject(zalo, choice, choice.Request with { ProviderOptions = details with { ItemsJson = "[2]" } });
+        await Reject(zalo, choice, choice.Request with { ProviderOptions = details with { EmbedDataJson = "{}" } });
         Assert.Empty(handler.Requests);
     }
 
