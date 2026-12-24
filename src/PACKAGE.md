@@ -24,7 +24,9 @@ Save the original description, metadata, statement descriptor and custom order d
 
 All three channels support `QueryRefundAsync`. Supply the original payment and reserved refund amount. Airwallex also needs the provider refund ID. Keep unresolved amounts reserved. For MoMo, use the nullable refund transaction ID in `RefundResult.Identifiers`. Omit a legacy placeholder of `"0"`. For ZaloPay, keep the original dated `m_refund_id` across midnight.
 
-Check the Airwallex event account and connected account separately. If these accounts differ, payment and refund events must identify the bound connected account. MoMo refund submission and matched lookup items, as well as ZaloPay refund queries, reject nonpositive or mismatched amounts. MoMo success also requires a positive refund transaction ID and an amount. On `PaymentProtocolException`, look for `IRefundConflictEvidence` on `InnerException`. Observed fields are optional and for review only. Reconcile the original refund before changing the reservation.
+Check the Airwallex event account and connected account separately. If these accounts differ, payment and refund events must identify the bound connected account. MoMo refund submission and matched lookup items, as well as ZaloPay refund queries, reject nonpositive or mismatched amounts. MoMo success also requires a positive refund transaction ID and an amount. On `PaymentProtocolException`, check `InnerException` for optional `IRefundConflictEvidence`. Preserve the original refund ID and reservation even when the observed status says success.
+
+The SDK returns `Pending`, `Succeeded` or `Failed` for refunds. If a lookup times out, keep the previously saved state. The host compares each result with its saved records. On conflicting refund IDs, amounts or final outcomes, persist a review flag and block new refunds for that payment attempt until reconciled. The host owns this flag across restarts.
 
 Use trusted HTTPS API endpoints. SDK clients disable automatic redirects and cookies. Apply the same settings to custom clients.
 

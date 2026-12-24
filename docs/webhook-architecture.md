@@ -221,6 +221,8 @@ HTTP 层按收到的字节构造 `WebhookRawContext.RawBody`，保留签名所�
 
 `PaymentNotification.Payment.SubscriptionAccountId` 和 `RefundNotification.AccountId` 保留外层事件账户。支付事件须核对原意图和订单金额，`SUCCEEDED` 但实扣不符或缺失时按 `Pending` 处理。退款核对原支付意图、退款号、币种和**该笔退款的预留金额**。部分退款不能直接与原支付总额比较。详见[支付和退款账户回归测试](../tests/GlobalPay.UnitTests/AirwallexWebhookTests.cs)。
 
+已验签的退款通知也要与已保存的查退结果核对。若流水、金额或终态相互矛盾，保留原记录，按[退款冲突处理流程](refund-recovery.md#如何区分重复请求超时和退款冲突)复核。宿主应在同一事务中检查复核标记并更新账务，避免迟到的通知覆盖待复核记录。
+
 ### 4.2 多账户共享订阅的扩展边界（另行评审）
 
 如果未来支持这种协议，渠道包可按指定订阅验证原始报文并返回已认证的账户、事件 ID 和资源信息。调用方再依据自身授权映射确定唯一交易绑定，复核环境与商户状态。现行的 `VerifyNotificationAsync(binding, raw)` 继续要求事先确定绑定。下图仅展示未来的职责分工。

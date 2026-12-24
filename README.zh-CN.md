@@ -443,7 +443,9 @@ public static partial class Examples
 }
 ```
 
-当提交或查退抛出 `PaymentProtocolException` 时，可以统一读取 [IRefundConflictEvidence](src/GlobalPay.Core/Models/TransactionIdentifiers.cs) 的观测状态、退款号、金额、原始主码及子码。缺少可归属证据时可能为空。即使观测状态为成功也要暂停自动结算和释放余额，按原预留复核。
+**查退超时和退款冲突要分开处理。** SDK 的 [RefundStatus](src/GlobalPay.Core/Models/PaymentEnumsAndActions.cs) 只有 `Pending`、`Succeeded`、`Failed`。查退超时保留原状态。`Review`（待复核）是业务系统持久化的标记。收到与已保存终态相反的结果时，即使调用没有抛异常，宿主也应暂停该支付尝试的新退款。
+
+提交或查退抛出 `PaymentProtocolException` 时，可用上面的 `ReadRefundConflict` 读取 [IRefundConflictEvidence](src/GlobalPay.Core/Models/TransactionIdentifiers.cs)。例如原流水为 `100`，渠道却返回流水 `101` 和成功状态。保留原流水和额度，单独记录观测值。即使没有冲突明细，也不能据此判定失败或换号重发。详见[重复请求、超时和冲突处理表](docs/refund-recovery.md#如何区分重复请求超时和退款冲突)。
 
 三个渠道均可传入原付款标识和预留的**退款金额**。渠道返回金额时 SDK 会核对。Airwallex 需要退款响应中的 `ProviderRefundId`，超时未取得该编号时应通过验签后的退款通知或商户后台核对。MoMo 按商户退款号查找 `refundTrans` 中对应的明细，查询成功却没有匹配项时仍为 `Pending`。
 
@@ -475,7 +477,7 @@ ZaloPay 受理后保持 `Pending`，跨越越南当地零点仍使用原 `m_refu
 
 SQLite 示例会保留成功、失败或过期状态，迟到的待处理结果无法重新打开付款入口。经验证的成功可以确认原交易。同一订单有两次成功时，第二笔记录在 `duplicate_payments` 供宿主核对，履约发件箱仅保留一条记录。同一分区的两次尝试共用一个成交流水时，第二次会写入 `settlement_conflicts` 供复核，不会触发履约。升级示例数据库前先排查历史冲突。
 
-同一退款的编号、金额或终态发生冲突时，SQLite 示例在 `refund_reviews` 保存首次冲突，将退款置为 `Review`，暂停该支付尝试的新退款，提交事务后抛出 `InvalidOperationException`。查询超时保留原状态。已发出的请求仍需单独对账。
+[SQLite 示例的待复核流程](docs/refund-recovery.md#宿主怎样保留待复核记录)在同一事务中保存首次冲突并标记 `Review`，提交后抛出 `InvalidOperationException`。重启或再次查退均不会自动解除标记。已发出的其他退款仍需逐笔对账。
 
 每次查询单独登记在 `refund_checks`。相关查询未结束时，不能再用失败退款释放的额度补退。若进程在查询期间意外退出，请先[复核中断的查询](MIGRATION.md)再清理对应记录。
 

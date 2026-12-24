@@ -445,7 +445,9 @@ public static partial class Examples
 }
 ```
 
-When submission or lookup throws `PaymentProtocolException`, check the inner exception for [IRefundConflictEvidence](src/GlobalPay.Core/Models/TransactionIdentifiers.cs). Its observed status, refund ID, amount and raw codes are for reconciliation only. Evidence can be absent. Even an observed success cannot confirm a refund or release a reservation.
+**A lookup timeout leaves the prior state intact.** The SDK's [RefundStatus](src/GlobalPay.Core/Models/PaymentEnumsAndActions.cs) has three values, `Pending`, `Succeeded` and `Failed`. The host persists a separate review state or flag such as `Review`. If a new final result contradicts a saved final result, block further refunds for that payment attempt even when the SDK call returns normally.
+
+If submission or lookup throws `PaymentProtocolException`, use `ReadRefundConflict` above to inspect [IRefundConflictEvidence](src/GlobalPay.Core/Models/TransactionIdentifiers.cs). For example, a successful response for refund ID `101` cannot settle a reservation for ID `100`. Keep the original ID and reservation and record the observation separately. Missing evidence cannot establish failure or justify another submission. See the [decision table in Chinese](docs/refund-recovery.md#如何区分重复请求超时和退款冲突).
 
 For all three channels, pass the saved payment and reserved **refund** amount. The SDK compares the amount when the channel supplies it. Airwallex needs the returned `ProviderRefundId`. If a timeout left that ID unknown, reconcile through a verified refund event or the merchant account. MoMo looks up the merchant refund ID and checks the matching `refundTrans` entry. A successful lookup with no matching entry stays `Pending`.
 
@@ -477,7 +479,7 @@ An accepted ZaloPay refund stays `Pending`. Query using the original `m_refund_i
 
 The SQLite host ignores weaker observations after success, failure or expiry and removes stale payment actions. Verified success can still settle an attempt. Two successful attempts for one business order create one fulfillment entry and a `duplicate_payments` record for the host to review. If two attempts claim one settlement in the same scope, the second claim goes to `settlement_conflicts` and cannot trigger fulfillment. Check for existing conflicts before upgrading the sample database.
 
-The SQLite host records the first conflicting refund ID, amount or final outcome in `refund_reviews`, marks the refund `Review` and blocks further refunds for that payment attempt. It throws `InvalidOperationException` after committing the hold. A query timeout preserves the previous state. Reconcile requests already sent separately.
+The [SQLite host](docs/refund-recovery.md#宿主怎样保留待复核记录) saves the first conflict and marks the refund `Review` in one transaction, then throws `InvalidOperationException` after commit. Neither a restart nor another lookup clears the flag. Reconcile any other requests already sent for the same payment.
 
 Each outstanding query has a `refund_checks` row. A failed refund cannot release funds for reuse while a check is outstanding. If a process stops mid-query, [review the interrupted check](MIGRATION.md) before clearing its row.
 
