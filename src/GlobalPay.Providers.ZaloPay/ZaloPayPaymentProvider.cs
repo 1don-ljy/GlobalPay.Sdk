@@ -11,7 +11,7 @@ namespace GlobalPay.Providers.ZaloPay;
 /// Supports CreateOrder (/v2/create), Query (/v2/query), Refund (/v2/refund),
 /// and Dual-Key (Key1 request MAC + Key2 callback MAC) HMAC-SHA256 verification.
 /// </summary>
-public sealed partial class ZaloPayPaymentProvider : IPaymentLookupProvider, IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
+public sealed partial class ZaloPayPaymentProvider : IPaymentLookupProvider, IRefundPreparationProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly ZaloPayOptions _options;
@@ -298,6 +298,15 @@ public sealed partial class ZaloPayPaymentProvider : IPaymentLookupProvider, IRe
         };
     }
 
+    string IRefundPreparationProvider.PrepareRefundRequestId(RefundRequest request)
+    {
+        if (request == null) throw new ArgumentNullException(nameof(request));
+        // Generate and validate against one Vietnam date, even at the midnight boundary.
+        long timestamp = _options.UtcNow().ToUnixTimeMilliseconds();
+        var id = request.ProviderRefundRequestId ?? request.IdempotencyKey ?? FormatRefundId(request.MerchantRefundId, timestamp);
+        return PrepareRefund(request with { ProviderRefundRequestId = id }, timestamp).RefundId;
+    }
+
     /// <summary>Run local validation before committing a reservation. Submission checks again at send time.</summary>
     public void ValidateRefundRequest(RefundRequest request) =>
         PrepareRefund(request, _options.UtcNow().ToUnixTimeMilliseconds());
@@ -366,13 +375,15 @@ public sealed partial class ZaloPayPaymentProvider : IPaymentLookupProvider, IRe
         ValidateRefundStatus(response);
         if (response.MerchantRefundId != null && response.MerchantRefundId != mRefundId)
             throw new PaymentProtocolException("ZaloPay returned a different m_refund_id.", ProviderKey);
-        if (response.Amount is { } echoed && echoed != amount)
-            throw new PaymentProtocolException("ZaloPay refund amount mismatch.", ProviderKey);
 
         // Acceptance is not settlement. Ambiguous or duplicate submissions must be reconciled by the original ID.
         var status = response.ReturnCode == 2 && response.SubReturnCode is -13 or -32 or -401 or -402
             ? RefundStatus.Failed : RefundStatus.Pending;
         string? refundId = RefundId(response);
+        if (response.Amount is { } echoed && echoed != amount)
+            throw new PaymentProtocolException("ZaloPay refund amount mismatch.", ProviderKey,
+                new ZaloPayRefundConflictException(ProviderKey, status, refundId, Money.Vnd(echoed),
+                    response.ReturnCode.ToString(CultureInfo.InvariantCulture), response.SubReturnCode?.ToString(CultureInfo.InvariantCulture)));
         return new RefundResult
         {
             Identifiers = new RefundIdentifiers

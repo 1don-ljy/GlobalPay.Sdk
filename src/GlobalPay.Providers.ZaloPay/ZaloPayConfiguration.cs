@@ -67,14 +67,9 @@ public static partial class ZaloPayGatewayBuilderExtensions
     private static readonly PaymentOperation<RefundRequest, RefundRequest> PrepareRefund =
         new(PaymentProviders.ZaloPay, false, (provider, request, _) =>
         {
-            var zalo = (ZaloPayPaymentProvider)provider;
-            var prepared = request with
-            {
-                ProviderRefundRequestId = request.ProviderRefundRequestId ?? request.IdempotencyKey
-                    ?? zalo.GenerateRefundRequestId(request.MerchantRefundId)
-            };
-            zalo.ValidateRefundRequest(prepared);
-            return Task.FromResult(prepared);
+            // Keep ExecuteAsync for existing gateways that forward channel operations only.
+            var id = ((IRefundPreparationProvider)provider).PrepareRefundRequestId(request);
+            return Task.FromResult(request with { ProviderRefundRequestId = id });
         });
 
     private static void RegisterOperations(IPaymentRegistrationBuilder builder)

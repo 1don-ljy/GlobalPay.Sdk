@@ -1,10 +1,10 @@
 namespace GlobalPay.Providers.ZaloPay;
 
 /// <summary>
-/// Inner exception of a <see cref="PaymentProtocolException"/> for a contradictory refund query.
+/// Inner exception of a <see cref="PaymentProtocolException"/> for a contradictory refund response.
 /// These observations are for reconciliation only. Never apply them as a confirmed refund.
 /// </summary>
-public sealed class ZaloPayRefundConflictException : GlobalPayException
+public sealed class ZaloPayRefundConflictException : GlobalPayException, IRefundConflictEvidence
 {
     public RefundStatus ObservedStatus { get; }
     public string? ObservedRefundId { get; }

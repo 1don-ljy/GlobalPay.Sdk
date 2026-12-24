@@ -206,10 +206,12 @@ public sealed class ZaloPayRefundTests
         var generated = await gateway.GenerateZaloPayRefundRequestIdAsync(binding, input.MerchantRefundId);
         var saved = await gateway.PrepareZaloPayRefundAsync(binding, input);
         Assert.Equal(input with { Binding = binding, ProviderRefundRequestId = legacyKey ?? generated }, saved);
+        Assert.Equal(saved, await gateway.PrepareRefundAsync(binding, input));
         await gateway.ValidateZaloPayRefundAsync(binding, saved);
 
         var restarted = Restart();
         Assert.Equal(saved, await restarted.PrepareZaloPayRefundAsync(binding, saved));
+        Assert.Equal(saved, await restarted.PrepareRefundAsync(binding, saved));
         foreach (var invalid in new[]
         {
             saved with { IdempotencyKey = "261212_42_other" },
@@ -218,11 +220,13 @@ public sealed class ZaloPayRefundTests
         })
         {
             await Assert.ThrowsAsync<ArgumentException>(() => restarted.PrepareZaloPayRefundAsync(binding, invalid));
+            await Assert.ThrowsAsync<ArgumentException>(() => restarted.PrepareRefundAsync(binding, invalid));
             await Assert.ThrowsAsync<ArgumentException>(() => restarted.ValidateZaloPayRefundAsync(binding, invalid));
         }
 
         _now = _now.AddMinutes(2);
         await Assert.ThrowsAsync<ArgumentException>(() => Restart().PrepareZaloPayRefundAsync(binding, saved));
+        await Assert.ThrowsAsync<ArgumentException>(() => Restart().PrepareRefundAsync(binding, saved));
         Assert.Empty(handler.Requests);
     }
 
@@ -245,13 +249,56 @@ public sealed class ZaloPayRefundTests
             ? gateway.QueryRefundAsync(binding, query) : provider.QueryRefundAsync(query));
         Assert.Equal("INVALID_RESPONSE", error.ProviderErrorCode);
         Assert.Null(error.RawResponseBody);
-        var conflict = Assert.IsType<ZaloPayRefundConflictException>(error.InnerException);
+        IRefundConflictEvidence conflict = Assert.IsType<ZaloPayRefundConflictException>(error.InnerException);
         Assert.Equal(RefundStatus.Succeeded, conflict.ObservedStatus);
         Assert.Equal("101", conflict.ObservedRefundId);
         Assert.Null(conflict.ObservedAmount);
         Assert.Equal("1", conflict.RawStatusCode);
         Assert.Null(conflict.RawSubStatusCode);
         Assert.DoesNotContain("private", error.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PreparationUsesOneClockSnapshotAtVietnamMidnight(bool legacy)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException("Unexpected I/O"));
+        using var client = new HttpClient(handler);
+        int reads = 0;
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddZaloPay(new ZaloPayOptions
+            {
+                AppId = 42, Key1 = "k1", Key2 = "k2", UtcNow = () => _now.AddMinutes(2 * reads++)
+            }).Build();
+        var binding = await gateway.BindingAsync(PaymentProviders.ZaloPay);
+        reads = 0;
+        var prepared = legacy ? await gateway.PrepareZaloPayRefundAsync(binding, Refund)
+            : await gateway.PrepareRefundAsync(binding, Refund);
+        Assert.Equal("261212_42_r", prepared.ProviderRefundRequestId);
+        Assert.Equal(1, reads);
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.RefundAsync(binding, prepared));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task ConflictingSubmissionAmountPreservesAcceptanceWithoutClaimingSettlement()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            """{"return_code":1,"sub_return_code":1,"amount":0,"refund_id":88,"return_message":"private"}"""));
+        using var client = new HttpClient(handler);
+        IPaymentGateway gateway = new PaymentGateway(new[] { Create(client) });
+        var binding = await gateway.BindingAsync(PaymentProviders.ZaloPay);
+        var prepared = await gateway.PrepareRefundAsync(binding, Refund);
+        var error = await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.RefundAsync(binding, prepared));
+        var evidence = Assert.IsAssignableFrom<IRefundConflictEvidence>(error.InnerException);
+        Assert.Equal(RefundStatus.Pending, evidence.ObservedStatus);
+        Assert.Equal("88", evidence.ObservedRefundId);
+        Assert.Equal(Money.Vnd(0), evidence.ObservedAmount);
+        Assert.Equal("1", evidence.RawStatusCode);
+        Assert.Equal("1", evidence.RawSubStatusCode);
+        Assert.DoesNotContain("private", error.ToString());
+        Assert.Single(handler.Requests);
     }
 
     [Fact]
