@@ -13,7 +13,7 @@
 [IPaymentGateway](src/GlobalPay.Core/Abstractions/IPaymentGateway.cs)相对 2.0 未增加必实现成员。原有按条件路由、按绑定提交和渠道编号助手保留。[按键准备和按选择提交](src/GlobalPay.Core/Merchants/PaymentPreparation.cs)是扩展方法，需要重新编译才能调用。Controller、授权、持久化、对账与履约由宿主负责。
 
 1. **补齐元数据。** 在 `GetRevisionAsync` 和目录分页中用渠道的 `Describe(options)` 构造描述符。同一修订的产品设置、默认回跳与通知地址须和 `LoadAsync` 返回的快照一致。按需读取生成摘要所需的配置，无需读取凭据。只做管理或验签的 Airwallex 注册可在无密钥投影上使用 `with { SupportsPayments = false, Methods = Array.Empty<AvailablePaymentMethod>() }`。手写旧描述符缺少 `Preparation` 时，新按键重载在预留前返回 `MERCHANT_CONFIG_INVALID`。旧条件重载仍能返回未准备的请求，不提供预留指纹保证。
-2. **准备原单。** 按[中文示例](README.zh-CN.md)用 `ResolveBindingAsync(scope, key, request, ct)` 取得绑定、修订和有效请求。保存稳定编号、精确金额、产品、路由条件与 `SelectionFingerprint`。事务提交后调用 `CreatePaymentAsync(choice, ct)`。不要再替换选定请求中的编号。ZaloPay 已生成或检查 `app_trans_id`，退款用 `PrepareZaloPayRefundAsync` 一次生成并校验 `m_refund_id`。跨日只按原号核对。
+2. **准备原单。** 按[中文示例](README.zh-CN.md)用 `ResolveBindingAsync(scope, key, request, ct)` 取得绑定、修订和有效请求。保存稳定编号、精确金额、产品、路由条件与 `SelectionFingerprint`。事务提交后调用 `CreatePaymentAsync(choice, ct)`。不要再替换选定请求中的编号。ZaloPay 已生成或检查 `app_trans_id`，退款用 `PrepareRefundAsync` 一次生成并校验 `m_refund_id`。跨日只按原号核对。
 3. **统一标识。** 保存 `PaymentIdentifiers` 和 `RefundIdentifiers`。[按字段恢复示例](README.zh-CN.md#按字段恢复原单)保留币种精度与完整账户归属。Airwallex 旧交易引用对应意图 ID，越南渠道退款引用对应已确认成交号。相同含义的旧字段与新字段冲突会在发送前报错。保留旧字段的读取支持，禁止把客户端动作令牌当作成交号。原始返回值和结构化对象均不应直接写日志。
 4. **复核变化。** 只轮换凭据、主体与交易条件不变时可以提交。默认产品变更时继续使用仍有效的原产品。原产品失效或配置端点变化会触发 `PAYMENT_ROUTE_CHANGED`，商户停用或归属变化分别检查 `MERCHANT_DISABLED` 和 `MERCHANT_BINDING_MISMATCH`。最后一次校验后仍可能发生变更。通信超时、取消等未知结果应保留预留并核对原单。
 5. **调整渠道处理。** Airwallex 拒绝订单级 `NotifyUrl`。未列在静态描述中的动态产品需要显式指定商户，创建前查询实时可用性。管理或验签服务可单独配置相应凭据，不需要支付密钥。MoMo 创建、查询和退款的请求错误如 `10`、`42` 保留在 `GlobalPayException.ProviderErrorCode`。`40`、`41`、`43` 和未知交易状态按 `Pending` 处理。验签后的非终态通知也不能覆盖已确认终态。
@@ -32,6 +32,11 @@
 | 支付状态 | Airwallex 的 `Amount` 仍为意图金额。`CapturedAmount` 表示实扣，缺失时为 `null`。创建、查单和支付通知均保留渠道原码。`SUCCEEDED` 但实扣缺失或不等于订单金额时返回 `Pending`。核对历史部分扣款，暂停自动履约，禁止据此重扣。退款额度按已核实的实扣与历史退款计算 |
 | MoMo 两步支付 | `AutoCapture = false` 仅适用于 `captureWallet` 和 `payWithCC`。查单时传入含原绑定的 `Payment`、渠道订单号和 `ExpectedAmount`。需同时得到 `Authorized`（`9000`）及 `PaymentResult.Authorization`。保存决策和独立请求号，传原查单结果给 `ConfirmMomoPaymentAsync`。建单结果和手工拼装的结果无法确认。重启或超时先重新查原单，禁止换号重试或改为相反操作 |
 | 退款查询 | 用 `QueryRefundAsync` 传原绑定、原付款标识、商户退款号、原退款请求号、已知的渠道退款号和预留退款金额。Airwallex 必须有渠道退款号，缺失时用已验签的通知或后台对账。MoMo 未找到对应退款明细时保持待核对。ZaloPay 沿用原 `m_refund_id`。结果未知时保留额度 |
+
+**统一准备退款。** 同步升级 Core、渠道包和使用中的 DI 包。新代码在预留前调用 `gateway.PrepareRefundAsync(binding, request, ct)`。以返回的请求为准，原子保存编号并占用可退金额后再提交。三渠道共用[可编译示例](README.zh-CN.md#退款与跨日查询)。现有 `RefundAsync`、`QueryRefundAsync` 和 `PrepareZaloPayRefundAsync` 不需要改签名。已发出的旧退款保留原编号，超时后只对账。
+
+- 自定义网关和装饰器可实现 `IRefundPreparationGateway`，执行授权后原样转发。自定义可退款渠道可实现 `IRefundPreparationProvider.PrepareRefundRequestId`，只做本地校验和取号。缺少能力时新入口返回 `UNSUPPORTED_OPERATION`，旧提交路径继续可用。
+- 原有 `MomoRefundConflictException` 和 `ZaloPayRefundConflictException` 类型保留。通用捕获使用 `error.InnerException is IRefundConflictEvidence evidence`。Airwallex 核对归属后也可提供冲突证据。身份错误、格式异常和传输失败可能没有证据。参见[重启恢复与冲突处理](docs/refund-recovery.md)。
 
 **退款响应校验**　发生协议冲突时保留原请求号和退款占用，禁止自动换号补退。`PaymentProtocolException` 的内部异常记录的观测值仅供复核。
 
@@ -161,7 +166,7 @@ v1 是 32 字节摘要。v2 至 v5 是版本字节加完整 SHA-256 摘要。旧
 | 自动路由并创建 | `ResolveBindingAsync` 返回绑定、版本和有效请求。事务提交预留后再 `CreatePaymentAsync`。查单、退款和通知只恢复原绑定 |
 | 枚举与收银台 | `ListRegistrationsAsync(scope)` 仅列出可接新单的商户。`GetPaymentMethodsReportAsync` 在范围内报告部分失败，检查 `BindingFailures`。自动选路和聚合需要一致的目录分页 |
 | 支付与退款通知 | 将受信任端点映射到一个绑定，调用 `VerifyNotificationAsync`。按 `PaymentNotification`、`RefundNotification` 和未知事件分别处理。移除自动猜测商户的代码 |
-| 渠道扩展 | 银行用 `GetAirwallexBanksAsync`。新订单通过 `ResolveBindingAsync` 预留编号。ZaloPay 退款优先用 `PrepareZaloPayRefundAsync`，单独生成和校验仍可用。退款查询统一走 `QueryRefundAsync`。原始授权 HTTP 调用需在受信任的渠道集成中另行审查 |
+| 渠道扩展 | 银行用 `GetAirwallexBanksAsync`。新订单通过 `ResolveBindingAsync` 预留编号。三个渠道优先用 `PrepareRefundAsync`，ZaloPay 单独取号、校验和旧准备入口仍可用。退款查询统一走 `QueryRefundAsync`。原始授权 HTTP 调用需在受信任的渠道集成中另行审查 |
 | 自定义实现 | 重写网关、装饰器和模拟对象。`IPaymentRouter` 接收描述符集合。固定 Provider 需声明渠道与环境，外部商户还需声明身份并注册显式工厂 |
 
 ### 先确定历史归属
@@ -199,7 +204,7 @@ v1 是 32 字节摘要。v2 至 v5 是版本字节加完整 SHA-256 摘要。旧
 
 - `Currency` 对内置代码检查小数位。自定义币种继续允许 0 到 28 位，精度参与相等性和哈希。迁移时重建相关字典，并按订单冻结精度。传统构造保留中点远离零的行为。对原始输入使用 `Money.FromMajorExact` 拒绝超精度金额。
 - 收款和退款要求有效币种及正金额。MoMo 和 ZaloPay 只收 VND。按签约限额配置 ZaloPay 的支付和退款上下限。宿主仍需校验原单、币种和并发可退余额，尤其是只传金额数值的 Airwallex 退款。
-- ZaloPay 提交受理返回 `Pending`。发送前调用 `GenerateRefundRequestId`，将结果和业务退款号、原支付标识、商户、金额、额度占用一起落库。首次提交传 `ProviderRefundRequestId`。跨日查询仍传原值。只有查询确认成功才记退款完成，只有确定失败才释放额度。未知码、处理中、无记录及通信失败保留占用并安排复核。查询无结算金额时不回填申请金额。
+- ZaloPay 提交受理返回 `Pending`。发送前调用 `PrepareRefundAsync`，将返回的 `ProviderRefundRequestId`和业务退款号、原支付标识、商户、金额、额度占用一起落库。首次提交传 `ProviderRefundRequestId`。跨日查询仍传原值。只有查询确认成功才记退款完成，只有确定失败才释放额度。未知码、处理中、无记录及通信失败保留占用并安排复核。查询无结算金额时不回填申请金额。
 - 业务拒绝读取统一状态和渠道原码。协议异常是 `PaymentProtocolException`，兼容 `PaymentApiException`。后者的 `ProviderErrorCode` 区分 `TIMEOUT`、`NETWORK_ERROR`、`HTTP_ERROR` 和 `INVALID_RESPONSE`。主动取消透传 `OperationCanceledException`。已经发出的请求即使本地取消也可能已经生效。
 
 ### 商户、回调和产品

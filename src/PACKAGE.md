@@ -4,7 +4,7 @@ Use one version across GlobalPay.Core, any installed channel packages and the op
 
 ## Upgrading from 2.0
 
-Keep using `IPaymentGateway`. For a known merchant, call `ResolveBindingAsync(scope, key, request, ct)`, commit the returned binding, revision, identifiers, effective product and terms, then call `CreatePaymentAsync(choice, ct)`. Use each channel's `Describe` in the store projection. ZaloPay prepares the order ID during selection. Call `PrepareZaloPayRefundAsync` before reserving a refund. Reconcile ambiguous outcomes under the original binding and IDs.
+Keep using `IPaymentGateway`. For a known merchant, call `ResolveBindingAsync(scope, key, request, ct)`, commit the returned binding, revision, identifiers, effective product and terms, then call `CreatePaymentAsync(choice, ct)`. Use each channel's `Describe` in the store projection. ZaloPay prepares the order ID during selection. Call `gateway.PrepareRefundAsync(binding, request, ct)` for any of the three channels. Persist the prepared request identifiers and reserve funds atomically before `RefundAsync`. The existing `PrepareZaloPayRefundAsync` is retained. Reconcile ambiguous outcomes under the original binding and IDs.
 
 MoMo request errors carry the numeric provider code. Unknown transaction outcomes remain pending. Airwallex rejects order-level `NotifyUrl`. Administration-only and verification-only hosts can use their own credentials without a payment API key. Keep private response fields out of logs.
 
@@ -22,7 +22,7 @@ Save the original description, metadata, statement descriptor and custom order d
 
 All three channels support `QueryRefundAsync`. Supply the original payment and reserved refund amount. Airwallex also needs the provider refund ID. Keep unresolved amounts reserved. For MoMo, use the nullable refund transaction ID in `RefundResult.Identifiers`. Omit a legacy placeholder of `"0"`. For ZaloPay, keep the original dated `m_refund_id` across midnight.
 
-Check the Airwallex event account and connected account separately. If these accounts differ, payment and refund events must identify the bound connected account. MoMo refund submission and matched lookup items, as well as ZaloPay refund queries, reject nonpositive or mismatched amounts. MoMo success also requires a positive refund transaction ID and an amount. On `PaymentProtocolException`, reconcile the original refund before changing the reservation.
+Check the Airwallex event account and connected account separately. If these accounts differ, payment and refund events must identify the bound connected account. MoMo refund submission and matched lookup items, as well as ZaloPay refund queries, reject nonpositive or mismatched amounts. MoMo success also requires a positive refund transaction ID and an amount. On `PaymentProtocolException`, look for `IRefundConflictEvidence` on `InnerException`. Observed fields are optional and for review only. Reconcile the original refund before changing the reservation.
 
 Use trusted HTTPS API endpoints. SDK clients disable automatic redirects and cookies. Apply the same settings to custom clients.
 

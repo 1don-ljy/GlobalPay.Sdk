@@ -1,12 +1,14 @@
 # 从公开 API 看三渠道能统一到哪一步
 
-**支付补查已统一。** 建单响应丢失时，调用方只需从服务端原记录还原绑定和查询条件，调用 `gateway.FindPaymentAsync(binding, query, ct)`。常规查单保留 `QueryPaymentAsync`。下一步优先考虑统一退款冲突信息和退款提交前的准备工作。
+**支付补查已统一。** 建单响应丢失时，调用方只需从服务端原记录还原绑定和查询条件，调用 `gateway.FindPaymentAsync(binding, query, ct)`。常规查单保留 `QueryPaymentAsync`。三个渠道现已支持[统一退款准备和冲突信息](refund-recovery.md)。
 
 ![上个预览版有两条补查路径，当前网关按原绑定委托三个渠道分别查询](payment-lookup.svg)
 
-## 这次的兼容性影响
+## 两次调整的兼容性影响
 
-- 比较点为本分支上一个预览版 `e643d77` 与移除入口后的 `c8c5db6`。之前已有统一补查，Airwallex 还可以走单独注册的操作。现在保留同一套[意图查询与商户单号搜索](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs)，由[统一网关](../src/GlobalPay.Core/Gateway/PaymentLookup.cs)复核结果、写回原绑定。
+与上一版 `38f7096` 相比，退款改造新增 4 个公开类型、4 个方法声明和 5 个只读属性，已有公开声明全部保留。下面的入口移除仅涉及更早的支付补查改造。
+
+- 支付补查的比较点为本分支早期预览版 `e643d77` 与移除入口后的 `c8c5db6`。之前已有统一补查，Airwallex 还可以走单独注册的操作。现在保留同一套[意图查询与商户单号搜索](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs)，由[统一网关](../src/GlobalPay.Core/Gateway/PaymentLookup.cs)复核结果、写回原绑定。
 - 三个目标各减少同一个公开扩展。ApiCompat 对 Airwallex 的每个目标各报告一条 `CP0002`。引用过旧方法的程序集需要[改调用并重新编译](../MIGRATION.md#接入三渠道统一补查)。仓库的 2.0 基线 `5ad9591` 没有该方法。通过 2.0 兼容检查不能说明任意两个预览版能直接替换 DLL。
 - 仍用 `IPaymentGateway` 作为业务入口。静态扩展将调用转给可选的 `IPaymentLookupGateway`，后者解析原绑定，调用渠道的 `IPaymentLookupProvider`。原网关和渠道接口没有新增必实现方法。只代理 `ExecuteAsync` 的装饰器需要转发新能力，否则报 `UNSUPPORTED_OPERATION`。
 
@@ -25,14 +27,14 @@
 
 | 包 | 公开类型 | 普通方法 | 其中扩展方法 | 其中直接扩展 IPaymentGateway |
 | --- | ---: | ---: | ---: | ---: |
-| Core | 82 | 122 | 3 | 3 |
+| Core | 86 | 126 | 4 | 4 |
 | Extensions.DependencyInjection | 2 | 10 | 1 | 0 |
 | Providers.Airwallex | 11 | 29 | 11 | 6 |
 | Providers.Momo | 10 | 23 | 5 | 1 |
 | Providers.ZaloPay | 6 | 27 | 8 | 4 |
-| 合计 | 111 | 211 | 28 | 14 |
+| 合计 | 115 | 215 | 29 | 15 |
 
-同一份清单另有 62 个公开构造函数、366 个属性、53 个字段和枚举值、8 个运算符和转换。普通方法的数量从 212 变为 211。[IPaymentGateway](../src/GlobalPay.Core/Abstractions/IPaymentGateway.cs) 自身的 13 个方法保持不变。每个渠道各有 4 个注册重载，另有 DI 的 `AddGlobalPay` 和 Airwallex 的订阅管理注册。
+同一份清单另有 62 个公开构造函数、371 个属性、53 个字段和枚举值、8 个运算符和转换。支付补查改造将普通方法从 212 个减为 211 个，退款改造后为 215 个。[IPaymentGateway](../src/GlobalPay.Core/Abstractions/IPaymentGateway.cs) 自身的 13 个方法保持不变。每个渠道各有 4 个注册重载，另有 DI 的 `AddGlobalPay` 和 Airwallex 的订阅管理注册。
 
 ## 哪些操作有重叠
 
@@ -40,22 +42,21 @@
 | --- | --- |
 | [选择与建单](../src/GlobalPay.Core/Merchants/PaymentPreparation.cs)的两组重载 | 按商户键选定会检查预留指纹，按条件路由可自动选商户。传 `PaymentSelection` 建单会先检查选定的绑定、指纹和路由，再委托原方法。新接入优先使用选定结果，保留两组重载 |
 | [ZaloPay 订单号](../src/GlobalPay.Providers.ZaloPay/ZaloPayMethods.cs) | `ResolveBindingAsync` 已准备 `ProviderOrderId`，正常建单不用再调用 `GenerateZaloPayOrderIdAsync`。后者适合只需要提前取号的流程。`GenerateOrderId` 使用实例时钟并校验，静态 `FormatAppTransId` 只负责格式化，不能代替校验 |
-| [ZaloPay 退款](../src/GlobalPay.Providers.ZaloPay/ZaloPayConfiguration.cs) | 新流程优先 `PrepareZaloPayRefundAsync`，一次解析原商户，补齐或复用退款号并校验。只取号用 `GenerateZaloPayRefundRequestIdAsync`，只检查已预留请求用 `ValidateZaloPayRefundAsync`。后者缺少预留号会拒绝。提交仍会重新校验 |
+| [ZaloPay 退款](../src/GlobalPay.Providers.ZaloPay/ZaloPayConfiguration.cs) | 新流程优先 `PrepareRefundAsync`。兼容入口 `PrepareZaloPayRefundAsync` 复用同一取号与校验逻辑，一次解析原商户，补齐或复用退款号并校验。只取号用 `GenerateZaloPayRefundRequestIdAsync`，只检查已预留请求用 `ValidateZaloPayRefundAsync`。后者缺少预留号会拒绝。提交仍会重新校验 |
 | [支付方式](../src/GlobalPay.Core/Gateway/ScopedPaymentMethods.cs) | `GetAvailablePaymentMethodsAsync` 查单个绑定。`GetAllAvailablePaymentMethodsAsync` 逐个读取，出错即停止。`GetPaymentMethodsReportAsync` 限制批量并发，分别返回成功和商户级错误。两种聚合已复用同一实现，保留不同失败语义 |
 | [通知](../src/GlobalPay.Core/Gateway/PaymentGateway.cs) | 业务调用 `VerifyNotificationAsync`。只支持支付的渠道通过 `VerifyAndParseWebhookAsync` 返回已验签事件，由网关包装。Airwallex 可以区分支付、退款和不支持的事件。`CanHandleWebhook` 只用于初筛 |
 | [注册和配置](../src/GlobalPay.Core/Gateway/PaymentGatewayBuilder.cs) | 每个渠道的配置委托包装 Options 重载。传绑定可指定状态和版本，无参注册面向外部配置。独立构建器与 [DI](../src/GlobalPay.Extensions.DependencyInjection/GlobalPayServiceCollectionExtensions.cs) 共享注册契约。保留这些静态扩展，业务代码无需分两套 |
 | [请求与结果标识](../src/GlobalPay.Core/Models/TransactionIdentifiers.cs) | 旧顶层 `ProviderTransactionId` 在建单时可能是意图 ID、请求号或令牌。新代码保存类型化订单号、请求号和已确认的成交流水。授权凭据仅在内存中使用，重启后按原绑定重新查单获取。历史字段留给旧调用方 |
 | [金额](../src/GlobalPay.Core/Primitives/Money.cs)、HTTP 和签名工具 | 币种快捷方法复用构造函数。`FromMajorExact` 会拒绝多余小数位，`FromMajor` 会按币种舍入。JSON、表单、原始字节与文本签名有不同输入约束，继续共用底层传输和计算实现 |
 
-## 下一步的抽象建议
+## 退款抽象的落地情况
 
-以下为设计建议，当前版本未新增这些接口。
-
-| 优先顺序 | 今天的调用方要处理什么 | 建议统一的部分 | 必须保留的渠道差异 |
+| 能力 | 上一版 | 当前版 | 保留的差异 |
 | --- | --- | --- | --- |
-| 1 · 退款冲突信息 | 分别读取 [MoMo 异常](../src/GlobalPay.Providers.Momo/MomoRefundConflictException.cs)和 [ZaloPay 异常](../src/GlobalPay.Providers.ZaloPay/ZaloPayRefundConflictException.cs) | 在 Core 增加只读接口 `IRefundConflictEvidence`，两个现有异常实现它。宿主只检查一次 `PaymentProtocolException.InnerException` | 保留具体异常、原始主码和子码。观察到的状态、退款号、金额只供核对，不能据此确认或释放退款 |
-| 2 · 退款准备 | [宿主](../samples/Host/ZaloPayHost.cs)单独调用 ZaloPay 准备方法。Airwallex 和 MoMo 在提交时选择请求号并检查原支付 | 增加可选 `PrepareRefundAsync`，返回补齐原绑定和请求号的 `RefundRequest`，由宿主持久化后调用已有 `RefundAsync`。准备阶段不发送退款 | Airwallex 需要意图 ID，MoMo 需要已确认的 transId，ZaloPay 需要 zp_trans_id 和含越南日期、应用号的退款号。重启不能替换原编号 |
-| 3 · 能力发现 | 宿主知道某个渠道类型，也未必知道当前注册能否使用某项功能 | 需要动态展示功能时，再考虑在无密钥描述中区分是否支持补查、查退、授权决策等 | 描述只能用于提示。执行时仍检查授权、当前状态、产品、凭据及操作注册 |
+| 退款冲突信息 | 分别读取 [MoMo 异常](../src/GlobalPay.Providers.Momo/MomoRefundConflictException.cs)和 [ZaloPay 异常](../src/GlobalPay.Providers.ZaloPay/ZaloPayRefundConflictException.cs) | 两个原异常实现 `IRefundConflictEvidence`。Airwallex 在确认归属后也能提供冲突信息。宿主可统一检查 `PaymentProtocolException.InnerException` | 保留具体异常和原始状态码。观察到的状态、退款号、金额只供核对 |
+| 退款准备 | 宿主单独处理 ZaloPay 编号。Airwallex 和 MoMo 在提交时选择请求号 | [PrepareRefundAsync](../src/GlobalPay.Core/Gateway/RefundPreparation.cs) 返回补齐原绑定和请求号的 `RefundRequest`，由[宿主](../samples/Host/ZaloPayHost.cs)持久化后调用已有 `RefundAsync` | Airwallex 需要意图 ID，MoMo 需要已确认的 transId，ZaloPay 需要 zp_trans_id 和含越南日期、应用号的退款号 |
+
+**后续可评估能力发现。** 如果宿主需要按注册动态展示操作，可以考虑在无密钥描述中标注补查、查退、授权决策等能力。描述只能用于提示。执行时仍检查授权、当前状态、产品、凭据及操作注册。
 
 **暂时留在渠道包。** 当前 11 个直接面向网关的渠道扩展中，Airwallex 有一项[银行查询](../src/GlobalPay.Providers.Airwallex/AirwallexConfiguration.cs)和五项[订阅管理操作](../src/GlobalPay.Providers.Airwallex/AirwallexWebhookOperations.cs)，MoMo 有[授权确认或取消](../src/GlobalPay.Providers.Momo/MomoConfirmation.cs)，ZaloPay 有上述四个编号与退款操作。订阅管理有独立凭据，授权决策需要真实授权凭据和持久化互斥。没有第二个具备相同语义的实现前，保留这些操作的类型和权限边界。低层 `SendAuthenticatedAsync` 不应通过业务网关暴露。
 

@@ -388,9 +388,11 @@ public static partial class Examples
 
 **兼容边界**　MoMo、ZaloPay 查单依赖渠道订单号。单独设置顶层 `ProviderTransactionId` 不校验响应流水。已有确认流水时传 `Payment.ProviderTransactionId` 和 `ExpectedAmount`。旧退款入口在 `Payment` 缺失时会把数字旧值当成成交流水，请先核实来源。新接入始终传原单的 `PaymentIdentifiers`，禁止把请求号或客户端令牌用作退款流水。
 
-先检查已有退款预留和原单归属。越南渠道需要已确认的交易号。示例假设业务退款号符合各渠道的格式，`tryReserve` 同时检查币种、原子占用可退余额并保存渠道请求号。
+Airwallex、MoMo 和 ZaloPay 统一使用 [PrepareRefundAsync](src/GlobalPay.Core/Gateway/RefundPreparation.cs)。先查已有预留并核对原支付。准备阶段读取原商户配置、校验请求，返回带 `Binding` 和 `ProviderRefundRequestId` 的新请求。它不发起渠道请求，也不占用余额。旧的 `PrepareZaloPayRefundAsync` 和现有提交、查退方法继续可用。
 
-MoMo 按 `ProviderRefundRequestId ?? IdempotencyKey ?? MerchantRefundId` 取退款请求号。预留前检查最终值满足[渠道 50 字符上限](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)，SDK 当前不检查该长度。保存 `RefundResult.Identifiers` 供查退使用。旧顶层 `ProviderRefundId` 可能是占位值 `"0"`，此时结构化字段为 `null`，不要把占位值传给查询。
+示例中的 `tryReserve` 在同一事务里校验原付款币种、按原商户和业务退款号去重、检查并占用可退余额、保存请求号和付款标识。只有首次成功提交预留事务的调用方才能发送。提交超时或取消后保留占用，使用独立取消令牌查退，禁止自动重发。详见[退款流程与重启恢复](docs/refund-recovery.md)。
+
+Airwallex 和 MoMo 按 `ProviderRefundRequestId ?? IdempotencyKey ?? MerchantRefundId` 取退款请求号。ZaloPay 缺少前两项时生成含越南日期和应用号的退款编号。已有编号不重新生成。MoMo 预留前检查最终值满足[渠道 50 字符上限](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)，SDK 当前不检查该长度。保存 `RefundResult.Identifiers` 供查退使用。旧顶层 `ProviderRefundId` 可能是占位值 `"0"`，此时结构化字段为 `null`，不要把占位值传给查询。
 
 ```csharp
 public static partial class Examples
@@ -399,27 +401,22 @@ public static partial class Examples
         string order, PaymentIdentifiers paid, string refund, Money amount,
         Func<RefundRequest, CancellationToken, Task<bool>> tryReserve, CancellationToken ct)
     {
-        bool zalo = saved.ChannelKey == PaymentProviders.ZaloPay;
-        var request = new RefundRequest
+        var request = await gateway.PrepareRefundAsync(saved, new RefundRequest
         {
-            Binding = saved, MerchantOrderId = order, MerchantRefundId = refund,
-            Payment = paid, RefundAmount = amount,
-            ProviderRefundRequestId = zalo ? null : refund
-        };
-        if (zalo) request = await gateway.PrepareZaloPayRefundAsync(saved, request, ct);
+            MerchantOrderId = order, MerchantRefundId = refund,
+            Payment = paid, RefundAmount = amount
+        }, ct);
         if (!await tryReserve(request, ct))
             throw new InvalidOperationException("Reconcile the existing refund.");
         return await gateway.RefundAsync(saved, request, ct);
     }
 
-    public static Task<RefundQueryResult> QueryZaloPayRefundAsync(IPaymentGateway gateway,
-        PaymentBinding saved, string refund, string savedRequestId, CancellationToken ct) =>
-        gateway.QueryRefundAsync(saved, new QueryRefundRequest
-        {
-            Binding = saved, MerchantRefundId = refund, ProviderRefundRequestId = savedRequestId
-        }, ct);
+    public static IRefundConflictEvidence? ReadRefundConflict(PaymentProtocolException error) =>
+        error.InnerException as IRefundConflictEvidence;
 }
 ```
+
+当提交或查退抛出 `PaymentProtocolException` 时，可以统一读取 [IRefundConflictEvidence](src/GlobalPay.Core/Models/TransactionIdentifiers.cs) 的观测状态、退款号、金额、原始主码及子码。缺少可归属证据时可能为空。即使观测状态为成功也要暂停自动结算和释放余额，按原预留复核。
 
 三个渠道均可传入原付款标识和预留的**退款金额**。渠道返回金额时 SDK 会核对。Airwallex 需要退款响应中的 `ProviderRefundId`，超时未取得该编号时应通过验签后的退款通知或商户后台核对。MoMo 按商户退款号查找 `refundTrans` 中对应的明细，查询成功却没有匹配项时仍为 `Pending`。
 

@@ -390,9 +390,11 @@ public static partial class Examples
 
 **Compatibility**　MoMo and ZaloPay query by channel order ID. The top-level `ProviderTransactionId` alone does not check the returned settlement. Supply `Payment.ProviderTransactionId` when known and include `ExpectedAmount`. Legacy refunds without `Payment` treat a numeric legacy value as a settlement ID. Verify the source first. New integrations should pass the original `PaymentIdentifiers` and keep request IDs and checkout tokens out of settlement fields.
 
-First check for a prior reservation and verify ownership of the original payment. The Vietnamese channels require a confirmed transaction ID. The example assumes channel-compatible refund references. The reservation callback verifies currency, atomically reserves refundable funds and saves the request ID.
+All three channels support [PrepareRefundAsync](src/GlobalPay.Core/Gateway/RefundPreparation.cs). Check for an existing reservation and verify ownership first. Preparation resolves the original registration, validates the refund and returns a copy with `Binding` and `ProviderRefundRequestId`. It makes no payment API calls and reserves no funds. Existing submission, query and `PrepareZaloPayRefundAsync` calls still work.
 
-MoMo takes the refund request ID from `ProviderRefundRequestId ?? IdempotencyKey ?? MerchantRefundId`. Check the final value against the [50-character limit](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/) before reservation. The SDK currently leaves that length check to the host. Save `RefundResult.Identifiers` for lookup. If the legacy top-level `ProviderRefundId` is the placeholder `"0"`, the structured field is null. Omit the placeholder from queries.
+In one transaction, `tryReserve` verifies the original currency, enforces uniqueness per merchant and refund, reserves available funds and stores the identifiers. Only the caller that commits a new reservation can submit. After a timeout or cancellation keep the reservation and reconcile with a fresh cancellation token. Never automatically resend. See [refund recovery](docs/refund-recovery.md) (Chinese).
+
+Airwallex and MoMo use `ProviderRefundRequestId ?? IdempotencyKey ?? MerchantRefundId`. ZaloPay generates a dated ID with the app ID when both explicit keys are absent. A supplied ID is never replaced. For MoMo, check the final value against the [50-character limit](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/) before reservation. The SDK currently leaves that length check to the host. Save `RefundResult.Identifiers` for lookup. If the legacy top-level `ProviderRefundId` is the placeholder `"0"`, the structured field is null. Omit the placeholder from queries.
 
 ```csharp
 public static partial class Examples
@@ -401,27 +403,22 @@ public static partial class Examples
         string order, PaymentIdentifiers paid, string refund, Money amount,
         Func<RefundRequest, CancellationToken, Task<bool>> tryReserve, CancellationToken ct)
     {
-        bool zalo = saved.ChannelKey == PaymentProviders.ZaloPay;
-        var request = new RefundRequest
+        var request = await gateway.PrepareRefundAsync(saved, new RefundRequest
         {
-            Binding = saved, MerchantOrderId = order, MerchantRefundId = refund,
-            Payment = paid, RefundAmount = amount,
-            ProviderRefundRequestId = zalo ? null : refund
-        };
-        if (zalo) request = await gateway.PrepareZaloPayRefundAsync(saved, request, ct);
+            MerchantOrderId = order, MerchantRefundId = refund,
+            Payment = paid, RefundAmount = amount
+        }, ct);
         if (!await tryReserve(request, ct))
             throw new InvalidOperationException("Reconcile the existing refund.");
         return await gateway.RefundAsync(saved, request, ct);
     }
 
-    public static Task<RefundQueryResult> QueryZaloPayRefundAsync(IPaymentGateway gateway,
-        PaymentBinding saved, string refund, string savedRequestId, CancellationToken ct) =>
-        gateway.QueryRefundAsync(saved, new QueryRefundRequest
-        {
-            Binding = saved, MerchantRefundId = refund, ProviderRefundRequestId = savedRequestId
-        }, ct);
+    public static IRefundConflictEvidence? ReadRefundConflict(PaymentProtocolException error) =>
+        error.InnerException as IRefundConflictEvidence;
 }
 ```
+
+When submission or lookup throws `PaymentProtocolException`, check the inner exception for [IRefundConflictEvidence](src/GlobalPay.Core/Models/TransactionIdentifiers.cs). Its observed status, refund ID, amount and raw codes are for reconciliation only. Evidence can be absent. Even an observed success cannot confirm a refund or release a reservation.
 
 For all three channels, pass the saved payment and reserved **refund** amount. The SDK compares the amount when the channel supplies it. Airwallex needs the returned `ProviderRefundId`. If a timeout left that ID unknown, reconcile through a verified refund event or the merchant account. MoMo looks up the merchant refund ID and checks the matching `refundTrans` entry. A successful lookup with no matching entry stays `Pending`.
 
