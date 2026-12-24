@@ -36,6 +36,15 @@ public static partial class AirwallexGatewayBuilderExtensions
         new(PaymentProviders.Airwallex, true, (provider, query, ct) =>
             ((IAirwallexPaymentProvider)provider).GetAvailableBanksAsync(query.Method, query.Country, ct));
 
+    internal static PaymentProviderDescriptor DescribeOperations(PaymentProviderDescriptor descriptor, bool canManageWebhooks)
+    {
+        if (descriptor.SupportsPayments)
+            descriptor = descriptor.WithOperation(PaymentCapability.QueryBanks, Banks);
+        return canManageWebhooks
+            ? descriptor.WithOperation(PaymentCapability.ManageWebhooks, WebhookOperations)
+            : descriptor;
+    }
+
     private static void RegisterOperations(IPaymentRegistrationBuilder builder)
     {
         builder.AddOperation(Banks);

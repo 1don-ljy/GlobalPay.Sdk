@@ -15,6 +15,9 @@ public static partial class AirwallexGatewayBuilderExtensions
     private static readonly PaymentOperation<string, bool> DeleteWebhook =
         new(PaymentProviders.Airwallex, true, (p, id, ct) => Management(p).DeleteWebhookAsync(id, ct));
 
+    private static readonly PaymentOperation[] WebhookOperations =
+        { CreateWebhook, GetWebhook, ListWebhooks, UpdateWebhook, DeleteWebhook };
+
     private static AirwallexPaymentProvider Management(IPaymentProvider provider) =>
         provider as AirwallexPaymentProvider ?? throw new GlobalPayException(
             "Provider does not support Airwallex webhook management.", provider.ProviderKey, "UNSUPPORTED_OPERATION");
@@ -27,11 +30,7 @@ public static partial class AirwallexGatewayBuilderExtensions
         where TBuilder : IPaymentRegistrationBuilder
     {
         if (builder == null) throw new ArgumentNullException(nameof(builder));
-        builder.AddOperation(CreateWebhook);
-        builder.AddOperation(GetWebhook);
-        builder.AddOperation(ListWebhooks);
-        builder.AddOperation(UpdateWebhook);
-        builder.AddOperation(DeleteWebhook);
+        foreach (var operation in WebhookOperations) builder.AddOperation(operation);
         return builder;
     }
 

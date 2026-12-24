@@ -52,17 +52,35 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     public static PaymentProviderDescriptor Describe(AirwallexOptions options)
     {
         if (options == null) throw new ArgumentNullException(nameof(options));
+        return Describe(options, !options.WebhookOnly, options.CanVerify, options.WebhookManagement != null);
+    }
+
+    /// <summary>Project secret-free directory settings. Supply the effective credential and verification
+    /// roles of this revision without loading API keys, signing secrets or administrative credentials.</summary>
+    public static PaymentProviderDescriptor Describe(AirwallexOptions options, bool supportsPayments,
+        bool canVerifyWebhooks, bool canManageWebhooks)
+    {
+        if (options == null) throw new ArgumentNullException(nameof(options));
+        var capabilities = supportsPayments
+            ? PaymentCapability.CreatePayment | PaymentCapability.QueryPayment | PaymentCapability.FindPayment |
+              PaymentCapability.PrepareRefund | PaymentCapability.Refund | PaymentCapability.QueryRefund |
+              PaymentCapability.QueryPaymentMethods
+            : PaymentCapability.None;
+        if (canVerifyWebhooks && options.EnableWebhooks != false)
+            capabilities |= PaymentCapability.VerifyPaymentNotification | PaymentCapability.VerifyRefundNotification;
+
         var checkout = (options.CheckoutMethodCodes ?? new[] { "card" }).Select(code => new AvailablePaymentMethod
         {
             ProviderKey = options.ProviderKey, MethodCode = code, DisplayName = code,
             Category = InferMethodCategory(code), RequiresClientSelection = true
         }).ToArray();
-        return new PaymentProviderDescriptor
+        var descriptor = new PaymentProviderDescriptor
         {
             ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.Airwallex,
             Preparation = new Checkout(options.CheckoutMethodCodes == null),
-            SupportsPayments = !options.WebhookOnly,
+            SupportsPayments = supportsPayments,
+            Capabilities = capabilities,
             UseSandbox = options.UseSandbox,
             DisplayName = "Airwallex Global Payments",
             Priority = options.Priority,
@@ -72,9 +90,10 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
                 Currency.USD, Currency.EUR, Currency.GBP, Currency.HKD,
                 Currency.SGD, Currency.AUD, Currency.CNY, Currency.VND, Currency.JPY
             },
-            Methods = options.WebhookOnly ? Array.Empty<AvailablePaymentMethod>() : checkout,
+            Methods = supportsPayments ? checkout : Array.Empty<AvailablePaymentMethod>(),
             SupportedWalletBrands = checkout.Where(m => m.Category == PaymentMethodType.Wallet).Select(m => m.MethodCode).ToArray()
         };
+        return AirwallexGatewayBuilderExtensions.DescribeOperations(descriptor, canManageWebhooks);
     }
 
     public async Task<PaymentResult> CreatePaymentAsync(
