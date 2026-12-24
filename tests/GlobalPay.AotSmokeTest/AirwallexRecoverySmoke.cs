@@ -114,7 +114,7 @@ internal static class AirwallexRecoverySmoke
                 MerchantOrderId = row.Order, PaymentAttemptId = row.Attempt, ProviderRequestId = row.Request
             }
         };
-        var result = await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(binding, query);
+        var result = await gateway.FindPaymentAsync(binding, query);
         Require(channel.Logins == 1 && channel.Creates == 0 && channel.Lists == 1 && result?.Identifiers?.PaymentAttemptId == row.Attempt);
         return result == null ? null : Match(result.Identifiers, result.Status, result.Amount, result.CapturedAmount, result.Metadata);
     }

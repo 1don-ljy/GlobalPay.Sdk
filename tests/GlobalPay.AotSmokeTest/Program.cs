@@ -54,6 +54,13 @@ try
     using var dynamicRoot = dynamicServices.BuildServiceProvider(validateScopes: true);
     await ExerciseExternal(dynamicRoot.GetRequiredService<IPaymentGateway>(), store);
     await AirwallexRecoverySmoke.Run();
+    foreach (var channel in new[] { "momo", "zalopay" })
+    {
+        string saved = "";
+        await VietnamRecoverySmoke.Submit(channel, value => saved = value);
+        await VietnamRecoverySmoke.Recover(channel, saved);
+    }
+    Console.WriteLine("PASS FindPaymentAsync on all three channels, lost responses, restored identifiers and Vietnam midnight");
     Console.WriteLine("PASS Airwallex scoped login, lost response, restored binding, merchant lookup, signed metadata and capture checks");
     Console.WriteLine("PASS standalone + DI, cache diagnostics, prefilter, eviction, fixed + dynamic, three channels, rotation, capture and redirect recovery, payments, queries, refunds, signatures, configuration pages, subscriptions");
     return 0;
@@ -173,10 +180,11 @@ static async Task Exercise(IPaymentGateway gateway)
         var order = await gateway.CreatePaymentAsync(choice);
         Check(order.Identifiers?.Binding == binding, "bound identifiers");
         Check(order.Status == PaymentStatus.RequiresAction && order.NextAction.ActionType != NextActionType.None, "action");
-        var paid = await gateway.QueryPaymentAsync(binding, new QueryPaymentRequest
-        {
-            MerchantOrderId = "order", Payment = order.Identifiers, ExpectedAmount = value
-        });
+        var query = new QueryPaymentRequest { MerchantOrderId = "order", Payment = order.Identifiers, ExpectedAmount = value };
+        var paid = await gateway.QueryPaymentAsync(binding, query);
+        var found = await gateway.FindPaymentAsync(binding, query);
+        Check(found?.Identifiers == paid.Identifiers && found?.Status == paid.Status && found.Amount == value,
+            "bound lookup matches ID query");
         if (key == PaymentProviders.Momo)
         {
             Check(order.Authorization == null && paid.Authorization?.ProviderAuthorizationId == "77" &&

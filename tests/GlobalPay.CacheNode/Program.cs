@@ -4,6 +4,26 @@ using GlobalPay.Http;
 using GlobalPay.Providers.Airwallex;
 using GlobalPay.Samples;
 
+if (args is ["recover", "momo" or "zalopay", var reservation])
+{
+    switch (Console.ReadLine())
+    {
+        case "submit":
+            await VietnamRecoverySmoke.Submit(args[1], value =>
+            {
+                using var writer = new StreamWriter(File.Open(reservation, FileMode.CreateNew, FileAccess.Write));
+                writer.Write(value);
+            });
+            Console.WriteLine("timeout");
+            break;
+        case "lookup":
+            await VietnamRecoverySmoke.Recover(args[1], File.ReadAllText(reservation));
+            Console.WriteLine("paid");
+            break;
+    }
+    return;
+}
+
 if (args is ["airwallex", var paymentDatabase])
 {
     await AirwallexWorker.Run(paymentDatabase);

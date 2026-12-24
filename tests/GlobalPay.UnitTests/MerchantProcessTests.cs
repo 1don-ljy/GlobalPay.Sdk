@@ -63,6 +63,25 @@ public sealed class MerchantProcessTests
         }
     }
 
+    [Theory]
+    [InlineData("momo")]
+    [InlineData("zalopay")]
+    public async Task IndependentProcessesRecoverAnInterruptedPaymentWithoutAnotherCreate(string channel)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"gp-order-{Guid.NewGuid():N}.json");
+        try
+        {
+            await using (var submit = new Node("recover", channel, path))
+                await submit.Expect("submit", "timeout");
+            var saved = File.ReadAllText(path);
+            await using var poll = new Node("recover", channel, path);
+            await using var retry = new Node("recover", channel, path);
+            await Task.WhenAll(poll.Expect("lookup", "paid"), retry.Expect("lookup", "paid"));
+            Assert.Equal(saved, File.ReadAllText(path));
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     public async Task TimedOutCreationIsRecoveredOnceAcrossConcurrentPollingCallbacksAndRestarts()
     {
