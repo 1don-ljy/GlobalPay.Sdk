@@ -47,6 +47,12 @@ public static class Program
         {
             var owner = registration.Binding;
             bool air = owner.ChannelKey == PaymentProviders.Airwallex;
+            var support = await gateway.GetCapabilitiesAsync(owner);
+            if (support.Binding != owner || support.Revision != registration.Revision ||
+                !support.Supports(PaymentCapability.FindPayment | PaymentCapability.PrepareRefund | PaymentCapability.QueryRefund) ||
+                support.Supports(PaymentCapability.QueryBanks) != air ||
+                support.Supports(PaymentCapability.ConfirmPayment) != (owner.ChannelKey == PaymentProviders.Momo) ||
+                support.Supports(PaymentCapability.GenerateOrderId) != (owner.ChannelKey == PaymentProviders.ZaloPay)) return 13;
             var prepared = await gateway.PrepareRefundAsync(owner, new RefundRequest
             {
                 MerchantOrderId = "o", MerchantRefundId = "r1", RefundAmount = Money.Vnd(10000),
@@ -71,6 +77,8 @@ public static class Program
         var tenant = new PaymentScope("vn-store", true, new[] { PaymentProviders.Momo });
         var merchant = await payments.GetRegistrationAsync(tenant, PaymentProviders.Momo);
         if ((await payments.GetAvailablePaymentMethodsAsync(merchant.Binding)).Count == 0) return 8;
+        if (!(await payments.GetCapabilitiesAsync(merchant.Binding)).Supports(
+            PaymentCapability.CreatePayment | PaymentCapability.ConfirmPayment)) return 14;
         var ipn = await payments.VerifyNotificationAsync(merchant.Binding, WebhookRawContext.FromUtf8(callback));
         if (ipn is not PaymentNotification ok || ok.Payment.Identifiers?.Binding != merchant.Binding) return 9;
         await VerifyCheckout(gateway, scope);
@@ -83,6 +91,7 @@ public static class Program
                 o.WebhookManagement = new AirwallexWebhookCredentials("admin", "management-key");
             }).AddAirwallexWebhookManagement().Build();
         var aw = await admin.GetRegistrationAsync(scope, PaymentProviders.Airwallex);
+        if ((await admin.GetCapabilitiesAsync(aw.Binding)).Available != PaymentCapability.ManageWebhooks) return 15;
         var hook = await admin.CreateAirwallexWebhookAsync(aw.Binding, new AirwallexCreateWebhookRequest
         {
             RequestId = "r", Url = "https://merchant.example/callback", Version = "2022-11-11",
