@@ -33,11 +33,13 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
     {
         using var connection = new SqliteConnection(_connection);
         connection.Open();
+        using var tx = connection.BeginTransaction(deferred: false);
         using var command = connection.CreateCommand();
+        command.Transaction = tx;
         command.CommandText = """
             CREATE TABLE IF NOT EXISTS airwallex_merchants(
                 tenant TEXT NOT NULL, sandbox INTEGER NOT NULL, provider_key TEXT NOT NULL, registration TEXT NOT NULL,
-                client TEXT NOT NULL, account TEXT, revision INTEGER NOT NULL, state INTEGER NOT NULL, secret_ref TEXT NOT NULL,
+                client TEXT NOT NULL, account TEXT, revision INTEGER NOT NULL, state INTEGER NOT NULL, secret_ref TEXT NOT NULL, login_account TEXT,
                 PRIMARY KEY(tenant,sandbox,provider_key), UNIQUE(tenant,sandbox,registration));
             CREATE TABLE IF NOT EXISTS merchant_consumers(
                 node TEXT PRIMARY KEY NOT NULL, sequence INTEGER NOT NULL);
@@ -46,6 +48,13 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
                 provider_key TEXT NOT NULL, revision INTEGER NOT NULL);
             """;
         command.ExecuteNonQuery();
+        command.CommandText = "SELECT COUNT(*) FROM pragma_table_info('airwallex_merchants') WHERE name='login_account'";
+        if (command.ExecuteScalar() is 0L)
+        {
+            command.CommandText = "ALTER TABLE airwallex_merchants ADD COLUMN login_account TEXT";
+            command.ExecuteNonQuery();
+        }
+        tx.Commit();
     }
 
     public long Save(PaymentBinding binding, string secretReference, MerchantState state, long expectedRevision)
@@ -61,18 +70,20 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
         command.Transaction = tx;
         command.CommandText = expectedRevision == 0
             ? """
-                INSERT INTO airwallex_merchants VALUES(
-                    $tenant,$sandbox,$key,$id,$client,$account,$revision,$state,$ref)
+                INSERT INTO airwallex_merchants(
+                    tenant,sandbox,provider_key,registration,client,account,revision,state,secret_ref,login_account)
+                VALUES($tenant,$sandbox,$key,$id,$client,$account,$revision,$state,$ref,$login)
                 """
             : """
                 UPDATE airwallex_merchants SET revision=$revision,state=$state,secret_ref=$ref
                 WHERE tenant=$tenant AND sandbox=$sandbox AND provider_key=$key AND revision=$expected
-                    AND registration=$id AND client=$client AND account IS $account
+                    AND registration=$id AND client=$client AND account IS $account AND login_account IS $login
                 """;
         Bind(command, binding.Address);
         command.Parameters.AddWithValue("$id", binding.RegistrationId);
         command.Parameters.AddWithValue("$client", binding.MerchantId);
         command.Parameters.AddWithValue("$account", (object?)binding.AccountId ?? DBNull.Value);
+        command.Parameters.AddWithValue("$login", (object?)binding.LoginAsAccountId ?? DBNull.Value);
         command.Parameters.AddWithValue("$ref", secretReference);
         command.Parameters.AddWithValue("$state", (int)state);
         command.Parameters.AddWithValue("$revision", revision);
@@ -134,7 +145,7 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
         await db.OpenAsync(cancellationToken);
         await using var cmd = db.CreateCommand();
         cmd.CommandText = """
-            SELECT provider_key,registration,client,account,revision,state FROM airwallex_merchants
+            SELECT provider_key,registration,client,account,revision,state,login_account FROM airwallex_merchants
             WHERE tenant=$tenant AND sandbox=$sandbox AND provider_key=$key
             """;
         Bind(cmd, address);
@@ -152,13 +163,14 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
             await using var cmd = db.CreateCommand();
             cmd.CommandText = """
                 SELECT secret_ref FROM airwallex_merchants WHERE tenant=$tenant AND sandbox=$sandbox
-                AND provider_key=$key AND registration=$id AND client=$client AND account IS $account
+                AND provider_key=$key AND registration=$id AND client=$client AND account IS $account AND login_account IS $login
                 AND revision=$expected AND state IN ($active,$draining)
                 """;
             Bind(cmd, binding.Address);
             cmd.Parameters.AddWithValue("$id", binding.RegistrationId);
             cmd.Parameters.AddWithValue("$client", binding.MerchantId);
             cmd.Parameters.AddWithValue("$account", (object?)binding.AccountId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$login", (object?)binding.LoginAsAccountId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$expected", expectedRevision);
             cmd.Parameters.AddWithValue("$active", (int)MerchantState.Active);
             cmd.Parameters.AddWithValue("$draining", (int)MerchantState.Draining);
@@ -175,7 +187,7 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
         {
             ProviderKey = binding.ProviderKey, UseSandbox = binding.Address.UseSandbox,
             ClientId = binding.MerchantId, OnBehalfOfAccountId = binding.AccountId,
-            ApiKey = apiKey, EnableWebhooks = false
+            LoginAsAccountId = binding.LoginAsAccountId, ApiKey = apiKey, EnableWebhooks = false
         });
     }
 
@@ -192,7 +204,7 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
         var snapshot = Convert.ToString(await cmd.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture)!;
         if (scope.AllowedKeys?.Count == 0) return new PaymentRegistrationPage(Array.Empty<PaymentRegistration>(), snapshot);
         cmd.CommandText = """
-            SELECT provider_key,registration,client,account,revision,state FROM airwallex_merchants
+            SELECT provider_key,registration,client,account,revision,state,login_account FROM airwallex_merchants
             WHERE tenant=$tenant AND sandbox=$sandbox AND provider_key>$cursor
             """;
         cmd.Parameters.AddWithValue("$tenant", scope.TenantId);
@@ -220,7 +232,7 @@ public sealed class SqliteAirwallexStore : IPaymentConfigurationStore, IPaymentR
     {
         var address = new PaymentAddress(tenant, sandbox, new PaymentProviderKey(row.GetString(0)));
         var binding = new PaymentBinding(address, row.GetString(1), PaymentProviders.Airwallex,
-            row.GetString(2), row.IsDBNull(3) ? null : row.GetString(3));
+            row.GetString(2), row.IsDBNull(3) ? null : row.GetString(3), row.IsDBNull(6) ? null : row.GetString(6));
         var descriptor = AirwallexPaymentProvider.Describe(new AirwallexOptions
         {
             ProviderKey = address.ProviderKey, UseSandbox = sandbox

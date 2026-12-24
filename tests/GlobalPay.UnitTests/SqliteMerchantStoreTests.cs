@@ -16,6 +16,60 @@ public sealed class SqliteMerchantStoreTests
         Assert.True(loaded >= new Version(3, 50, 2), $"SQLite {loaded} predates the fix for GHSA-2m69-gcr7-jv3q.");
     }
 
+    [Fact]
+    public async Task UpgradesLegacyRowsAndPinsTheLoginAccountAcrossReopensAndRotation()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"gp-{Guid.NewGuid():N}.db");
+        var secrets = new List<string>();
+        SqliteAirwallexStore Open() => new(path, (reference, _) =>
+        {
+            secrets.Add(reference);
+            return Task.FromResult("test-key");
+        });
+        var scope = new PaymentScope("t", true);
+        PaymentBinding Merchant(string key, string? login) => new(scope.Address(new PaymentProviderKey(key)),
+            key, PaymentProviders.Airwallex, "client", "connected", login);
+        try
+        {
+            using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False"))
+            {
+                connection.Open();
+                using var cmd = connection.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE airwallex_merchants(
+                        tenant TEXT NOT NULL, sandbox INTEGER NOT NULL, provider_key TEXT NOT NULL, registration TEXT NOT NULL,
+                        client TEXT NOT NULL, account TEXT, revision INTEGER NOT NULL, state INTEGER NOT NULL, secret_ref TEXT NOT NULL,
+                        PRIMARY KEY(tenant,sandbox,provider_key), UNIQUE(tenant,sandbox,registration));
+                    INSERT INTO airwallex_merchants VALUES('t',1,'old','old','client','connected',1,1,'legacy');
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+            var writer = Open();
+            writer.Initialize();
+            var a = Merchant("shop", "A");
+            writer.Save(a, "v1", MerchantState.Active, 0);
+            var reader = Open();
+            reader.Initialize();
+            var old = Merchant("old", null);
+            Assert.Equal(old, (await reader.GetRevisionAsync(old.Address, default))!.Binding);
+            Assert.Equal(a, (await reader.GetRevisionAsync(a.Address, default))!.Binding);
+            var page = await reader.GetPageAsync(scope, null, 5, default);
+            Assert.Equal(new[] { old, a }, page.Items.Select(r => r.Binding));
+            foreach (var wrong in new[] { Merchant("shop", "B"), Merchant("shop", null), Merchant("old", "A") })
+            {
+                Assert.Null(await reader.LoadAsync(wrong, 1, default));
+                Assert.Throws<InvalidOperationException>(() => writer.Save(wrong, "wrong", MerchantState.Active, 1));
+            }
+            Assert.Empty(secrets);
+            Assert.Equal(old, (await reader.LoadAsync(old, 1, default))!.Binding);
+            writer.Save(a, "v2", MerchantState.Draining, 1);
+            Assert.Null(await reader.LoadAsync(a, 1, default));
+            Assert.Equal(a, (await reader.LoadAsync(a, 2, default))!.Binding);
+            Assert.Equal(new[] { "legacy", "v2" }, secrets);
+        }
+        finally { File.Delete(path); }
+    }
+
     [Theory]
     [InlineData(MerchantState.Active)]
     [InlineData(MerchantState.Revoked)]
