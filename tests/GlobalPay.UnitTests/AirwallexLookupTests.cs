@@ -40,6 +40,24 @@ public sealed class AirwallexLookupTests
             .AddAirwallex(Shop, Options(), state).Build();
 
     [Fact]
+    public async Task BoundRecoveryWorksWithoutRegisteringAnyChannelOperations()
+    {
+        var handler = Respond(Page(Item));
+        using var http = new HttpClient(handler);
+        var provider = new AirwallexPaymentProvider(new DefaultPaymentHttpTransport(http), Options());
+        IPaymentGateway gateway = new PaymentGateway(new[] { provider });
+        var scope = new PaymentScope(PaymentScope.DefaultTenant, true);
+        var binding = (await gateway.GetRegistrationAsync(scope, provider.ProviderKey)).Binding;
+        var saved = Query.Payment! with { Binding = binding };
+
+        var found = await gateway.FindPaymentAsync(binding, Query with { Payment = saved });
+
+        Assert.Equal(saved with { ProviderOrderId = "int_a" }, found!.Identifiers);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal("/api/v1/pa/payment_intents", handler.Requests.Last().Uri.AbsolutePath);
+    }
+
+    [Fact]
     public async Task UnifiedLookupUsesListOnlyUntilTheIntentIsKnown()
     {
         var handler = new RecordedHttpMessageHandler((req, _, _) => JsonResponse(req.RequestUri!.AbsolutePath switch
@@ -113,7 +131,7 @@ public sealed class AirwallexLookupTests
             });
         var before = SavedPayment.BeforeDispatch(selection);
         Assert.Equal(Query, before.Restore());
-        var found = await Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop, before.Restore());
+        var found = await Start(http).FindPaymentAsync(Shop, before.Restore());
         var after = SavedPayment.Save(found!.Identifiers!, Money.Hkd(100));
         Assert.Equal(before with { OrderId = "int_a" }, after);
         Assert.Equal(found.Identifiers, after.Restore().Payment);
@@ -134,7 +152,7 @@ public sealed class AirwallexLookupTests
         using var http = new HttpClient(handler);
         var gateway = Start(http, MerchantState.Draining);
         var req = Query with { MerchantOrderId = order, Payment = Query.Payment! with { MerchantOrderId = order } };
-        var result = await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, req);
+        var result = await gateway.FindPaymentAsync(Shop, req);
         Assert.NotNull(result);
         Assert.Equal(Shop.ProviderKey, result.ProviderKey);
         Assert.Equal(PaymentStatus.Succeeded, result.Status);
@@ -161,7 +179,7 @@ public sealed class AirwallexLookupTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task DirectoryRegistrationSupportsEmptyThenVisibleThenRevokedWithoutRecreating(bool unified)
+    public async Task DirectoryRegistrationSupportsEmptyThenVisibleThenRevokedWithoutRecreating(bool hasSavedAttempt)
     {
         var store = new TestMerchantStore();
         void Set(int revision, MerchantState state) => store.Set(
@@ -178,10 +196,14 @@ public sealed class AirwallexLookupTests
         services.AddGlobalPay().AddAirwallex().UseConfigurationStore<TestMerchantStore>();
         using var sp = services.BuildServiceProvider(validateScopes: true);
         var gateway = sp.GetRequiredService<IPaymentGateway>();
-        Task<PaymentResult?> Find() => unified ? gateway.FindPaymentAsync(Shop, Query)
-            : gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query);
+        var request = hasSavedAttempt ? Query : Query with { Payment = null };
+        Task<PaymentResult?> Find() => gateway.FindPaymentAsync(Shop, request);
         Assert.Null(await Find());
-        Assert.Equal("int_a", (await Find())!.Identifiers!.ProviderOrderId);
+        var found = (await Find())!.Identifiers!;
+        Assert.Equal("int_a", found.ProviderOrderId);
+        Assert.Equal(Shop, found.Binding);
+        Assert.Equal(request.Payment?.ProviderRequestId, found.ProviderRequestId);
+        Assert.Equal(request.Payment?.PaymentAttemptId, found.PaymentAttemptId);
         Set(2, MerchantState.Revoked);
         Assert.Equal("MERCHANT_DISABLED", (await Assert.ThrowsAsync<GlobalPayException>(Find)).ProviderErrorCode);
         Assert.Equal(2, reads);
@@ -194,7 +216,7 @@ public sealed class AirwallexLookupTests
         var handler = Respond(Page(Item.Replace("stable", "later-operation").Replace("100,\"status\"", "80,\"status\"")
             .Replace(",\"metadata\":{\"order_type\":\"low_consume\"}", "")));
         using var http = new HttpClient(handler);
-        var result = await Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop,
+        var result = await Start(http).FindPaymentAsync(Shop,
             new QueryPaymentRequest { MerchantOrderId = Query.MerchantOrderId });
         Assert.NotNull(result);
         Assert.Equal(Shop, result.Identifiers!.Binding);
@@ -216,7 +238,7 @@ public sealed class AirwallexLookupTests
         var handler = Respond(page == "two-matches" ? Page(Item + "," + Item.Replace("int_a", "int_b")) : page);
         using var http = new HttpClient(handler);
         var ex = await Assert.ThrowsAsync<GlobalPayException>(() =>
-            Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query));
+            Start(http).FindPaymentAsync(Shop, Query));
         Assert.Equal("AIRWALLEX_PAYMENT_AMBIGUOUS", ex.ProviderErrorCode);
         Assert.Equal(2, handler.Requests.Count);
     }
@@ -239,7 +261,7 @@ public sealed class AirwallexLookupTests
         var handler = Respond(page);
         using var http = new HttpClient(handler);
         var ex = await Assert.ThrowsAsync<PaymentProtocolException>(() =>
-            Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query));
+            Start(http).FindPaymentAsync(Shop, Query));
         Assert.Equal("INVALID_RESPONSE", ex.ProviderErrorCode);
     }
 
@@ -259,7 +281,7 @@ public sealed class AirwallexLookupTests
         var handler = Respond(Page(Item.Replace(before, after)));
         using var http = new HttpClient(handler);
         await Assert.ThrowsAsync<PaymentProtocolException>(() =>
-            Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query));
+            Start(http).FindPaymentAsync(Shop, Query));
     }
 
     [Fact]
@@ -270,7 +292,7 @@ public sealed class AirwallexLookupTests
         var gateway = Start(http);
         var ids = Query.Payment!;
         var other = new PaymentBinding(Shop.Address, Shop.RegistrationId, Shop.ChannelKey, Shop.MerchantId, Shop.AccountId, "B");
-        Task<PaymentResult?> Find(QueryPaymentRequest req) => gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, req);
+        Task<PaymentResult?> Find(QueryPaymentRequest req) => gateway.FindPaymentAsync(Shop, req);
         foreach (var req in new[]
         {
             Query with { Payment = ids with { Binding = other } },
@@ -281,15 +303,16 @@ public sealed class AirwallexLookupTests
             Assert.Equal("MERCHANT_BINDING_MISMATCH", (await Assert.ThrowsAsync<GlobalPayException>(() => Find(req))).ProviderErrorCode);
         foreach (var req in new[]
         {
-            Query with { MerchantOrderId = " " }, Query with { ProviderOrderId = "int_known" },
-            Query with { ProviderTransactionId = "int_known" }, Query with { Payment = ids with { ProviderOrderId = "int_known" } },
+            Query with { MerchantOrderId = " " }, Query with { ProviderOrderId = " " },
+            Query with { ProviderOrderId = "int_a", ProviderTransactionId = "int_b" },
+            Query with { ProviderOrderId = "int_a", Payment = ids with { ProviderOrderId = "int_b" } },
             Query with { Payment = ids with { MerchantOrderId = "other" } },
             Query with { Payment = ids with { ProviderRequestId = null } }, Query with { Payment = ids with { ProviderRequestId = "" } }
         })
             await Assert.ThrowsAsync<ArgumentException>(() => Find(req));
         await Assert.ThrowsAsync<ArgumentException>(() => gateway.QueryPaymentAsync(Shop, Query));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query, new CancellationToken(true)));
+            gateway.FindPaymentAsync(Shop, Query, new CancellationToken(true)));
         Assert.Empty(handler.Requests);
     }
 
@@ -309,7 +332,7 @@ public sealed class AirwallexLookupTests
         });
         using var http = new HttpClient(handler);
         var gateway = Start(http);
-        Task<PaymentResult?> Find() => gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query);
+        Task<PaymentResult?> Find() => gateway.FindPaymentAsync(Shop, Query);
         var ex = await Assert.ThrowsAsync<PaymentApiException>(Find);
         if (status == 0) Assert.Equal("TIMEOUT", ex.ProviderErrorCode);
         else Assert.Equal(status, ex.HttpStatusCode);

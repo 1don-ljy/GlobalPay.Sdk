@@ -39,7 +39,6 @@ public static partial class AirwallexGatewayBuilderExtensions
     private static void RegisterOperations(IPaymentRegistrationBuilder builder)
     {
         builder.AddOperation(Banks);
-        builder.AddOperation(FindIntent);
     }
 
     /// <summary>Enable the Airwallex factory for externally managed merchants.</summary>

@@ -30,7 +30,7 @@ public sealed class AirwallexLoginAccountTests
         var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(http))
             .AddAirwallex(options).AddAirwallexWebhookManagement().Build();
         var binding = (await gateway.GetRegistrationAsync(new PaymentScope(PaymentScope.DefaultTenant, sandbox), options.ProviderKey)).Binding;
-        Assert.Null(await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(binding, new QueryPaymentRequest { MerchantOrderId = "order" }));
+        Assert.Null(await gateway.FindPaymentAsync(binding, new QueryPaymentRequest { MerchantOrderId = "order" }));
         await gateway.ListAirwallexWebhooksAsync(binding);
         Assert.Equal(4, handler.Requests.Count);
         Assert.All(handler.Requests, call => Assert.Equal("https://" + host, call.Uri.GetLeftPart(UriPartial.Authority)));
@@ -106,7 +106,7 @@ public sealed class AirwallexLoginAccountTests
 
     [Theory]
     [InlineData("query")]
-    [InlineData("merchant")]
+    [InlineData("unified-id")]
     [InlineData("unified")]
     public async Task SharedKeyConcurrentColdLoginsAndRefreshStaySeparatedEvenWhenAWaiterCancels(string operation)
     {
@@ -129,7 +129,7 @@ public sealed class AirwallexLoginAccountTests
             var result = operation switch
             {
                 "unified" => await gateway.FindPaymentAsync(b, missing, ct),
-                "merchant" => await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(b, missing, ct),
+                "unified-id" => await gateway.FindPaymentAsync(b, Query with { ProviderOrderId = b.LoginAsAccountId }, ct),
                 _ => await gateway.QueryPaymentAsync(b, Query with { ProviderOrderId = b.LoginAsAccountId }, ct)
             };
             Assert.NotNull(result);
