@@ -37,6 +37,55 @@ public sealed class MomoProtocolTests
         Assert.Equal(3, handler.Requests.Count);
     }
 
+    [Theory]
+    [InlineData(null, null, "r")]
+    [InlineData(null, "legacy", "legacy")]
+    [InlineData("reserved", null, "reserved")]
+    public async Task PreparationPinsTheRequestSentToMomoWithoutCallingIt(string? reserved, string? legacy, string expected)
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => RecordedHttpMessageHandler.JsonResponse(
+            $$"""{"partnerCode":"p","orderId":"r","requestId":"{{expected}}","resultCode":0,"amount":50000,"transId":88}"""));
+        using var client = new HttpClient(handler);
+        IPaymentGateway gateway = new PaymentGateway(new[] { Create(client) });
+        var binding = await gateway.BindingAsync(PaymentProviders.Momo);
+        var input = Refund with { ProviderRefundRequestId = reserved, IdempotencyKey = legacy };
+        var prepared = await gateway.PrepareRefundAsync(binding, input);
+        Assert.Equal(input with { Binding = binding, ProviderRefundRequestId = expected }, prepared);
+        Assert.Empty(handler.Requests);
+        var result = await gateway.RefundAsync(binding, prepared);
+        Assert.Equal(expected, result.Identifiers!.ProviderRefundRequestId);
+        using var payload = JsonDocument.Parse(Assert.Single(handler.Requests).Body);
+        Assert.Equal(expected, payload.RootElement.GetProperty("requestId").GetString());
+        Assert.Equal(777L, payload.RootElement.GetProperty("transId").GetInt64());
+    }
+
+    [Fact]
+    public async Task PreparationRequiresTheSameSettlementProductAndLimitsAsSubmission()
+    {
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException("Unexpected I/O"));
+        using var client = new HttpClient(handler);
+        var gateway = new PaymentGateway(new[] { Create(client) });
+        var binding = await gateway.BindingAsync(PaymentProviders.Momo);
+        var ids = new PaymentIdentifiers
+        {
+            ProviderKey = binding.ProviderKey, Binding = binding, MerchantOrderId = "o",
+            ProviderOrderId = "purchase", ProviderRequestId = "777", PaymentMethodCode = "payWithATM"
+        };
+        var valid = Refund with { Payment = ids with { ProviderTransactionId = "777" } };
+        foreach (var invalid in new[]
+        {
+            valid with { Payment = ids }, valid with { MerchantRefundId = "purchase" },
+            valid with { ProviderTransactionId = "778" }, valid with { RefundAmount = Money.Vnd(9999) },
+            valid with { ProviderOptions = new MomoPaymentOptions { RequestType = "captureWallet" } }
+        })
+        {
+            await Assert.ThrowsAnyAsync<ArgumentException>(() => gateway.PrepareRefundAsync(binding, invalid));
+            await Assert.ThrowsAnyAsync<ArgumentException>(() => gateway.RefundAsync(binding, invalid));
+        }
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.PrepareRefundAsync(binding, valid with { RefundAmount = Money.Hkd(10000) }));
+        Assert.Empty(handler.Requests);
+    }
+
     [Fact]
     public async Task MerchantOrderAttemptAndRequestStayDistinctOnTheWire()
     {
@@ -125,7 +174,7 @@ public sealed class MomoProtocolTests
         using var client = new HttpClient(handler);
         var error = await Assert.ThrowsAsync<PaymentProtocolException>(() => Create(client).RefundAsync(Refund));
         Assert.Equal("INVALID_RESPONSE", error.ProviderErrorCode);
-        var evidence = Assert.IsType<MomoRefundConflictException>(error.InnerException);
+        IRefundConflictEvidence evidence = Assert.IsType<MomoRefundConflictException>(error.InnerException);
         Assert.Equal(Money.Vnd(amount), evidence.ObservedAmount);
         Assert.Equal(code.ToString(), evidence.RawStatusCode);
         Assert.Null(evidence.RawSubStatusCode);

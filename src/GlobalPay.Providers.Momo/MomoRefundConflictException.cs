@@ -6,7 +6,7 @@ namespace GlobalPay.Providers.Momo;
 /// Inner exception of a <see cref="PaymentProtocolException"/> for inconsistent MoMo refund evidence.
 /// Use these observations only for reconciliation. They cannot confirm or release a refund reservation.
 /// </summary>
-public sealed class MomoRefundConflictException : GlobalPayException
+public sealed class MomoRefundConflictException : GlobalPayException, IRefundConflictEvidence
 {
     public RefundStatus ObservedStatus { get; }
     public string? ObservedRefundId { get; }

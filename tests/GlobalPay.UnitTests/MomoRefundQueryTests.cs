@@ -82,7 +82,7 @@ public sealed class MomoRefundQueryTests
         var error = await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.QueryRefundAsync(binding,
             Query with { ExpectedAmount = hasReservation ? Query.ExpectedAmount : null }));
         Assert.Equal("INVALID_RESPONSE", error.ProviderErrorCode);
-        var evidence = Assert.IsType<MomoRefundConflictException>(error.InnerException);
+        IRefundConflictEvidence evidence = Assert.IsType<MomoRefundConflictException>(error.InnerException);
         Assert.Equal(Money.Vnd(amount), evidence.ObservedAmount);
         Assert.Equal("88", evidence.ObservedRefundId);
         Assert.Equal("0", evidence.RawStatusCode);

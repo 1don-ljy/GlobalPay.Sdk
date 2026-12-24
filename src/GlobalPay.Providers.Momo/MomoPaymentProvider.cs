@@ -11,7 +11,7 @@ namespace GlobalPay.Providers.Momo;
 /// Official Vietnam MoMo Pay v2 payment provider implementation.
 /// Supports PayUrl, App-to-App DeepLink, VietQR/MoMo QR, Query, Refund, and alphabetical HMAC-SHA256 IPN verification.
 /// </summary>
-public sealed partial class MomoPaymentProvider : IPaymentLookupProvider, IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
+public sealed partial class MomoPaymentProvider : IPaymentLookupProvider, IRefundPreparationProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly MomoOptions _options;
@@ -266,9 +266,9 @@ public sealed partial class MomoPaymentProvider : IPaymentLookupProvider, IRefun
         };
     }
 
-    public async Task<RefundResult> RefundAsync(
-        RefundRequest request,
-        CancellationToken cancellationToken = default)
+    string IRefundPreparationProvider.PrepareRefundRequestId(RefundRequest request) => ValidateRefund(request).RequestId;
+
+    private (long Transaction, long Amount, string RequestId) ValidateRefund(RefundRequest request)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
         request.RefundAmount.EnsurePositive();
@@ -289,7 +289,14 @@ public sealed partial class MomoPaymentProvider : IPaymentLookupProvider, IRefun
         if (requested != null && request.Payment?.PaymentMethodCode is { } saved && saved != requested)
             throw new ArgumentException("Refund product differs from the original payment.");
         var product = request.Payment?.PaymentMethodCode ?? requested ?? _options.DefaultRequestType;
-        long amount = ValidateAmount(request.RefundAmount, product);
+        return (transId, ValidateAmount(request.RefundAmount, product), requestId);
+    }
+
+    public async Task<RefundResult> RefundAsync(
+        RefundRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var (transId, amount, requestId) = ValidateRefund(request);
         string description = request.Reason ?? string.Empty;
 
         string signature = ComputeRefundSignature(
