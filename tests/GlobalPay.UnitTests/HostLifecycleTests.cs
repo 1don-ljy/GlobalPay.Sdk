@@ -14,6 +14,7 @@ public sealed class HostLifecycleTests : IDisposable
     private readonly IPaymentGateway _gateway;
     private bool _timeout;
     private int _refundCode = -101;
+    private string? _refundSubmission;
     private string? _refundLookup;
     private bool _lookupTimeout;
     private string _query = """{"return_code":3,"sub_return_code":-63}""";
@@ -26,7 +27,7 @@ public sealed class HostLifecycleTests : IDisposable
             "/v2/create" => """{"return_code":1,"order_url":"https://pay","zp_trans_token":"token"}""",
             "/v2/query" => _query,
             "/v2/refund" when _timeout => throw new TaskCanceledException(),
-            "/v2/refund" => """{"return_code":1,"refund_id":100}""",
+            "/v2/refund" => _refundSubmission ?? """{"return_code":1,"refund_id":100}""",
             "/v2/query_refund" when _lookupTimeout => throw new TaskCanceledException(),
             "/v2/query_refund" when _refundLookup != null => _refundLookup,
             "/v2/query_refund" when _refundCode == 1 => """{"return_code":1,"sub_return_code":1}""",
@@ -273,6 +274,25 @@ public sealed class HostLifecycleTests : IDisposable
         Assert.Equal(1L, Scalar("SELECT count(*) FROM observations WHERE event='777'"));
         Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/create");
         return host;
+    }
+
+    [Theory]
+    [InlineData("""{"return_code":1,"refund_id":99,"amount":0}""")]
+    [InlineData("""{"return_code":2,"sub_return_code":-13,"refund_id":99,"m_refund_id":"other"}""")]
+    public async Task SubmissionConflictPutsOriginalReservationInReviewAcrossRestarts(string response)
+    {
+        var host = await Paid();
+        _refundSubmission = response;
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            host.RefundAsync("attempt", "r", Money.Vnd(10000)));
+        var protocol = Assert.IsType<PaymentProtocolException>(error.InnerException);
+        Assert.IsAssignableFrom<IRefundConflictEvidence>(protocol.InnerException);
+        Assert.Equal("r/Review", Scalar("SELECT refund || '/' || state FROM refunds"));
+        Assert.Equal("99", Scalar("SELECT observed_refund FROM refund_reviews"));
+        Assert.Equal(0L, Scalar("SELECT count(*) FROM refunds WHERE provider_refund IS NOT NULL"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Restart().RefundAsync("attempt", "r", Money.Vnd(10000)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Restart().RefundAsync("attempt", "new", Money.Vnd(1000)));
+        Assert.Single(_handler.Requests, r => r.Uri.AbsolutePath == "/v2/refund");
     }
 
     [Fact]

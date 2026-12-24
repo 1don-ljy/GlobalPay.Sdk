@@ -296,7 +296,12 @@ public sealed class ZaloPayHost
         }
 
         // A timeout or malformed reply leaves the reservation pending. Never generate a new ID on retry.
-        var result = await _gateway.RefundAsync(_binding, request);
+        RefundResult result;
+        try { result = await _gateway.RefundAsync(_binding, request); }
+        catch (PaymentProtocolException error) when (error.InnerException is IRefundConflictEvidence conflict)
+        {
+            return RecordConflict(refund, id, error, conflict);
+        }
         return RecordRefund(result.Identifiers!, result.Status, result.RawStatusCode, result.RawSubStatusCode, null);
     }
 
@@ -323,14 +328,7 @@ public sealed class ZaloPayHost
         }
         catch (PaymentProtocolException error) when (error.InnerException is IRefundConflictEvidence conflict)
         {
-            // Locate the reservation by our own keys, even when the response names another merchant refund.
-            var ids = new RefundIdentifiers
-            {
-                ProviderKey = _binding.ProviderKey, MerchantRefundId = refund, ProviderRefundRequestId = (string)row[0],
-                ProviderRefundId = conflict.ObservedRefundId
-            };
-            return RecordRefund(ids, conflict.ObservedStatus, conflict.RawStatusCode, conflict.RawSubStatusCode,
-                conflict.ObservedAmount, checkId, error);
+            return RecordConflict(refund, (string)row[0], error, conflict, checkId);
         }
         catch
         {
@@ -342,6 +340,19 @@ public sealed class ZaloPayHost
         }
         return RecordRefund(result.Identifiers, result.Status, result.RawStatusCode, result.RawSubStatusCode,
             result.ConfirmedAmount, checkId);
+    }
+
+    private RefundStatus RecordConflict(string refund, string request, PaymentProtocolException error,
+        IRefundConflictEvidence conflict, string? checkId = null)
+    {
+        // Locate the reservation by our own keys, even when the response names another merchant refund.
+        var ids = new RefundIdentifiers
+        {
+            ProviderKey = _binding.ProviderKey, MerchantRefundId = refund, ProviderRefundRequestId = request,
+            ProviderRefundId = conflict.ObservedRefundId
+        };
+        return RecordRefund(ids, conflict.ObservedStatus, conflict.RawStatusCode, conflict.RawSubStatusCode,
+            conflict.ObservedAmount, checkId, error);
     }
 
     private static InvalidOperationException ReviewRequired(Exception? cause = null) =>

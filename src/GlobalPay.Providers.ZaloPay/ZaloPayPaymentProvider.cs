@@ -373,17 +373,18 @@ public sealed partial class ZaloPayPaymentProvider : IPaymentLookupProvider, IRe
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         ValidateRefundStatus(response);
-        if (response.MerchantRefundId != null && response.MerchantRefundId != mRefundId)
-            throw new PaymentProtocolException("ZaloPay returned a different m_refund_id.", ProviderKey);
 
         // Acceptance is not settlement. Ambiguous or duplicate submissions must be reconciled by the original ID.
         var status = response.ReturnCode == 2 && response.SubReturnCode is -13 or -32 or -401 or -402
             ? RefundStatus.Failed : RefundStatus.Pending;
         string? refundId = RefundId(response);
-        if (response.Amount is { } echoed && echoed != amount)
-            throw new PaymentProtocolException("ZaloPay refund amount mismatch.", ProviderKey,
-                new ZaloPayRefundConflictException(ProviderKey, status, refundId, Money.Vnd(echoed),
-                    response.ReturnCode.ToString(CultureInfo.InvariantCulture), response.SubReturnCode?.ToString(CultureInfo.InvariantCulture)));
+        string code = response.ReturnCode.ToString(CultureInfo.InvariantCulture);
+        string? subCode = response.SubReturnCode?.ToString(CultureInfo.InvariantCulture);
+        bool wrongId = response.MerchantRefundId != null && response.MerchantRefundId != mRefundId;
+        if (wrongId || (response.Amount is { } echoed && echoed != amount))
+            throw new PaymentProtocolException(wrongId ? "ZaloPay returned a different m_refund_id." : "ZaloPay refund amount mismatch.",
+                ProviderKey, new ZaloPayRefundConflictException(ProviderKey, status, refundId,
+                    response.Amount is { } reported ? Money.Vnd(reported) : null, code, subCode));
         return new RefundResult
         {
             Identifiers = new RefundIdentifiers
@@ -391,14 +392,14 @@ public sealed partial class ZaloPayPaymentProvider : IPaymentLookupProvider, IRe
                 ProviderKey = ProviderKey, Payment = request.Payment, MerchantRefundId = request.MerchantRefundId,
                 ProviderRefundRequestId = mRefundId, ProviderRefundId = refundId
             },
-            RawSubStatusCode = response.SubReturnCode?.ToString(CultureInfo.InvariantCulture),
+            RawSubStatusCode = subCode,
             ProviderKey = ProviderKey,
             MerchantOrderId = request.MerchantOrderId,
             MerchantRefundId = mRefundId,
             ProviderRefundId = refundId ?? string.Empty,
             RefundAmount = Money.Vnd(amount),
             Status = status,
-            RawStatusCode = response.ReturnCode.ToString(CultureInfo.InvariantCulture),
+            RawStatusCode = code,
             StatusMessage = response.ReturnMessage
         };
     }
