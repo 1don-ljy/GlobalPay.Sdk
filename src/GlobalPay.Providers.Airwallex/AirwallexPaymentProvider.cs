@@ -13,7 +13,7 @@ namespace GlobalPay.Providers.Airwallex;
 /// Features automatic OAuth2 bearer token caching & refresh, PaymentIntents API, Refunds API,
 /// dynamic PaymentMethodTypes & Banks query APIs, and HMAC-SHA256 webhook verification (x-timestamp + raw body).
 /// </summary>
-public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider, IRefundQueryProvider, IWebhookNotificationProvider, IPaymentMerchantIdentity
+public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider, IRefundQueryProvider, IWebhookNotificationProvider, IPaymentLoginIdentity
 {
     public const string TimestampHeaderName = "x-timestamp";
     public const string SignatureHeaderName = "x-signature";
@@ -35,6 +35,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
     public PaymentProviderKey ProviderKey => _options.ProviderKey;
     string IPaymentMerchantIdentity.MerchantId => _options.ClientId;
     string? IPaymentMerchantIdentity.AccountId => _options.OnBehalfOfAccountId;
+    string? IPaymentLoginIdentity.LoginAsAccountId => _options.LoginAsAccountId;
     public PaymentProviderDescriptor Descriptor { get; }
 
     public AirwallexPaymentProvider(IPaymentHttpTransport transport, AirwallexOptions options)
@@ -448,7 +449,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             throw new GlobalPayException("Payment API credentials are not configured.", ProviderKey, "PAYMENT_API_DISABLED");
         onBehalfOfAccountId = ValidateAccount(onBehalfOfAccountId);
         var token = await GetValidBearerTokenAsync(_paymentTokens, _options.GetEffectiveBaseUrl(),
-            _options.ClientId, _options.ApiKey, null, cancellationToken).ConfigureAwait(false);
+            _options.ClientId, _options.ApiKey, _options.LoginAsAccountId, cancellationToken).ConfigureAwait(false);
         string path = relativePathAndQuery.StartsWith("/", StringComparison.Ordinal)
             ? relativePathAndQuery
             : "/" + relativePathAndQuery;

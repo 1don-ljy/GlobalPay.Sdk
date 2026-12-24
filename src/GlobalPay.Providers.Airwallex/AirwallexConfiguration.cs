@@ -14,7 +14,8 @@ public sealed class AirwallexConfiguration : PaymentConfiguration
         _options.Validate();
         if (binding.ChannelKey != PaymentProviders.Airwallex || binding.ProviderKey != _options.ProviderKey ||
             binding.Address.UseSandbox != _options.UseSandbox || binding.MerchantId != _options.ClientId ||
-            binding.AccountId != _options.OnBehalfOfAccountId || _options.CustomBaseUrl != null)
+            binding.AccountId != _options.OnBehalfOfAccountId || binding.LoginAsAccountId != _options.LoginAsAccountId ||
+            _options.CustomBaseUrl != null)
             throw new ArgumentException("Airwallex identity or environment does not match the binding.");
         _options.UtcNow = () => DateTimeOffset.UtcNow;
     }

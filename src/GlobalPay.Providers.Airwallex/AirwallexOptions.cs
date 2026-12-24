@@ -36,6 +36,9 @@ public sealed class AirwallexOptions
     public bool? EnableWebhooks { get; set; }
     /// <summary>Configured connected account for all authorized requests, including payment configuration.</summary>
     public string? OnBehalfOfAccountId { get; set; }
+
+    /// <summary>Optional x-login-as sent only when obtaining the payment bearer for this registration.</summary>
+    public string? LoginAsAccountId { get; set; }
     public string? WebhookAccountId { get; set; }
     public TimeSpan? WebhookTimestampTolerance { get; set; }
     public Func<DateTimeOffset> UtcNow { get; set; } = () => DateTimeOffset.UtcNow;
@@ -77,8 +80,12 @@ public sealed class AirwallexOptions
     internal AirwallexOptions Snapshot(PaymentBinding binding)
     {
         var copy = Snapshot();
-        if (copy.WebhookOnly && string.IsNullOrEmpty(copy.ClientId))
-            copy.ClientId = binding.MerchantId;
+        if (copy.WebhookOnly)
+        {
+            if (string.IsNullOrEmpty(copy.ClientId)) copy.ClientId = binding.MerchantId;
+            // Verification and administration still serve the original binding, using independent credentials.
+            copy.LoginAsAccountId ??= binding.LoginAsAccountId;
+        }
         return copy;
     }
 
@@ -95,6 +102,9 @@ public sealed class AirwallexOptions
             throw new ArgumentException("Enabled webhooks require a subscription secret.", nameof(WebhookSecret));
         if (WebhookTimestampTolerance <= TimeSpan.Zero || (CanVerify && !WebhookTimestampTolerance.HasValue))
             throw new ArgumentException("Choose a positive webhook timestamp tolerance for this subscription.", nameof(WebhookTimestampTolerance));
+        if (LoginAsAccountId != null && (LoginAsAccountId.Length == 0 ||
+            LoginAsAccountId.Any(c => c < '!' || c > '~' || c == ',')))
+            throw new ArgumentException("Invalid Airwallex payment login account.", nameof(LoginAsAccountId));
         if (OnBehalfOfAccountId != null && (string.IsNullOrWhiteSpace(OnBehalfOfAccountId) ||
             OnBehalfOfAccountId.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))))
             throw new ArgumentException("Invalid connected account.", nameof(OnBehalfOfAccountId));
