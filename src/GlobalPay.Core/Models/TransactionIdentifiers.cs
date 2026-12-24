@@ -47,6 +47,17 @@ public sealed record QueryRefundRequest
     public string? ProviderRefundId { get; init; }
 }
 
+/// <summary>Optional observations on PaymentProtocolException.InnerException when a refund
+/// contradicts the reservation. For reconciliation only. Never confirm or release funds from these fields.</summary>
+public interface IRefundConflictEvidence
+{
+    RefundStatus ObservedStatus { get; }
+    string? ObservedRefundId { get; }
+    Money? ObservedAmount { get; }
+    string RawStatusCode { get; }
+    string? RawSubStatusCode { get; }
+}
+
 public sealed record RefundQueryResult
 {
     public required RefundIdentifiers Identifiers { get; init; }

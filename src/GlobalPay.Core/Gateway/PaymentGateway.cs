@@ -158,12 +158,9 @@ public sealed partial class PaymentGateway : IPaymentGateway, IMerchantCacheInva
     public async Task<RefundResult> RefundAsync(PaymentBinding binding, RefundRequest request,
         CancellationToken cancellationToken = default)
     {
-        if (request == null) throw new ArgumentNullException(nameof(request));
-        ValidateIdentity(binding, request.ProviderOptions, request.Payment);
-        if (request.Binding != null && request.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
-        request.ValidateFor(binding.ProviderKey);
+        var bound = BindRefundRequest(binding, request);
         var provider = await RequireAsync<IRefundablePaymentProvider>(binding, false, cancellationToken).ConfigureAwait(false);
-        var refund = await provider.RefundAsync(request with { Binding = binding }, cancellationToken).ConfigureAwait(false);
+        var refund = await provider.RefundAsync(bound, cancellationToken).ConfigureAwait(false);
         CheckKey(binding, refund.ProviderKey);
         return refund with { Identifiers = BindRefund(binding, refund.Identifiers) };
     }
