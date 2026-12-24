@@ -82,6 +82,27 @@ public sealed class MerchantProcessTests
         finally { File.Delete(path); }
     }
 
+    [Theory]
+    [InlineData("airwallex")]
+    [InlineData("momo")]
+    [InlineData("zalopay")]
+    public async Task IndependentProcessesReconcileATimedOutRefundWithoutAnotherSubmission(string channel)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"gp-refund-{Guid.NewGuid():N}.json");
+        try
+        {
+            await using (var submit = new Node("refund", channel, path))
+                await submit.Expect("submit", "timeout");
+            var saved = File.ReadAllText(path);
+            await using var first = new Node("refund", channel, path);
+            await using var second = new Node("refund", channel, path);
+            Assert.NotEqual(first.Id, second.Id);
+            await Task.WhenAll(first.Expect("lookup", "refunded"), second.Expect("lookup", "refunded"));
+            Assert.Equal(saved, File.ReadAllText(path));
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     public async Task TimedOutCreationIsRecoveredOnceAcrossConcurrentPollingCallbacksAndRestarts()
     {

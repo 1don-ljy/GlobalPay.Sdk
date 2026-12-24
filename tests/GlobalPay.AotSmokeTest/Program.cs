@@ -54,6 +54,13 @@ try
     using var dynamicRoot = dynamicServices.BuildServiceProvider(validateScopes: true);
     await ExerciseExternal(dynamicRoot.GetRequiredService<IPaymentGateway>(), store);
     await AirwallexRecoverySmoke.Run();
+    foreach (var channel in new[] { "airwallex", "momo", "zalopay" })
+    {
+        string saved = "";
+        await RefundRecoverySmoke.Submit(channel, value => saved = value);
+        await RefundRecoverySmoke.Recover(channel, saved);
+    }
+    Console.WriteLine("PASS PrepareRefundAsync, lost responses and refund recovery on all three channels");
     foreach (var channel in new[] { "momo", "zalopay" })
     {
         string saved = "";
@@ -212,11 +219,14 @@ static async Task Exercise(IPaymentGateway gateway)
             Binding = binding, Payment = paid.Identifiers, MerchantOrderId = "order",
             MerchantRefundId = "r", RefundAmount = value
         };
+        reserved = await gateway.PrepareRefundAsync(binding, reserved);
+        var saved = reserved.ProviderRefundRequestId ?? throw new InvalidOperationException("Missing refund request ID.");
+        Check(reserved.Binding == binding, "original refund binding");
         if (key == PaymentProviders.ZaloPay)
-            reserved = await gateway.PrepareZaloPayRefundAsync(binding, reserved);
-        var saved = reserved.ProviderRefundRequestId;
+            Check(reserved == await gateway.PrepareZaloPayRefundAsync(binding, reserved), "legacy refund preparation");
         var refund = await gateway.RefundAsync(binding, reserved);
-        if (saved != null)
+        Check(saved == refund.Identifiers!.ProviderRefundRequestId, "reserved refund request ID");
+        if (key == PaymentProviders.ZaloPay)
         {
             Check(refund.Status == RefundStatus.Pending, "refund acceptance");
             var status = await gateway.QueryRefundAsync(binding,
@@ -248,7 +258,7 @@ static async Task Exercise(IPaymentGateway gateway)
         });
         throw new InvalidOperationException("MoMo accepted a failed refund with a zero amount.");
     }
-    catch (PaymentProtocolException ex) when (ex.InnerException is MomoRefundConflictException evidence)
+    catch (PaymentProtocolException ex) when (ex.InnerException is IRefundConflictEvidence evidence)
     {
         Check(evidence.ObservedAmount == Money.Vnd(0) && evidence.RawSubStatusCode == "1002" &&
             evidence.ObservedRefundId == null, "MoMo refund conflict");
