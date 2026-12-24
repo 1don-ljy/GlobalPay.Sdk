@@ -116,6 +116,24 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
         return await _cache.ReadAsync(address, ct).ConfigureAwait(false);
     }
 
+    internal async Task<PaymentRegistration> ReadBoundAsync(PaymentBinding binding, CancellationToken ct)
+    {
+        if (binding == null) throw new ArgumentNullException(nameof(binding));
+        await ValidateAsync(ct).ConfigureAwait(false);
+        if (_fixed.TryGetValue(binding.Address, out var item))
+            return CheckBinding(item.Registration, binding, activeOnly: false);
+        if (_cache == null) throw MerchantErrors.NotFound(binding.ProviderKey);
+        return await _cache.ReadAsync(binding.Address, ct, binding).ConfigureAwait(false);
+    }
+
+    private static PaymentRegistration CheckBinding(PaymentRegistration registration, PaymentBinding binding, bool activeOnly)
+    {
+        if (registration.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
+        if (registration.State == MerchantState.Revoked || (activeOnly && registration.State != MerchantState.Active))
+            throw MerchantErrors.Disabled(binding.ProviderKey);
+        return registration;
+    }
+
     internal async Task<IPaymentProvider> GetAsync(PaymentBinding binding, bool activeOnly, CancellationToken ct,
         bool requireLegacyDescriptor = false)
     {
@@ -123,10 +141,7 @@ internal sealed class PaymentProviderResolver : IMerchantCacheInvalidator
         await ValidateAsync(ct).ConfigureAwait(false);
         if (_fixed.TryGetValue(binding.Address, out var item))
         {
-            var fixedMetadata = item.Registration;
-            if (fixedMetadata.Binding != binding) throw MerchantErrors.Mismatch(binding.ProviderKey);
-            if (fixedMetadata.State == MerchantState.Revoked || (activeOnly && fixedMetadata.State != MerchantState.Active))
-                throw MerchantErrors.Disabled(binding.ProviderKey);
+            var fixedMetadata = CheckBinding(item.Registration, binding, activeOnly);
             if (requireLegacyDescriptor) RequireLegacyDescriptor(fixedMetadata);
             return item.Provider;
         }

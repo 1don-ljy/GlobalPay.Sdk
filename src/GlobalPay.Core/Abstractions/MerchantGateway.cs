@@ -17,6 +17,9 @@ public abstract class PaymentOperation
     public PaymentProviderKey ChannelKey { get; }
     public bool ActiveOnly { get; }
 
+    // A descriptor can identify the exact operation without retaining its handler or captured services.
+    internal object Identity { get; } = new();
+
     private protected PaymentOperation(PaymentProviderKey channelKey, bool activeOnly)
     {
         if (channelKey.IsEmpty) throw new ArgumentException("A channel is required.", nameof(channelKey));

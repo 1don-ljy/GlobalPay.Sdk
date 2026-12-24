@@ -244,16 +244,17 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
         finally { _evicting = false; }
     }
 
-    internal async Task<PaymentRegistration> ReadAsync(PaymentAddress address, CancellationToken ct)
+    internal async Task<PaymentRegistration> ReadAsync(PaymentAddress address, CancellationToken ct,
+        PaymentBinding? expected = null)
     {
-        var result = await ResolveAsync(address, null, true, ct).ConfigureAwait(false);
+        var result = await ResolveAsync(address, expected, activeOnly: expected == null, ct, loadProvider: false).ConfigureAwait(false);
         return result.Registration;
     }
 
     internal async Task<IPaymentProvider> GetAsync(PaymentBinding binding, bool activeOnly, CancellationToken ct,
         bool requireLegacyDescriptor = false)
     {
-        var result = await ResolveAsync(binding.Address, binding, activeOnly, ct, requireLegacyDescriptor).ConfigureAwait(false);
+        var result = await ResolveAsync(binding.Address, binding, activeOnly, ct, loadProvider: true, requireLegacyDescriptor).ConfigureAwait(false);
         return result.Provider!;
     }
 
@@ -329,7 +330,8 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
     }
 
     private async Task<(PaymentRegistration Registration, IPaymentProvider? Provider)> ResolveAsync(
-        PaymentAddress address, PaymentBinding? expected, bool activeOnly, CancellationToken ct, bool requireLegacyDescriptor = false)
+        PaymentAddress address, PaymentBinding? expected, bool activeOnly, CancellationToken ct,
+        bool loadProvider, bool requireLegacyDescriptor = false)
     {
         ct.ThrowIfCancellationRequested();
         var key = address.ProviderKey;
@@ -370,7 +372,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
                         throw MerchantErrors.Disabled(key);
                     if (!_factories.ContainsKey(binding.ChannelKey)) throw MerchantErrors.Invalid(key);
                     if (requireLegacyDescriptor) PaymentProviderResolver.RequireLegacyDescriptor(metadata);
-                    if (expected == null) return (metadata, null);
+                    if (!loadProvider) return (metadata, null);
                     if (slot.Provider != null)
                     {
                         if (trace != null) trace.ProviderHit = true;

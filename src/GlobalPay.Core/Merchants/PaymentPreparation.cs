@@ -14,6 +14,8 @@ public abstract class PaymentPreparation
     private readonly bool _trustedEndpoint;
     protected bool RequiresExternalCallback { get; init; }
 
+    internal bool HasExternalCallback => !RequiresExternalCallback || _trustedEndpoint;
+
     internal void CheckExternalCallback(string? supplied)
     {
         if (RequiresExternalCallback && (!_trustedEndpoint ||

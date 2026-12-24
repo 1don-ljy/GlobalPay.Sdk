@@ -4,7 +4,7 @@ namespace GlobalPay;
 /// Describes a provider's supported currencies, countries, payment methods, wallet brands, and routing priority.
 /// Used by <see cref="IPaymentRouter"/> to transparently resolve a <see cref="PaymentProviderKey"/>.
 /// </summary>
-public sealed record PaymentProviderDescriptor
+public sealed partial record PaymentProviderDescriptor
 {
     /// <summary>Optional immutable checkout rules supplied by the channel's Describe method.</summary>
     public PaymentPreparation? Preparation { get; init; }
