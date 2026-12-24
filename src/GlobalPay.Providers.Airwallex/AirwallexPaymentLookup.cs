@@ -24,8 +24,6 @@ public static partial class AirwallexGatewayBuilderExtensions
         if (gateway == null) throw new ArgumentNullException(nameof(gateway));
         if (binding == null) throw new ArgumentNullException(nameof(binding));
         if (request == null) throw new ArgumentNullException(nameof(request));
-        if (string.IsNullOrWhiteSpace(request.MerchantOrderId))
-            throw new ArgumentException("The original merchant order ID is required.", nameof(request));
         var ids = request.Payment;
         if (binding.ChannelKey != PaymentProviders.Airwallex ||
             (ids != null && (ids.ProviderKey != binding.ProviderKey || ids.AccountId != binding.AccountId ||
@@ -36,19 +34,42 @@ public static partial class AirwallexGatewayBuilderExtensions
         if (request.ResolveOrderId(binding.ProviderKey) != null || request.ProviderTransactionId != null ||
             ids?.ProviderTransactionId != null)
             throw new ArgumentException("Use QueryPaymentAsync for a known PaymentIntent ID.", nameof(request));
-        if ((ids?.PaymentAttemptId != null || ids?.ProviderRequestId != null) && string.IsNullOrWhiteSpace(ids.ProviderRequestId))
-            throw new ArgumentException("Supply the reserved Airwallex request ID for this attempt.", nameof(request));
-        request.ExpectedAmount?.EnsurePositive();
+        AirwallexPaymentProvider.ValidateLookupAttempt(request);
         return gateway.ExecuteAsync(binding, FindIntent, new IntentLookup(binding, request), cancellationToken);
     }
 }
 
-public sealed partial class AirwallexPaymentProvider
+public sealed partial class AirwallexPaymentProvider : IPaymentLookupProvider
 {
-    internal async Task<PaymentResult?> FindIntentAsync(PaymentBinding binding, QueryPaymentRequest query, CancellationToken ct)
+    async Task<PaymentResult?> IPaymentLookupProvider.FindPaymentAsync(QueryPaymentRequest request, CancellationToken ct)
+    {
+        if (request == null) throw new ArgumentNullException(nameof(request));
+        if (request.Payment?.ProviderTransactionId != null)
+            throw new ArgumentException("An Airwallex intent must be stored in ProviderOrderId.", nameof(request));
+        // A failed ID read cannot justify searching for a replacement payment.
+        if (request.ResolveOrderId(ProviderKey) != null || request.ProviderTransactionId != null)
+            return await QueryPaymentAsync(request, ct).ConfigureAwait(false);
+
+        ValidateLookupAttempt(request);
+        return await FindIntentAsync(null, request, ct).ConfigureAwait(false);
+    }
+
+    internal static void ValidateLookupAttempt(QueryPaymentRequest request)
+    {
+        var ids = request.Payment;
+        if (string.IsNullOrWhiteSpace(request.MerchantOrderId))
+            throw new ArgumentException("The original merchant order ID is required.", nameof(request));
+        if ((ids?.PaymentAttemptId != null || ids?.ProviderRequestId != null) && string.IsNullOrWhiteSpace(ids.ProviderRequestId))
+            throw new ArgumentException("Supply the reserved Airwallex request ID for this attempt.", nameof(request));
+        request.ExpectedAmount?.EnsurePositive();
+    }
+
+    // The original channel operation stamps its binding here. The unified gateway stamps it in Core.
+    internal async Task<PaymentResult?> FindIntentAsync(PaymentBinding? binding, QueryPaymentRequest query, CancellationToken ct)
     {
         var account = ResolveAccount(query.ProviderOptions, query.Payment);
-        if (binding.ProviderKey != ProviderKey || account != binding.AccountId || binding.LoginAsAccountId != _options.LoginAsAccountId)
+        if (account != _options.OnBehalfOfAccountId || (binding != null && (binding.ProviderKey != ProviderKey ||
+            account != binding.AccountId || binding.LoginAsAccountId != _options.LoginAsAccountId)))
             throw new GlobalPayException("Merchant identity mismatch.", ProviderKey, "MERCHANT_BINDING_MISMATCH");
 
         string path = "/api/v1/pa/payment_intents?merchant_order_id=" + Uri.EscapeDataString(query.MerchantOrderId) + "&page_size=2";

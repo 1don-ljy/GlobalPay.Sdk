@@ -105,9 +105,10 @@ public sealed class AirwallexLoginAccountTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SharedKeyConcurrentColdLoginsAndRefreshStaySeparatedEvenWhenAWaiterCancels(bool lookup)
+    [InlineData("query")]
+    [InlineData("merchant")]
+    [InlineData("unified")]
+    public async Task SharedKeyConcurrentColdLoginsAndRefreshStaySeparatedEvenWhenAWaiterCancels(string operation)
     {
         var handler = new ConcurrentLogins();
         using var http = new HttpClient(handler);
@@ -124,9 +125,13 @@ public sealed class AirwallexLoginAccountTests
         var bindings = (await gateway.ListRegistrationsAsync(Scope)).Select(r => r.Binding).ToArray();
         async Task Read(PaymentBinding b, CancellationToken ct = default)
         {
-            var result = lookup
-                ? await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(b, Query with { ProviderOrderId = null }, ct)
-                : await gateway.QueryPaymentAsync(b, Query with { ProviderOrderId = b.LoginAsAccountId }, ct);
+            var missing = Query with { ProviderOrderId = null };
+            var result = operation switch
+            {
+                "unified" => await gateway.FindPaymentAsync(b, missing, ct),
+                "merchant" => await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(b, missing, ct),
+                _ => await gateway.QueryPaymentAsync(b, Query with { ProviderOrderId = b.LoginAsAccountId }, ct)
+            };
             Assert.NotNull(result);
             Assert.Equal(b.LoginAsAccountId, result.Identifiers!.ProviderOrderId);
             Assert.Equal(b, result.Identifiers!.Binding);
