@@ -81,7 +81,7 @@ Use `IPaymentGateway` as the business entry point. Derive `PaymentScope` from se
 1. **Core contract** in [IPaymentProvider.cs](src/GlobalPay.Core/Abstractions/IPaymentProvider.cs)
    - `IPaymentProvider` exposes `ProviderKey`, `Descriptor`, `CreatePaymentAsync` and `QueryPaymentAsync`.
 2. **Optional capabilities**
-   - [FindPaymentAsync](src/GlobalPay.Core/Gateway/PaymentLookup.cs) uses optional `IPaymentLookupGateway` and `IPaymentLookupProvider` contracts. Keep `QueryPaymentAsync` compatible. Resolve the original binding once, allow draining, reject revocation, and verify typed identifiers before returning. Never reconstruct an attempt, reroute or replay a create. Reserve null for clear absence. Keep channel codes and search rules in their providers.
+   - [FindPaymentAsync](src/GlobalPay.Core/Gateway/PaymentLookup.cs) uses optional `IPaymentLookupGateway` and `IPaymentLookupProvider` contracts. Keep `QueryPaymentAsync` compatible. Resolve the original binding once, allow draining, reject revocation, and verify typed identifiers before returning. Never reconstruct an attempt, reroute or replay a create. Reserve null for clear absence. Keep channel codes and search rules in their providers. Use this single gateway extension for payment recovery, including Airwallex merchant order searches. [Compare the public entry points](docs/public-api-review.md).
    - `IRefundablePaymentProvider` submits a refund and `IRefundQueryProvider` queries its outcome.
    - `IWebhookPaymentProvider` exposes `CanHandleWebhook` and `VerifyAndParseWebhookAsync`. A match from the sniffer grants no authority. [IWebhookNotificationProvider](src/GlobalPay.Core/Models/WebhookNotification.cs) adds `VerifyNotificationAsync`.
    - `IPaymentMethodQueryProvider` exposes `GetAvailablePaymentMethodsAsync`.
@@ -140,7 +140,7 @@ dotnet publish tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj -c Rel
 & ./tests/GlobalPay.AotSmokeTest/bin/Release/net8.0/win-x64/publish/GlobalPay.AotSmokeTest.exe
 ```
 
-The framework-dependent publish exercises the managed build and analyzers. Actual trimming and Native AOT require separate self-contained publishes with `SmokePublishMode=Trimmed` and `SmokePublishMode=NativeAot`, followed by running each executable. Follow the [full Windows verification sequence](README.md#verify-on-windows-x64) and [CI workflow](.github/workflows/verify.yml) for release checks. Verify README snippets with `eng/Verify-Readme.ps1`. Verify packaged assets and API compatibility with `eng/Verify-Packages.ps1`, then pass that same local feed to `eng/Verify-PackageRuntimes.ps1`.
+The framework-dependent publish exercises the managed build and analyzers. Actual trimming and Native AOT require separate self-contained publishes with `SmokePublishMode=Trimmed` and `SmokePublishMode=NativeAot`, followed by running each executable. Follow the [full Windows verification sequence](README.md#verify-on-windows-x64) and [CI workflow](.github/workflows/verify.yml) for release checks. Verify README snippets with `eng/Verify-Readme.ps1`. Verify packaged assets and API compatibility with `eng/Verify-Packages.ps1`, then pass that same local feed to `eng/Verify-PackageRuntimes.ps1`. The package check uses [Get-PublicApi.ps1](eng/Get-PublicApi.ps1) to inventory public declarations on each target and check for duplicate bound payment lookup extensions.
 
 ---
 

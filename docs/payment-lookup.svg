@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="606" viewBox="0 0 1000 606" role="img" aria-labelledby="title desc">
+  <title id="title">建单中断后，补查入口从两个收敛到一个</title>
+  <desc id="desc">上个预览版有统一补查和 Airwallex 专用扩展两条路径。现在统一通过原绑定查找，渠道按自身标识读取，网关复核。QueryPaymentAsync 保留。</desc>
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 18px; fill: #18344b }
+      .title { font-size: 25px; font-weight: bold }
+      .label { font-size: 16px; fill: #49627a }
+      .method { font-family: Consolas, "Liberation Mono", monospace; font-size: 19px; font-weight: bold }
+      .keep { fill: #075f55 }
+      .old { fill: #935020 }
+      .bold { font-weight: bold }
+      .call { fill: none; stroke: #307b75; stroke-width: 2.3; marker-end: url(#arrow) }
+      .retired { stroke: #ae662b; stroke-dasharray: 5 4; marker-end: url(#oldArrow) }
+      .rule { stroke: #ccd9e1; fill: none }
+    </style>
+    <marker id="arrow" markerUnits="userSpaceOnUse" orient="auto" refX="10" refY="6" markerWidth="12" markerHeight="12">
+      <path d="M1 1L10 6 1 11" fill="none" stroke="#307b75" stroke-width="2"/>
+    </marker>
+    <marker id="oldArrow" markerUnits="userSpaceOnUse" orient="auto" refX="10" refY="6" markerWidth="12" markerHeight="12">
+      <path d="M1 1L10 6 1 11" fill="none" stroke="#ae662b" stroke-width="2"/>
+    </marker>
+    <g id="request" stroke="#627e91" stroke-width="1.8" stroke-linejoin="round" fill="none">
+      <path d="M0 1H26L39 14V48H0ZM26 1V14H39M8 23H30M8 31H30M8 39H22"/>
+    </g>
+  </defs>
+  <rect width="1000" height="606" rx="14" fill="#fff"/>
+  <text x="32" y="44" class="title">建单超时后，如何补查原单？</text>
+  <text x="968" y="42" text-anchor="end" class="label">GlobalPay SDK   /   2.1 预览版</text>
+  <path class="rule" d="M32 65H968M32 270H968M32 536H968"/>
+  <text x="32" y="101" class="bold">上个预览版 · 两个公开入口</text>
+  <text x="968" y="101" text-anchor="end" class="label">Airwallex 缺少意图 ID 时，两条路径都能按商户单号搜索</text>
+  <use href="#request" x="75" y="150"/>
+  <text x="94" y="227" text-anchor="middle" class="label">原支付记录</text>
+  <path class="call" d="M128 172H157Q165 172 165 164V152Q165 144 173 144H208"/>
+  <path class="call retired" d="M128 178H157Q165 178 165 186V216Q165 224 173 224H208"/>
+  <rect x="219" y="119" width="432" height="50" rx="8" fill="#e7f6f2"/>
+  <text x="235" y="151" class="method keep">FindPaymentAsync</text>
+  <text x="634" y="150" text-anchor="end" class="label keep">三渠道</text>
+  <rect x="219" y="186" width="432" height="66" rx="8" fill="#fff2e5"/>
+  <text x="235" y="210" class="label old">Airwallex 专用扩展 · 本次已移除</text>
+  <text x="235" y="237" class="method old" style="font-size:16px">FindAirwallexPaymentByMerchantOrderIdAsync</text>
+  <path class="call" d="M662 144H718"/>
+  <path class="call retired" d="M662 220H718"/>
+  <text x="734" y="142" class="method keep">IPaymentLookupProvider</text>
+  <text x="734" y="165" class="label">统一网关复核并写回绑定</text>
+  <text x="734" y="215" class="method old">ExecuteAsync</text>
+  <text x="734" y="239" class="label">另行注册专用操作</text>
+
+  <text x="32" y="307" class="bold">当前分支 · 一个公开补查入口</text>
+  <text x="968" y="307" text-anchor="end" class="label">网关只解析一次原绑定，渠道决定查询方式</text>
+  <use href="#request" x="75" y="382"/>
+  <text x="94" y="459" text-anchor="middle" class="label">原支付记录</text>
+  <path class="call" d="M128 406H204"/>
+  <rect x="215" y="350" width="260" height="113" rx="10" fill="#e7f6f2"/>
+  <text x="345" y="383" text-anchor="middle" class="method keep">FindPaymentAsync</text>
+  <path d="M234 397H456" stroke="#b6dcd4"/>
+  <text x="345" y="423" class="label keep" text-anchor="middle">调用前核对原绑定与权限</text>
+  <text x="345" y="446" class="label keep" text-anchor="middle">返回后复核标识与金额</text>
+  <path class="call" d="M486 406H556"/>
+  <path class="call" d="M519 406V359Q519 351 527 351H556"/>
+  <path class="call" d="M519 406V454Q519 462 527 462H556"/>
+  <text x="572" y="357" class="bold">Airwallex</text>
+  <text x="692" y="357">意图 ID 优先，缺失才搜索</text>
+  <path class="rule" d="M572 378H968M572 434H968"/>
+  <text x="572" y="412" class="bold">MoMo</text>
+  <text x="692" y="412">原 orderId，保留错误码 42</text>
+  <text x="572" y="468" class="bold">ZaloPay</text>
+  <text x="692" y="468">原 app_trans_id，跨日不变</text>
+  <text x="572" y="507" class="label">只查原渠道，不重新路由或建单</text>
+  <text x="32" y="578" class="method">QueryPaymentAsync</text>
+  <text x="239" y="578" class="label">原查单契约保留。补查返回 null 仅表示本次未找到，仍需保留原支付记录。</text>
+</svg>

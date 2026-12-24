@@ -155,7 +155,6 @@ flowchart TB
 | `ResolveBindingAsync(scope, criteria, request, ct)` | 显式键按地址读取。自动路由先合并金额、币种、产品和渠道约束，再异步读取授权范围内的完整候选快照。两种选择都返回 `PaymentSelection`，不创建渠道订单 |
 | `CreatePaymentAsync / QueryPaymentAsync / RefundAsync / QueryRefundAsync` | 接受原绑定、对应请求和取消令牌。执行前对照注册身份、状态、交易标识和能力。新支付复核选定产品，历史操作按原产品与渠道约束处理。冲突时不重新选路 |
 | [FindPaymentAsync](../src/GlobalPay.Core/Gateway/PaymentLookup.cs) | 接受原绑定和 `QueryPaymentRequest`。网关校验身份，按渠道能力补查，并复核返回的业务单号、尝试、订单标识与金额。查无匹配可返回 `null`，不确定或失败不会触发重建 |
-| [FindAirwallexPaymentByMerchantOrderIdAsync](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs) | 仅在缺少意图 ID 时按原绑定读取。注册扩展允许处理存量单，显式核对请求中的身份并将原绑定写回结果。详见[恢复流程](airwallex-recovery.md) |
 | `VerifyNotificationAsync(binding, raw, ct)` | 指定绑定验签，保留[支付、退款与未知通知](../src/GlobalPay.Core/Models/WebhookNotification.cs)。只有支付回调能力的渠道将已验证事件包装为 `PaymentNotification` |
 | `GetAvailablePaymentMethodsAsync(binding, query, ct)` | 只查询指定商户。收银台尚未构造支付请求时，可从授权目录按键取得不含凭据的绑定。多商户聚合使用范围和分页，不把缓存键作为目录 |
 | `IPaymentConfigurationStore.GetRevisionAsync` | 按地址读取同一快照中的身份、状态、版本和无密钥元数据。记录不存在与基础设施故障分开。撤销状态无需解密 |
@@ -169,7 +168,7 @@ flowchart TB
 - `GetAllAvailablePaymentMethodsAsync` 逐家查询，首次失败即停止。
 - `GetPaymentMethodsReportAsync` 分批并发，按目录顺序合并结果。每家商户的 `GlobalPayException` 进入 `BindingFailures`。超出支付方式上限的整组结果记为 `PAYMENT_METHOD_LIMIT`。目录错误或调用方取消仍可终止整次查询。
 
-**统一补查。** `IPaymentGateway` 上的扩展委托给可选的 `IPaymentLookupGateway`。内置网关只解析一次原绑定，通过 `IPaymentLookupProvider` 补查。Core 不按渠道名分支。成功结果须含类型化标识，且原绑定、商户单号与已知渠道订单号一致。旧版顶层 `MerchantOrderId` 可能是渠道编号，业务单号从 `Identifiers.MerchantOrderId` 读取。网关仅在渠道返回后补齐绑定，不会为缺少授权证据的 MoMo 查询补造授权。对结果为空、仍在处理和查询失败分别处理，详见[统一补查约定](../README.zh-CN.md#建单中断后统一补查)。
+**统一补查。** `IPaymentGateway` 上的扩展委托给可选的 `IPaymentLookupGateway`。内置网关只解析一次原绑定，通过 `IPaymentLookupProvider` 补查。Airwallex 的[按商户单号搜索](airwallex-recovery.md)在渠道内部实现，无需注册 `PaymentOperation`。Core 不按渠道名分支。见[调用路径对比图](public-api-review.md)。成功结果须含类型化标识，且原绑定、商户单号与已知渠道订单号一致。旧版顶层 `MerchantOrderId` 可能是渠道编号，业务单号从 `Identifiers.MerchantOrderId` 读取。网关仅在渠道返回后补齐绑定，不会为缺少授权证据的 MoMo 查询补造授权。对结果为空、仍在处理和查询失败分别处理，详见[统一补查约定](../README.zh-CN.md#建单中断后统一补查)。
 
 **渠道扩展。** 通用操作由网关直接提供。银行列表、ZaloPay 预生成编号等专有操作由渠道包提供强类型网关扩展，在注册渠道时显式绑定请求类型、处理方法和操作权限。扩展通过同一网关实现的操作分派契约提交数据，Core 不引用渠道类型。网关执行身份与状态检查后才把实例交给已注册的处理方法。能力缺失时明确拒绝，不能改用其他渠道。业务方拿到结果，不能传入任意委托或长期持有 Provider。原始授权 HTTP 调用需要独立的受信任接入策略，未解决前不迁移依赖该能力的宿主。
 
@@ -221,7 +220,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | 按键读取注册、枚举和路由候选 | 可用 | 点查拒绝，列表排除 | 点查拒绝，列表排除 |
 | 新支付、已有预留的首次发送、支付方式、银行和订阅管理 | 允许 | 拒绝 | 拒绝 |
-| 原单查单、三渠道统一补查、Airwallex 专用补查、退款、查退、已启用的绑定验签 | 允许 | 保留原绑定时允许 | 拒绝 |
+| 原单查单、三渠道统一补查、退款、查退、已启用的绑定验签 | 允许 | 保留原绑定时允许 | 拒绝 |
 | [MoMo 确认或取消](../src/GlobalPay.Providers.Momo/MomoConfirmation.cs) | 允许 | 可处理已有授权 | 拒绝 |
 | [ZaloPay 编号和预校验](../src/GlobalPay.Providers.ZaloPay/ZaloPayConfiguration.cs) | 允许 | 仅退款编号、预校验与准备，不能生成新支付单号 | 拒绝 |
 

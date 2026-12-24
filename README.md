@@ -287,13 +287,15 @@ Here `r` is the prepared request. Establish whether the attempt was sent. Keep t
 **Channel recovery.**
 
 - Airwallex success, cancellation and failure carry no payment action. A 401 invalidates only the rejected bearer. The next call logs in again. No request is automatically replayed. See [authentication errors](https://www.airwallex.com/docs/api/errors).
-- For a missing Airwallex intent ID, `FindPaymentAsync` recovers by merchant order. The original [FindAirwallexPaymentByMerchantOrderIdAsync](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs) remains available for that case only. Multiple candidates or more pages raise `AIRWALLEX_PAYMENT_AMBIGUOUS`. A mismatch, missing evidence for the saved request or invalid page raises `INVALID_RESPONSE`. Review both outcomes before fulfillment.
+- For a missing Airwallex intent ID, `FindPaymentAsync` uses the [merchant order search](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs). Multiple candidates or more pages raise `AIRWALLEX_PAYMENT_AMBIGUOUS`. A mismatch, missing evidence for the saved request or invalid page raises `INVALID_RESPONSE`. Review both outcomes before fulfillment.
 - The MoMo quickstart enables `RequireCheckoutUrls` to check that order overrides and defaults supply both URLs. The default is off for existing integrations. External merchants still need a trusted notification endpoint. Do not fulfill on `Authorized`. The host handles confirmation or cancellation for manual capture.
 - ZaloPay checks the [current date in Vietnam](https://docs.zalopay.vn/docs/specs/order-create/) for new orders. Inject `UtcNow` for tests. `ExplicitAppTimeMs` cannot backdate an order.
 
 ### Find a payment after an interrupted submission
 
 Use `gateway.FindPaymentAsync(binding, query, ct)` for all three channels. Import `GlobalPay` and supply the original binding and `QueryPaymentRequest` from your server-side reservation. `QueryPaymentAsync` retains its existing known-order behavior. Both accept the original active or draining registration. Revocation blocks both.
+
+If you used the Airwallex-only lookup in an earlier preview, switch to `FindPaymentAsync` and recompile. Custom gateways that only forwarded `ExecuteAsync` must also forward `IPaymentLookupGateway`. See the [migration guide](MIGRATION.md#接入三渠道统一补查) and the [API comparison diagram](docs/public-api-review.md) (Chinese).
 
 | Channel | How the lookup works | When the order is missing |
 | --- | --- | --- |

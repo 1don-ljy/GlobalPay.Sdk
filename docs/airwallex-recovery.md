@@ -23,12 +23,12 @@
 
 ## 查单与补查怎么选
 
-使用 README 中的 [FindReservedPaymentAsync 示例](../README.zh-CN.md#建单中断后统一补查)，由 `gateway.FindPaymentAsync` 选择合适的查询路径。仅将从受信任存储恢复的参数传给网关。`Active` 和 `Draining` 可按原绑定补查，`Revoked` 拒绝。
+使用 README 中的 [FindReservedPaymentAsync 示例](../README.zh-CN.md#建单中断后统一补查)，由 `gateway.FindPaymentAsync` 选择合适的查询路径。已接入早期预览版的项目按[迁移指南](../MIGRATION.md#接入三渠道统一补查)替换专用补查并重新编译。仅将从受信任存储恢复的参数传给网关。`Active` 和 `Draining` 可按原绑定补查，`Revoked` 拒绝。
 
 | 本地证据或结果 | 处理 |
 | --- | --- |
 | 已知意图 ID | `FindPaymentAsync` 直接按 ID 查询，失败时不会转为商户单号搜索。也可继续调用 `QueryPaymentAsync` |
-| 仅缺意图 ID | 调用 `FindPaymentAsync`，传原绑定与 `QueryPaymentRequest`。设置 `MerchantOrderId`、`ExpectedAmount` 和原 `Payment`。带尝试号时必须带原请求号。旧[渠道扩展](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs)也支持该路径，仍拒绝已知意图或交易编号 |
+| 仅缺意图 ID | 调用 `FindPaymentAsync`，传原绑定与 `QueryPaymentRequest`。设置 `MerchantOrderId`、`ExpectedAmount` 和原 `Payment`。带尝试号时必须带原请求号。[渠道内部](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs)执行搜索，网关复核结果并写回原绑定 |
 | 明确空页且无后页 | 返回 `null`。原单保持待核对，按宿主对账计划稍后读取或交给运营 |
 | 唯一记录且无后页 | 复用按 ID 查询的金额、币种、代收账户、实扣和状态映射。先核对业务单与尝试。用条件更新写入意图 ID，已有不同 ID 时暂停 |
 | 多条或有后页 | `GlobalPayException.ProviderErrorCode` 为 `AIRWALLEX_PAYMENT_AMBIGUOUS`。即使其中一条请求号匹配也不自动选择 |

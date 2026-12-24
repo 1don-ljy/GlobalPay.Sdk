@@ -285,13 +285,15 @@ public static partial class Examples
 **渠道恢复。**
 
 - Airwallex 返回成功、取消或失败时不再提供支付动作。收到 401 只失效本次使用的令牌，后续调用重新登录，原请求不会自动重发。[认证错误说明](https://www.airwallex.com/docs/api/errors)
-- Airwallex 缺少意图 ID 时，`FindPaymentAsync` 按商户单号补查。原有的 [FindAirwallexPaymentByMerchantOrderIdAsync](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs) 仍限用在缺少意图 ID 时。多条或有下一页报 `AIRWALLEX_PAYMENT_AMBIGUOUS`。标识冲突、原请求号缺少渠道佐证或分页异常报 `INVALID_RESPONSE`。两种情况均暂停自动确认。
+- Airwallex 缺少意图 ID 时，`FindPaymentAsync` [按商户单号补查](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs)。多条或有下一页报 `AIRWALLEX_PAYMENT_AMBIGUOUS`。标识冲突、原请求号缺少渠道佐证或分页异常报 `INVALID_RESPONSE`。两种情况均暂停自动确认。
 - MoMo 快速示例开启 `RequireCheckoutUrls`，检查订单和配置合并后的通知与跳转地址是否齐全。默认关闭以兼容旧接入，外部注册的受信任通知地址要求始终有效。`Authorized` 不触发履约。手动扣款由宿主按签约产品完成确认或取消。
 - ZaloPay 按[越南当日](https://docs.zalopay.vn/docs/specs/order-create/)校验新单。测试可注入 `UtcNow`。`ExplicitAppTimeMs` 不能把昨日订单当成今日新单。
 
 ### 建单中断后统一补查
 
 导入 `GlobalPay`，从服务端预留记录还原原绑定和 `QueryPaymentRequest`。三个渠道统一调用 `gateway.FindPaymentAsync(binding, query, ct)`。已有的 `QueryPaymentAsync` 保持原查单语义。两个入口都支持原 `Active` 或 `Draining` 绑定，`Revoked` 拒绝。
+
+使用过早期预览版 Airwallex 专用补查的项目，请改用 `FindPaymentAsync` 并重新编译。只转发 `ExecuteAsync` 的自定义网关还需转发 `IPaymentLookupGateway`。详见[迁移指南](MIGRATION.md#接入三渠道统一补查)和[公开 API 审查与对比图](docs/public-api-review.md)。
 
 | 渠道 | 查询依据 | 未找到时的行为 |
 | --- | --- | --- |

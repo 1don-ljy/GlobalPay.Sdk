@@ -7,14 +7,14 @@
 | 接入点 | 代码中的变化 | 升级时核对 |
 | --- | --- | --- |
 | 网关及自定义实现 | [网关接口](../src/GlobalPay.Core/Abstractions/IPaymentGateway.cs)保持 2.0 契约。按键准备与按选择提交由[扩展方法](../src/GlobalPay.Core/Merchants/PaymentPreparation.cs)实现 | 重新编译使用新方法的代码。目录和点查均从渠道的 `Describe` 投影准备规则 |
-| 统一支付补查 | [FindPaymentAsync](../src/GlobalPay.Core/Gateway/PaymentLookup.cs) 通过可选网关和渠道能力工作，保留原查单及 Airwallex 专用入口 | 自定义装饰器要转发补查。按[迁移步骤](../MIGRATION.md#接入三渠道统一补查)区分缺少能力、空结果、待核对和错误 |
+| 统一支付补查 | [FindPaymentAsync](../src/GlobalPay.Core/Gateway/PaymentLookup.cs) 通过可选网关和渠道能力工作，保留 `QueryPaymentAsync`。已移除预览版 Airwallex 专用补查 | 自定义装饰器要转发补查。按[迁移步骤](../MIGRATION.md#接入三渠道统一补查)区分缺少能力、空结果、待核对和错误 |
 | 未发送的预留 | 产品、关联字段、端点与订单明细参与条件校验。v4 包含非空白描述、非空元数据或渠道明细。v5 另固定登录账户 | 按[已预留条件测试](../tests/GlobalPay.UnitTests/ReservedChannelTermsTests.cs)检查旧数据。仅有查单字段时先对账 |
-| Airwallex 原单恢复 | [按商户单号补查](airwallex-recovery.md)是渠道扩展。支付结果与已验签事件提供实际返回的元数据 | 迁移登录身份列与沙箱地址，检查请求号冲突时暂停关联、查单与回调并发时仅入账一次 |
+| Airwallex 原单恢复 | [按商户单号补查](airwallex-recovery.md)由渠道内部实现。支付结果与已验签事件提供实际返回的元数据 | 迁移登录身份列与沙箱地址，检查请求号冲突时暂停关联、查单与回调并发时仅入账一次 |
 | 交易状态 | Airwallex 的实扣与订单金额分开。MoMo 授权可确认或取消，指令出站前互斥预留 | 仅在确认扣款成功后履约。按[多进程测试](../tests/GlobalPay.UnitTests/MomoDecisionProcessTests.cs)演练超时和重启 |
 | 通知与退款 | Airwallex 拒绝建单通知地址，平台通知复核对象账户。MoMo 和 ZaloPay 查退区分无金额与显式异常金额 | 沿原绑定核对。发生协议冲突时保留额度和证据。参见[回调评审](webhook-compatibility-review.md) |
 | 性能与可靠性 | [缓存](../src/GlobalPay.Core/Merchants/VersionedProviderCache.cs)按地址加锁、采样淘汰。支付方式聚合先检查目录再预筛选。默认 HTTP 传输限制正文大小 | 比较[不同工作负载](benchmarks/README.md)，按撤销时限选择配置有效期，覆盖[大响应及慢响应](../tests/GlobalPay.UnitTests/HttpResponseLimitTests.cs) |
 
-[包验证脚本](../eng/Verify-Packages.ps1)默认以 `5ad9591` 作为 2.0 比较基线，逐包检查 API 和同主版本的已编译消费程序。目标程序集为 `net462`、`netstandard2.0` 和 `net8.0`。[运行时脚本](../eng/Verify-PackageRuntimes.ps1)另用同批包执行 .NET 6 和 .NET 10 宿主。真实商户沙箱和上线回退仍需单独演练。
+[公开 API 审查](public-api-review.md)单独对比了前一预览版。[包验证脚本](../eng/Verify-Packages.ps1)默认以 `5ad9591` 作为 2.0 比较基线，逐包检查 API 和同主版本的已编译消费程序。目标程序集为 `net462`、`netstandard2.0` 和 `net8.0`。[运行时脚本](../eng/Verify-PackageRuntimes.ps1)另用同批包执行 .NET 6 和 .NET 10 宿主。真实商户沙箱和上线回退仍需单独演练。
 
 ---
 
