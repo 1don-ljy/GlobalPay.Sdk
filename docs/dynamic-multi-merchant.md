@@ -154,6 +154,7 @@ flowchart TB
 | `ResolveBindingAsync(scope, key, request, ct)` 和 `CreatePaymentAsync(selection, ct)` | 复用原接口的扩展方法。先准备有效产品与编号，预留完成后提交选定请求 |
 | `ResolveBindingAsync(scope, criteria, request, ct)` | 显式键按地址读取。自动路由先合并金额、币种、产品和渠道约束，再异步读取授权范围内的完整候选快照。两种选择都返回 `PaymentSelection`，不创建渠道订单 |
 | `CreatePaymentAsync / QueryPaymentAsync / RefundAsync / QueryRefundAsync` | 接受原绑定、对应请求和取消令牌。执行前对照注册身份、状态、交易标识和能力。新支付复核选定产品，历史操作按原产品与渠道约束处理。冲突时不重新选路 |
+| [GetCapabilitiesAsync](../src/GlobalPay.Core/Gateway/PaymentCapabilities.cs) | 按原绑定读取同一版本的无密钥描述、状态与可用操作，不执行路由、商户目录扫描、凭据加载或渠道请求 |
 | [PrepareRefundAsync](../src/GlobalPay.Core/Gateway/RefundPreparation.cs) | 解析一次原绑定，委托渠道本地校验并确定请求号。只补齐绑定和退款请求号。由宿主在同一事务内占用余额并保存标识，见[退款流程](refund-recovery.md) |
 | [FindPaymentAsync](../src/GlobalPay.Core/Gateway/PaymentLookup.cs) | 接受原绑定和 `QueryPaymentRequest`。网关校验身份，按渠道能力补查，并复核返回的业务单号、尝试、订单标识与金额。查无匹配可返回 `null`，不确定或失败不会触发重建 |
 | `VerifyNotificationAsync(binding, raw, ct)` | 指定绑定验签，保留[支付、退款与未知通知](../src/GlobalPay.Core/Models/WebhookNotification.cs)。只有支付回调能力的渠道将已验证事件包装为 `PaymentNotification` |
@@ -172,6 +173,29 @@ flowchart TB
 **统一补查。** `IPaymentGateway` 上的扩展委托给可选的 `IPaymentLookupGateway`。内置网关只解析一次原绑定，通过 `IPaymentLookupProvider` 补查。Airwallex 的[按商户单号搜索](airwallex-recovery.md)在渠道内部实现，无需注册 `PaymentOperation`。Core 不按渠道名分支。见[调用路径对比图](public-api-review.md)。成功结果须含类型化标识，且原绑定、商户单号与已知渠道订单号一致。旧版顶层 `MerchantOrderId` 可能是渠道编号，业务单号从 `Identifiers.MerchantOrderId` 读取。网关仅在渠道返回后补齐绑定，不会为缺少授权证据的 MoMo 查询补造授权。对结果为空、仍在处理和查询失败分别处理，详见[统一补查约定](../README.zh-CN.md#建单中断后统一补查)。
 
 **渠道扩展。** 通用操作由网关直接提供。银行列表、ZaloPay 预生成编号等专有操作由渠道包提供强类型网关扩展，在注册渠道时显式绑定请求类型、处理方法和操作权限。扩展通过同一网关实现的操作分派契约提交数据，Core 不引用渠道类型。网关执行身份与状态检查后才把实例交给已注册的处理方法。能力缺失时明确拒绝，不能改用其他渠道。业务方拿到结果，不能传入任意委托或长期持有 Provider。原始授权 HTTP 调用需要独立的受信任接入策略，未解决前不迁移依赖该能力的宿主。
+
+### 按原绑定发现渠道能力
+
+订单页先由服务端检查当前用户能否访问原单，再把保存的 `PaymentBinding` 交给 [GetCapabilitiesAsync](../src/GlobalPay.Core/Gateway/PaymentCapabilities.cs)。它与交易路径共用[解析器](../src/GlobalPay.Core/Merchants/PaymentProviderResolver.cs)和[版本缓存](../src/GlobalPay.Core/Merchants/VersionedProviderCache.cs)。租户、环境、商户键决定地址，稳定注册 ID、渠道、商户、受托账户和登录账户都要与原绑定一致。不要接受浏览器指定的绑定。需要选择新商户时，先按已授权的 `PaymentScope` 查活跃注册。
+
+| 能力标志 | 启用条件 | Draining |
+| --- | --- | --- |
+| `CreatePayment` | 三渠道的支付注册。外部 MoMo 和 ZaloPay 还需要配置可信 HTTPS 回调地址 | 关闭 |
+| `QueryPaymentMethods` | 三渠道的支付注册。具体产品按金额、币种和渠道设置过滤 | 关闭 |
+| `QueryPayment`、`FindPayment`、`PrepareRefund`、`Refund`、`QueryRefund` | 三渠道的支付注册。原单标识、金额、产品与退款限制仍由相应操作校验 | 保留 |
+| `VerifyPaymentNotification` | MoMo、ZaloPay 以及已配置验签的 Airwallex | 保留 |
+| `VerifyRefundNotification` | 已配置验签的 Airwallex。实际验签需核对事件与账户归属 | 保留 |
+| `QueryBanks` | Airwallex 支付注册和银行查询操作 | 关闭 |
+| `ManageWebhooks` | Airwallex 独立管理凭据和 `AddAirwallexWebhookManagement()` 注册的五项操作 | 关闭 |
+| `ConfirmPayment` | MoMo 确认操作。生产环境还要求共享决策存储。沙箱可使用实例内互斥 | 保留，限已有授权 |
+| `GenerateOrderId` | ZaloPay 订单取号操作 | 关闭 |
+| `GenerateRefundRequestId`、`ValidateRefund` | ZaloPay 对应的取号、校验操作 | 保留 |
+
+**配置与当前可用性。** `PaymentProviderDescriptor.Capabilities` 表示这一版本的配置声明。网关还会检查注册状态、外部回调约束及本进程实际注册的扩展操作。只注册渠道实例时不会自动注册专用操作。相同渠道、相同签名的另一操作不能代替原操作。ZaloPay 的 `PrepareRefund` 表示统一准备入口，旧别名 `PrepareZaloPayRefundAsync` 仍依赖专用操作。自定义描述未声明能力时按 `None` 处理，不影响旧调用。详见[迁移步骤](../MIGRATION.md#接入渠道能力发现)。
+
+**调用与失效。** `PaymentCapabilities` 包含 `Binding`、`Revision`、`State` 和 `Available`。[示例](../README.zh-CN.md#查询商户可用的渠道能力)使用 `Supports` 检查组合。默认每次读权威元数据，配置正数 `MetadataLifetime` 后允许合并并发读取和短时旧结果。变更提交后对每个节点调用 `Invalidate(address, revision)`。进程重启时从已提交的角色、回调和版本重建描述。快照仅供提示，不能替代交易鉴权、余额预留或验签，也不能直接跨进程恢复操作引用。
+
+**异常处理。** 撤销、身份不匹配、配置缺失或存储超时按下文错误码处理，禁止把错误转成其他账户的能力。调用者取消只退出自己的等待。参见[账户与并发测试](../tests/GlobalPay.UnitTests/CapabilityConcurrencyTests.cs)和[跨进程验证](../tests/GlobalPay.UnitTests/MerchantProcessTests.cs)。
 
 ## 5. 配置读取、轮换与停用
 
@@ -220,6 +244,7 @@ flowchart TB
 | 操作 | Active | Draining | Revoked |
 | --- | --- | --- | --- |
 | 按键读取注册、枚举和路由候选 | 可用 | 点查拒绝，列表排除 | 点查拒绝，列表排除 |
+| 按原绑定查询可用能力 | 返回当前可用操作 | 只返回可保留的操作 | 拒绝 |
 | 新支付、已有预留的首次发送、支付方式、银行和订阅管理 | 允许 | 拒绝 | 拒绝 |
 | 原单查单、三渠道统一补查、退款准备、提交、查退、已启用的绑定验签 | 允许 | 保留原绑定时允许 | 拒绝 |
 | [MoMo 确认或取消](../src/GlobalPay.Providers.Momo/MomoConfirmation.cs) | 允许 | 可处理已有授权 | 拒绝 |

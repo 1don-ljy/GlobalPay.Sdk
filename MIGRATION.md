@@ -73,6 +73,19 @@ HAVING COUNT(*) > 1;
 
 测试工程使用 `Microsoft.Data.Sqlite` 10.0.16 和 `SQLitePCLRaw.bundle_e_sqlite3` 3.0.5，并直接检查运行中的 SQLite 版本。复制宿主示例时请独立检查自己的依赖和实际加载版本，参考 [GHSA-2m69-gcr7-jv3q](https://github.com/advisories/GHSA-2m69-gcr7-jv3q)。五个 SDK 包均不引入 SQLite。
 
+### 接入渠道能力发现
+
+1. 同步升级 Core、所用渠道及 DI 包。原 `IPaymentGateway`、`IPaymentProvider` 和现有执行方法保持兼容。要按账户展示操作，在服务端鉴权后调用 [gateway.GetCapabilitiesAsync(saved, ct)](README.zh-CN.md#查询商户可用的渠道能力)。旧代码可继续直接执行交易，无须先探测。
+2. 独立构建器和 DI 创建的内置网关已实现 `IPaymentCapabilityGateway`。自定义网关或装饰器需显式实现并转发该接口，按自身权限进一步收窄结果。不支持发现的网关返回 `UNSUPPORTED_OPERATION`。旧描述若未声明能力，返回 `None`，已有执行路径不变。
+3. 对外部配置库，按同一已提交版本生成点查与目录元数据。已有完整设置时继续用渠道的 `Describe(options)`。只读无密钥字段时，使用下表的投影方式。无需为查询读取密钥、实例化决策存储或请求渠道。
+4. 改变角色、回调、决策存储或商户状态时递增版本并通知每个进程失效。重启后从数据库重建描述，保留原绑定。不要持久化网关的能力快照或只保存枚举数字来还原扩展操作。固定注册变更需重建网关。参见[能力矩阵与重启行为](docs/dynamic-multi-merchant.md#按原绑定发现渠道能力)。
+
+| 外部渠道描述 | 同一版本中应保存的非敏感配置 |
+| --- | --- |
+| [Airwallex](src/GlobalPay.Providers.Airwallex/AirwallexPaymentProvider.cs) | `Describe(options, supportsPayments, canVerifyWebhooks, canManageWebhooks)` 分别传支付、有效验签及独立管理角色。只传空白密钥无法区分三种角色。仅验签或仅管理时务必关闭支付，避免参与下单路由 |
+| [MoMo](src/GlobalPay.Providers.Momo/MomoPaymentProvider.cs) | `Describe(options, hasConfirmationStore)` 传各执行节点是否配置同一持久化决策存储。投影中保留环境和可信 `DefaultIpnUrl`。沙箱实例内互斥不能跨节点或重启 |
+| [ZaloPay](src/GlobalPay.Providers.ZaloPay/ZaloPayPaymentProvider.cs) | `Describe(options)` 保留环境、可信 `DefaultCallbackUrl` 及产品设置。缺少外部回调时不展示建单，原绑定仍能查退 |
+
 ### 接入三渠道统一补查
 
 - 同步升级 Core 和渠道包，重新编译调用方。保留现有 `QueryPaymentAsync` 调用。需要恢复中断的支付时，导入 `GlobalPay`，用 [FindPaymentAsync](src/GlobalPay.Core/Gateway/PaymentLookup.cs) 一次查询原绑定。见[可编译示例与返回规则](README.zh-CN.md#建单中断后统一补查)。

@@ -7,6 +7,7 @@
 | 接入点 | 代码中的变化 | 升级时核对 |
 | --- | --- | --- |
 | 网关及自定义实现 | [网关接口](../src/GlobalPay.Core/Abstractions/IPaymentGateway.cs)保持 2.0 契约。按键准备与按选择提交由[扩展方法](../src/GlobalPay.Core/Merchants/PaymentPreparation.cs)实现 | 重新编译使用新方法的代码。目录和点查均从渠道的 `Describe` 投影准备规则 |
+| 渠道能力发现 | [GetCapabilitiesAsync](../src/GlobalPay.Core/Gateway/PaymentCapabilities.cs) 按保存的绑定读取无密钥元数据，返回当前版本、状态和已启用操作 | 自定义网关按需实现可选接口。根据[迁移指南](../MIGRATION.md#接入渠道能力发现)按版本投影角色，执行时仍需鉴权 |
 | 统一支付补查 | [FindPaymentAsync](../src/GlobalPay.Core/Gateway/PaymentLookup.cs) 通过可选网关和渠道能力工作，保留 `QueryPaymentAsync`。已移除预览版 Airwallex 专用补查 | 自定义装饰器要转发补查。按[迁移步骤](../MIGRATION.md#接入三渠道统一补查)区分缺少能力、空结果、待核对和错误 |
 | 统一退款准备与冲突信息 | [PrepareRefundAsync](refund-recovery.md) 走可选接口，原提交和查退接口保持不变。两种已有渠道冲突异常增加共同接口 | 先持久化预留，再发送。超时和冲突不自动重发，原 ZaloPay 准备入口仍可用 |
 | 未发送的预留 | 产品、关联字段、端点与订单明细参与条件校验。v4 包含非空白描述、非空元数据或渠道明细。v5 另固定登录账户 | 按[已预留条件测试](../tests/GlobalPay.UnitTests/ReservedChannelTermsTests.cs)检查旧数据。仅有查单字段时先对账 |

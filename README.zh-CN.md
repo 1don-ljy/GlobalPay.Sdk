@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-[单商户接入](#单商户快速接入) · [多商户配置](#数据库商户和混合部署) · [预留与恢复](#选商户预留下单和查单) · [确认与取消](#实扣金额与授权确认) · [退款](#退款与跨日查询) · [回调](#回调) · [并发实测](docs/benchmarks/README.md) · [本地验证](#在-windows-x64-上验证)
+[单商户接入](#单商户快速接入) · [多商户配置](#数据库商户和混合部署) · [渠道能力](#查询商户可用的渠道能力) · [预留与恢复](#选商户预留下单和查单) · [确认与取消](#实扣金额与授权确认) · [退款](#退款与跨日查询) · [回调](#回调) · [并发实测](docs/benchmarks/README.md) · [本地验证](#在-windows-x64-上验证)
 
 接入 Airwallex、MoMo 和 ZaloPay 时，业务服务只注入 **`IPaymentGateway`**。可以在启动时注册多个固定商户，也可以让网关按订单读取数据库配置，二者共用同一套下单、查单、退款和通知接口。
 
@@ -222,6 +222,33 @@ public static partial class Examples
 | `Attempts`、`Elapsed`、`ErrorCode` | 跟踪版本重试和解析 p95、p99。解析耗时不含支付 HTTP。用 `OnStoreReadCompleted` 统计实际读取及排队。两个回调都应快速返回且能并发执行 |
 
 `GetPaymentMethodsReportAsync` 的 `PrefilteredCount` 统计已授权且启用的商户中，环境或固定币种明确不匹配的数量。目录分页、授权和版本失效仍执行。MoMo 和 ZaloPay 声明固定币种。第三方渠道仅在所有产品和版本均满足同一币种限制时设置 `HasFixedPaymentCurrencies`。动态产品仍查询渠道。聚合与按绑定查询均拒绝金额和币种冲突。自动路由无匹配时返回 `PAYMENT_ROUTE_NOT_FOUND`，存在歧义时返回 `PAYMENT_ROUTE_AMBIGUOUS`。
+
+## 查询商户可用的渠道能力
+
+订单页使用服务端授权后从原单还原的绑定。新收银台可从授权范围内的活跃注册取得绑定。[GetCapabilitiesAsync](src/GlobalPay.Core/Gateway/PaymentCapabilities.cs) 只读注册元数据，返回原绑定、配置版本、商户状态和当前网关可用的操作，不加载密钥，也不请求渠道。
+
+```csharp
+public static partial class Examples
+{
+    public static async Task<bool> ShowRefundActionAsync(IPaymentGateway gateway,
+        PaymentBinding saved, CancellationToken ct)
+    {
+        var capabilities = await gateway.GetCapabilitiesAsync(saved, ct);
+        return capabilities.Supports(PaymentCapability.PrepareRefund |
+            PaymentCapability.Refund | PaymentCapability.QueryRefund);
+    }
+}
+```
+
+`Supports` 要求传入的标志全部可用，传入 `None` 返回 `false`。示例只决定是否展示退款入口。真正退款时，宿主仍要鉴权、核对原单并占用可退额度，SDK 会再次检查绑定和操作条件。某个标志可用，不能证明远端已开通权限或某笔订单符合条件。
+
+| 注册 | 影响可用操作的条件 |
+| --- | --- |
+| Airwallex | 支付、支付与退款通知验签、订阅管理可分别配置。管理能力需要独立凭据并启用 `AddAirwallexWebhookManagement()` |
+| MoMo | `ConfirmPayment` 包括确认和取消。生产环境需要共享的 `IMomoConfirmationStore`，实际调用还需已核验的授权凭据 |
+| ZaloPay | 生成订单号要求注册活跃。停接新单后仍可生成退款号并校验退款。统一退款准备独立于原有渠道专用扩展 |
+
+`Draining` 允许按原绑定处理历史交易。`Revoked` 返回 `MERCHANT_DISABLED`。查询沿用原来的元数据有效期和失效机制。各节点需按当前配置重建描述，外部配置库和自定义网关详见[能力矩阵](docs/dynamic-multi-merchant.md#按原绑定发现渠道能力)与[迁移步骤](MIGRATION.md#接入渠道能力发现)。
 
 ## 选商户、预留、下单和查单
 

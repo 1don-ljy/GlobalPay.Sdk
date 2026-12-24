@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Quickstart](samples/MomoQuickstart/Checkout.cs) · [Merchant architecture](docs/dynamic-multi-merchant.md) · [Select and reserve](#select-reserve-submit-and-query) · [Refunds](#refunds-and-reconciliation-across-dates) · [Webhooks](docs/webhook-architecture.md) · [Concurrency benchmarks](docs/benchmarks/README.md) · [Verification](#verify-on-windows-x64)
+[Quickstart](samples/MomoQuickstart/Checkout.cs) · [Merchant architecture](docs/dynamic-multi-merchant.md) · [Capabilities](#discover-merchant-capabilities) · [Select and reserve](#select-reserve-submit-and-query) · [Refunds](#refunds-and-reconciliation-across-dates) · [Webhooks](docs/webhook-architecture.md) · [Concurrency benchmarks](docs/benchmarks/README.md) · [Verification](#verify-on-windows-x64)
 
 Inject **`IPaymentGateway`** to use Airwallex, MoMo and ZaloPay. Register merchants at startup, load configuration from a database on demand or combine both sources. The same gateway handles checkout, queries, refunds and notifications.
 
@@ -224,6 +224,33 @@ The [offline comparison](docs/benchmarks/README.md) covers a global lock, per-ad
 | `Attempts`, `Elapsed`, `ErrorCode` | Track revision retries and resolution p95 and p99. Resolution time excludes payment HTTP. Count actual store reads and queue time with `OnStoreReadCompleted`. Keep both callbacks fast and thread safe |
 
 `GetPaymentMethodsReportAsync` reports the number of active authorized registrations excluded by environment or invariant currency limits in `PrefilteredCount`. Directory validation and revision invalidation still run. MoMo and ZaloPay declare fixed currencies. Third parties should set `HasFixedPaymentCurrencies` only for exhaustive limits across products and revisions. Dynamic products still use the provider. Both bound and aggregate method queries reject conflicting amounts and currencies. Automatic routing now distinguishes `PAYMENT_ROUTE_NOT_FOUND` from `PAYMENT_ROUTE_AMBIGUOUS`.
+
+## Discover merchant capabilities
+
+Use the saved binding from a server-authorized order. For a new checkout, take the binding from an authorized active registration. [GetCapabilitiesAsync](src/GlobalPay.Core/Gateway/PaymentCapabilities.cs) reads registration metadata without loading credentials or calling the channel. It returns the binding, revision, state and available operations on this gateway.
+
+```csharp
+public static partial class Examples
+{
+    public static async Task<bool> ShowRefundActionAsync(IPaymentGateway gateway,
+        PaymentBinding saved, CancellationToken ct)
+    {
+        var capabilities = await gateway.GetCapabilitiesAsync(saved, ct);
+        return capabilities.Supports(PaymentCapability.PrepareRefund |
+            PaymentCapability.Refund | PaymentCapability.QueryRefund);
+    }
+}
+```
+
+`Supports` requires every requested flag and returns false for `None`. Use the snapshot to decide which controls to show. The host must still authorize the action, verify the order and reserve the amount. The SDK checks the binding and operation again at execution. A flag cannot confirm remote entitlements or the eligibility of a particular payment.
+
+| Registration | What affects the available operations |
+| --- | --- |
+| Airwallex | Payment access, verification of payment and refund events, and subscription administration are independent. Management needs its own credentials and `AddAirwallexWebhookManagement()` |
+| MoMo | `ConfirmPayment` covers capture and cancellation. Live accounts require a shared `IMomoConfirmationStore`. The call still needs a verified hold |
+| ZaloPay | Order ID generation requires an active registration. Refund numbering and validation can remain available while draining. Standard refund preparation works independently of the older channel extension |
+
+`Draining` retains reconciliation on the original binding. `Revoked` raises `MERCHANT_DISABLED`. Discovery uses the normal metadata lifetime and invalidation policy. Rebuild descriptors from the current settings on every node. See the [capability matrix](docs/dynamic-multi-merchant.md#按原绑定发现渠道能力) and [migration steps](MIGRATION.md#接入渠道能力发现) for external stores and custom gateways.
 
 ## Select, reserve, submit and query
 
