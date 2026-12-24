@@ -63,7 +63,8 @@ public static partial class Examples
 public sealed record SavedPayment(
     string Tenant, bool Sandbox, string Key, string Registration, string Channel,
     string Merchant, string? Account, string Order, string? Attempt, string? Product,
-    string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits)
+    string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits,
+    string? LoginAsAccountId = null)
 {
     public static SavedPayment BeforeDispatch(PaymentSelection choice)
     {
@@ -85,13 +86,14 @@ public sealed record SavedPayment(
             b.RegistrationId, b.ChannelKey.Value, b.MerchantId, b.AccountId,
             ids.MerchantOrderId ?? throw new InvalidOperationException("Missing order."),
             ids.PaymentAttemptId, ids.PaymentMethodCode, ids.ProviderOrderId, ids.ProviderRequestId,
-            ids.ProviderTransactionId, expected.Amount, expected.Currency.Code, expected.Currency.DecimalDigits);
+            ids.ProviderTransactionId, expected.Amount, expected.Currency.Code, expected.Currency.DecimalDigits,
+            b.LoginAsAccountId);
     }
 
     public QueryPaymentRequest Restore()
     {
         var address = new PaymentAddress(Tenant, Sandbox, new PaymentProviderKey(Key));
-        var b = new PaymentBinding(address, Registration, new PaymentProviderKey(Channel), Merchant, Account);
+        var b = new PaymentBinding(address, Registration, new PaymentProviderKey(Channel), Merchant, Account, LoginAsAccountId);
         return new QueryPaymentRequest
         {
             MerchantOrderId = Order, ExpectedAmount = Money.FromMajorExact(Amount, new Currency(CurrencyCode, Digits)),

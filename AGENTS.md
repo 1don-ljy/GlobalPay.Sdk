@@ -74,6 +74,10 @@ The solution builds the five libraries and the first three test projects above. 
 
 Use `IPaymentGateway` as the business entry point. Derive `PaymentScope` from server authorization. For a known key, use [PaymentSelectionExtensions](src/GlobalPay.Core/Merchants/PaymentPreparation.cs). Persist the selected binding, revision, prepared request, effective product, route, identifiers and opaque fingerprint before calling `CreatePaymentAsync(choice, ct)`. Persist returned identifiers and reuse the original binding for queries, refunds and verification. Store secrets only in protected configuration.
 
+- Persist the optional payment login identity with the binding. Implement `IPaymentLoginIdentity` when the login account affects merchant identity. Keep login, delegation, event ownership and administrative credentials separate. Preserve prior fingerprint layouts when login is absent.
+- Channel operations return their own results. Validate saved identifiers and stamp recovered payment identifiers with the original binding. See [Airwallex recovery](docs/airwallex-recovery.md). Cover post-timeout reads, ambiguous results, multiple accounts and process restarts.
+- Expose only observed payment metadata on results and verified events. Preserve missing versus empty values. Keep business routing, ledger updates and fulfillment deduplication in the host.
+
 1. **Core contract** in [IPaymentProvider.cs](src/GlobalPay.Core/Abstractions/IPaymentProvider.cs)
    - `IPaymentProvider` exposes `ProviderKey`, `Descriptor`, `CreatePaymentAsync` and `QueryPaymentAsync`.
 2. **Optional capabilities**

@@ -167,7 +167,7 @@ HTTP 层按收到的字节构造 `WebhookRawContext.RawBody`，保留签名所�
 
 1. 在**授权管理服务**的固定或外部商户配置中，设置 `AirwallexOptions.WebhookManagement = new AirwallexWebhookCredentials(clientId, apiKey, loginAsAccountId)`。为此使用独立的 [Scoped API Key](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys)。付款和管理凭据各有自己的 Client ID、Key、缓存与刷新锁。普通收银台和回调服务不需要载入管理凭据。2.1 预览版中，独立管理和验签服务也可省略支付密钥。使用显式绑定保留身份，验签时还需期望账户和正时间容差。
 2. 在管理服务的构建器上显式调用一次 `AddAirwallexWebhookManagement()`，见[可编译示例](../README.zh-CN.md)。需要同时注册 Airwallex 并提供有效的 `Active` 绑定。未启用操作时返回 `UNSUPPORTED_OPERATION`，绑定未配置管理凭据时返回 `WEBHOOK_MANAGEMENT_DISABLED`。已有订阅可以直接用原有的验签流程。
-3. 检查操作者、目标账户、订阅 ID 和通知地址的授权。可选的 `loginAsAccountId` 只用于管理登录的 `x-login-as`。已绑定的代收账户沿用 `x-on-behalf-of`。两者与入站通知的 `WebhookAccountId` 分开。平台实际授权范围由管理密钥和渠道权限决定。不能仅凭绑定或同一个 URL 推断某条远程订阅属于本商户。
+3. 检查操作者、目标账户、订阅 ID 和通知地址的授权。可选的 `loginAsAccountId` 只用于管理登录的 `x-login-as`。已绑定的代收账户沿用 `x-on-behalf-of`。两者与入站通知的 `WebhookAccountId` 分开。平台实际授权范围由管理密钥和渠道权限决定。不能仅凭绑定或同一个 URL 推断某条远程订阅属于本商户。 支付登录的 `AirwallexOptions.LoginAsAccountId` 单独保存在原绑定中。只有验签凭据的进程也必须恢复原登录身份，不能把公开端点 ID 填入账户字段。
 4. 管理调用使用标准沙箱或生产环境，设置管理凭据时不接受 `CustomBaseUrl`。调用方负责配置版本发布、存储和故障恢复。应用启动、普通支付和验签均不会触发远程订阅的创建或修改。
 
 | 操作 | 方法 | 关键约定 |
@@ -216,6 +216,8 @@ HTTP 层按收到的字节构造 `WebhookRawContext.RawBody`，保留签名所�
 | 代收账户与事件账户不同 | 必须返回匹配的 `connected_account_id` | 至少有一个匹配的 `connected_account_id` 或 `account_id`。两者都返回时都须匹配 |
 
 跨账户事件的额外归属检查由 [SDK](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentProvider.cs)执行。已经通过外层验签但对象账户冲突或缺少所需证据时，抛出 `PaymentProtocolException`。暂停履约或额度变更，按原绑定查单或查退。通过原账户发出的创建和查询 API 调用允许响应省略代收字段。
+
+已验签支付通知通过 `PaymentNotification.Payment.Metadata` 提供只读业务字段。先检查绑定和金额币种，再与原业务单核对。缺失时不要用本地建单请求补齐。默认 System.Text.Json 输出忽略这些字段，跨进程投递时显式选取所需内容。若缺少意图 ID，使用[商户单号补查](airwallex-recovery.md)，查单与回调共用原单入账事务和待办唯一键。
 
 `PaymentNotification.Payment.SubscriptionAccountId` 和 `RefundNotification.AccountId` 保留外层事件账户。支付事件须核对原意图和订单金额，`SUCCEEDED` 但实扣不符或缺失时按 `Pending` 处理。退款核对原支付意图、退款号、币种和**该笔退款的预留金额**。部分退款不能直接与原支付总额比较。详见[支付和退款账户回归测试](../tests/GlobalPay.UnitTests/AirwallexWebhookTests.cs)。
 

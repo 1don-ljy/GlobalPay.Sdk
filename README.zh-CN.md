@@ -14,7 +14,7 @@
 | --- | --- |
 | GlobalPay.Core | 金额、商户绑定、路由、版本缓存、HTTP 传输和签名工具 |
 | GlobalPay.Extensions.DependencyInjection | 可选的 DI 集成，含命名 HTTP 客户端和配置读取作用域 |
-| GlobalPay.Providers.Airwallex | PaymentIntent、代收账户、退款、Webhook 订阅、支付方式与银行查询 |
+| GlobalPay.Providers.Airwallex | PaymentIntent、按商户单号补查、多账户登录、退款、Webhook 订阅、支付方式与银行查询 |
 | GlobalPay.Providers.Momo | MoMo v2 支付、退款和 IPN 验签 |
 | GlobalPay.Providers.ZaloPay | 建单、回调、退款预校验和结果核对 |
 
@@ -138,7 +138,9 @@ public static partial class Examples
 
 同一租户、同一环境内，注册键会去除首尾空格并忽略大小写。简写注册使用规范化的注册键作为稳定注册 ID。要指定租户、稳定 ID 或状态，可用下一段的显式绑定重载。固定配置在注册时复制，轮换凭据需要重建网关。
 
-固定多商户下单前由服务端授权具体注册键。超时后按原 `SavedPayment` 恢复。Airwallex 已有 PaymentIntent ID 时调用 `RecoverAsync`，还没拿到时先沿原账户和请求号核对，取得意图 ID 后补存到 `ProviderOrderId`。
+下单前由服务端授权具体注册键。超时后用下文的 `ReconcileAirwallexAsync` 恢复原 `SavedPayment`。核对本次尝试后将找回的 PaymentIntent ID 补存到 `ProviderOrderId`。
+
+[一把密钥覆盖多个账户](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys)且需要账户级权限时，给每个注册设置独立的 `AirwallexOptions.LoginAsAccountId`。单账户密钥通常留空。各注册独立缓存令牌。分开保存支付登录账户、代收账户 `OnBehalfOfAccountId`、事件账户 `WebhookAccountId` 和订阅管理凭据。切换登录账户要新建注册。支付和订阅管理默认使用同一沙箱地址 `https://api.sandbox.airwallex.com`。
 
 ## 数据库商户和混合部署
 
@@ -169,7 +171,7 @@ public static partial class Examples
     public static IPaymentGateway Mixed(IPaymentConfigurationStore store, AirwallexOptions hk)
     {
         var binding = new PaymentBinding(new PaymentAddress("tenant-a", hk.UseSandbox, hk.ProviderKey),
-            "reg-hk-001", PaymentProviders.Airwallex, hk.ClientId, hk.OnBehalfOfAccountId);
+            "reg-hk-001", PaymentProviders.Airwallex, hk.ClientId, hk.OnBehalfOfAccountId, hk.LoginAsAccountId);
         return new PaymentGatewayBuilder()
             .AddAirwallex(binding, hk)
             .AddAirwallex()
@@ -205,7 +207,7 @@ public static partial class Examples
 
 `MaxConcurrentMetadataReads` 限制点查和目录分页，`MaxConcurrentLoads` 单独限制完整读取，每个网关默认各 16。`LoadTimeout` 默认 10 秒，包含排队时间。调用方超时后，忽略取消的底层读取会继续占用名额直到结束。用 `OnStoreReadCompleted` 统计读取类型、是否开始、等待时间、总耗时和错误码。
 
-数据库商户也用 `RecoverAsync` 恢复原绑定，避免按当前配置重新路由。立即撤销需同时满足逐次校验和权威读取。显式失效通知会单独保留至多 `MaxEntries` 个地址的版本下限。淘汰商户实例不会清除此记录，历史容量用尽或进程重启后仍须从权威库校验。使用 SQLite 示例的节点用独立稳定的标识调用 `ApplyPendingChanges` 并持续消费到游标不再变化。限时缓存的每个节点都应在配置事务提交后消费失效事件，漏收时可能用旧值直至到期。参见[部署验收](docs/dynamic-multi-merchant.md#部署与失效验收)。
+数据库商户也从原单恢复绑定，避免按当前配置重新路由。立即撤销需同时满足逐次校验和权威读取。显式失效通知会单独保留至多 `MaxEntries` 个地址的版本下限。淘汰商户实例不会清除此记录，历史容量用尽或进程重启后仍须从权威库校验。使用 SQLite 示例的节点用独立稳定的标识调用 `ApplyPendingChanges` 并持续消费到游标不再变化。限时缓存的每个节点都应在配置事务提交后消费失效事件，漏收时可能用旧值直至到期。参见[部署验收](docs/dynamic-multi-merchant.md#部署与失效验收)。
 
 ### 缓存与聚合诊断
 
@@ -244,6 +246,18 @@ public static partial class Examples
         return await gateway.CreatePaymentAsync(choice, ct);
     }
 
+    public static async Task<PaymentResult?> ReconcileAirwallexAsync(
+        IPaymentGateway gateway, SavedPayment saved, CancellationToken ct)
+    {
+        var query = saved.Restore();
+        var binding = query.Payment!.Binding!;
+        if (binding.ChannelKey != PaymentProviders.Airwallex)
+            throw new ArgumentException("Expected an Airwallex payment.", nameof(saved));
+        if (query.Payment.ProviderOrderId != null)
+            return await gateway.QueryPaymentAsync(binding, query, ct);
+        return await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(binding, query, ct);
+    }
+
     public static Task<PaymentResult> QueryAsync(IPaymentGateway gateway, PaymentBinding saved,
         string order, PaymentIdentifiers ids, Money expected, CancellationToken ct) =>
         gateway.QueryPaymentAsync(saved, new QueryPaymentRequest
@@ -267,28 +281,29 @@ public static partial class Examples
 | --- | --- |
 | MoMo | `((MomoPaymentOptions)r.ProviderOptions!).AutoCapture`。手动扣款保留 `false`，另存原 `ExtraData` |
 | ZaloPay | `r.ReturnUrl` 已包含嵌入的有效回跳地址。另存 `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`、所需扩展字段、实际 `app_user` 和 `app_trans_id` |
-| Airwallex | 原代收账户、稳定请求号、`CustomerId` 和产品，成功建单后补存 PaymentIntent ID |
+| Airwallex | 原登录账户、代收账户、稳定请求号、`CustomerId` 和产品，成功建单后补存 PaymentIntent ID |
 
-表中 `r` 指准备后的请求。恢复前确认是否已经出站。提交未发送的预留时，保留完整 `PaymentSelection`。Airwallex 非 `null` 的 `CustomerId`、MoMo 非空 `ExtraData` 和 ZaloPay 的实际用户需要新版指纹。旧记录无法证明这些内容时，暂停提交，按[迁移指南](MIGRATION.md)核对。切勿删指纹重发。非空白 `Description`、非空 `Metadata`、Airwallex 的 `StatementDescriptor` 和 ZaloPay 自定义订单明细会启用 v4 指纹。原样保存这些值，元数据键的插入顺序可以变化。日志只记录允许的字段，切勿展开请求对象。
+表中 `r` 指准备后的请求。恢复前确认是否已经出站。提交未发送的预留时，保留完整 `PaymentSelection`。Airwallex 非 `null` 的 `CustomerId`、MoMo 非空 `ExtraData` 和 ZaloPay 的实际用户需要新版指纹。旧记录无法证明这些内容时，暂停提交，按[迁移指南](MIGRATION.md)核对。切勿删指纹重发。非空白 `Description`、非空 `Metadata`、Airwallex 的 `StatementDescriptor` 和 ZaloPay 自定义订单明细会启用 v4 指纹。指定支付登录账户时使用 v5，仍覆盖这些字段。原样保存这些值，元数据键的插入顺序可以变化。日志只记录允许的字段，切勿展开请求对象。
 
 **原单查询。** MoMo、ZaloPay 的 `Payment.PaymentAttemptId` 一旦提供，须在 `Payment.ProviderOrderId` 或顶层 `ProviderOrderId` 提供原渠道订单号，同时提供时必须一致。缺号会在 HTTP 前抛出 `ArgumentException`。旧标量入口保留业务号回退。
 
 **渠道恢复。**
 
 - Airwallex 返回成功、取消或失败时不再提供支付动作。收到 401 只失效本次使用的令牌，后续调用重新登录，原请求不会自动重发。[认证错误说明](https://www.airwallex.com/docs/api/errors)
-- 如果创建 Airwallex 意图时断连，已拿到意图 ID 就按原绑定查单。仅有请求号时，先核实同一账户、完整原始请求、唯一执行权及[渠道幂等条件](https://www.airwallex.com/docs/payments/get-started/using-payments-intent-api)。条件均满足后，宿主可显式用原 UUID 和原参数恢复创建结果。无法确认时保持待核对。
+- Airwallex 建单响应丢失时，有意图 ID 就用 `QueryPaymentAsync`。缺少 ID 时，按原绑定、商户单号、原请求号和预留金额调用 [FindAirwallexPaymentByMerchantOrderIdAsync](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs)。仅完整空页返回 `null`，保留预留，禁止自动重建。多条或有下一页报 `AIRWALLEX_PAYMENT_AMBIGUOUS`。标识冲突、原请求号缺少渠道佐证或分页异常报 `INVALID_RESPONSE`。两种情况均暂停自动确认。超时和 HTTP 错误单独处理。
 - MoMo 快速示例开启 `RequireCheckoutUrls`，检查订单和配置合并后的通知与跳转地址是否齐全。默认关闭以兼容旧接入，外部注册的受信任通知地址要求始终有效。`Authorized` 不触发履约。手动扣款由宿主按签约产品完成确认或取消。
 - ZaloPay 按[越南当日](https://docs.zalopay.vn/docs/specs/order-create/)校验新单。测试可注入 `UtcNow`。`ExplicitAppTimeMs` 不能把昨日订单当成今日新单。
 
 ### 按字段恢复原单
 
-以下示例将已关联业务订单的 `PaymentIdentifiers` 和原单金额保存为标量。重启后用 `var query = row.Restore();` 恢复，再调用 `gateway.QueryPaymentAsync(query.Payment!.Binding!, query, ct)`。保留原预留，后续查单或回调缺少某个编号时不要用空值覆盖它。退款同样保存 `RefundIdentifiers`。避免整体序列化 SDK 对象，日志只记录允许的字段。
+以下示例将已关联业务订单的 `PaymentIdentifiers` 和原单金额保存为标量。重启后，Airwallex 使用 `ReconcileAirwallexAsync`，其他渠道已有订单号时使用 `RecoverAsync`。保留原预留，后续查单或回调缺少某个编号时不要用空值覆盖它。退款同样保存 `RefundIdentifiers`。避免整体序列化 SDK 对象，日志只记录允许的字段。
 
 ```csharp
 public sealed record SavedPayment(
     string Tenant, bool Sandbox, string Key, string Registration, string Channel,
     string Merchant, string? Account, string Order, string? Attempt, string? Product,
-    string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits)
+    string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits,
+    string? LoginAsAccountId = null)
 {
     public static SavedPayment BeforeDispatch(PaymentSelection choice)
     {
@@ -310,13 +325,14 @@ public sealed record SavedPayment(
             b.RegistrationId, b.ChannelKey.Value, b.MerchantId, b.AccountId,
             ids.MerchantOrderId ?? throw new InvalidOperationException("Missing order."),
             ids.PaymentAttemptId, ids.PaymentMethodCode, ids.ProviderOrderId, ids.ProviderRequestId,
-            ids.ProviderTransactionId, expected.Amount, expected.Currency.Code, expected.Currency.DecimalDigits);
+            ids.ProviderTransactionId, expected.Amount, expected.Currency.Code, expected.Currency.DecimalDigits,
+            b.LoginAsAccountId);
     }
 
     public QueryPaymentRequest Restore()
     {
         var address = new PaymentAddress(Tenant, Sandbox, new PaymentProviderKey(Key));
-        var b = new PaymentBinding(address, Registration, new PaymentProviderKey(Channel), Merchant, Account);
+        var b = new PaymentBinding(address, Registration, new PaymentProviderKey(Channel), Merchant, Account, LoginAsAccountId);
         return new QueryPaymentRequest
         {
             MerchantOrderId = Order, ExpectedAmount = Money.FromMajorExact(Amount, new Currency(CurrencyCode, Digits)),
@@ -334,6 +350,8 @@ public sealed record SavedPayment(
 ## 实扣金额与授权确认
 
 Airwallex 建单、查单和验签后的支付通知用 `Amount` 表示订单金额，用 `CapturedAmount` 表示实扣金额。例如订单 100 欧元、实扣 80 欧元时，`RawStatusCode` 保留 `SUCCEEDED`，统一状态为 `Pending`。只有成功且足额扣款才返回 `Succeeded`。实扣为零、缺失或与订单金额不符时，保留预留并沿原绑定核对，暂停履约。不能仅因状态待核对而再次扣款。
+
+建单、两种查单和已验签支付通知分别读取 `PaymentResult.Metadata` 或 `PaymentNotification.Payment.Metadata`。只读快照仅含渠道实际返回的内容，缺失为 `null`，空对象保留为空，默认 System.Text.Json 输出会忽略这些字段。入账前核对业务类型、单号和原归属，查单与通知共用事务去重。[列表接口](https://www.airwallex.com/docs/api/payments/payment_intents/list)的请求号对应最近一次操作，无法证明是原支付尝试时暂停自动确认。详见[补查和重启恢复](docs/airwallex-recovery.md)。
 
 MoMo 的 `captureWallet` 和 `payWithCC` 支持 `AutoCapture = false`。查单时传入保存的 `PaymentIdentifiers`（含 `Binding` 和原渠道订单号）及 `ExpectedAmount`。确认要求查单结果为 `Authorized`（`9000`）且带有渠道生成的 `PaymentResult.Authorization`。即使建单请求号是纯数字，也不能用它扣款或取消。
 

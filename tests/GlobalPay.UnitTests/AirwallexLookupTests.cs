@@ -40,6 +40,26 @@ public sealed class AirwallexLookupTests
             .AddAirwallex(Shop, Options(), state).Build();
 
     [Fact]
+    public async Task ReadmeFieldsKeepTheOriginalLoginAccountAcrossLostResponseAndLaterIdQuery()
+    {
+        var handler = Respond(Page(Item));
+        using var http = new HttpClient(handler);
+        var gateway = Start(http);
+        var selection = await gateway.ResolveBindingAsync(new PaymentScope(Shop.Address.TenantId, true), Shop.ProviderKey,
+            new CreatePaymentRequest
+            {
+                MerchantOrderId = Query.MerchantOrderId, PaymentAttemptId = "local", ProviderRequestId = "stable",
+                Amount = Money.Hkd(100), PaymentMethodCode = "card"
+            });
+        var before = SavedPayment.BeforeDispatch(selection);
+        Assert.Equal(Query, before.Restore());
+        var found = await Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop, before.Restore());
+        var after = SavedPayment.Save(found!.Identifiers!, Money.Hkd(100));
+        Assert.Equal(before with { OrderId = "int_a" }, after);
+        Assert.Equal(found.Identifiers, after.Restore().Payment);
+    }
+
+    [Fact]
     public async Task EncodesOneFilterPreservesBindingAndAllowsIdQueryOnDrainingMerchant()
     {
         const string order = "x &page_size=9+?/#香%";

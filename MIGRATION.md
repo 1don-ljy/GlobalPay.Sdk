@@ -68,6 +68,14 @@ HAVING COUNT(*) > 1;
 
 测试工程使用 `Microsoft.Data.Sqlite` 10.0.16 和 `SQLitePCLRaw.bundle_e_sqlite3` 3.0.5，并直接检查运行中的 SQLite 版本。复制宿主示例时请独立检查自己的依赖和实际加载版本，参考 [GHSA-2m69-gcr7-jv3q](https://github.com/advisories/GHSA-2m69-gcr7-jv3q)。五个 SDK 包均不引入 SQLite。
 
+### 升级 Airwallex 登录与补查
+
+1. **先升级存储。** 商户注册、订单、尝试、端点及其他保存原绑定的记录都要能读写可空的 `LoginAsAccountId`。保留 `AccountId` 作为代收账户。原构造函数仍可用，新重载最后两个参数为 `accountId`、`loginAsAccountId`。旧绑定默认登录账户为空。不要从当前默认账户推断旧单身份。
+2. **再升级进程。** [SQLite 示例](samples/Host/SqliteAirwallexStore.cs)的 `Initialize()` 在事务中增补 `login_account`，旧记录保留 NULL。上线前升级主库和配置副本，更新支付、对账、回调、管理和任务节点。旧节点无法表达新身份，启用前先排空。回退时保留能识别完整绑定的服务处理已发生交易。
+3. **按密钥授权启用。** 需要支付登录账户时设置 `AirwallexOptions.LoginAsAccountId`。同一 Client ID 下改登录账户也要新建注册。旧单留在原绑定。支付登录、订阅管理登录、代收和验签分别配置。支付与订阅管理默认沙箱均为 `https://api.sandbox.airwallex.com`，核对代理与出站白名单。直接引用 `SandboxBaseUrl` 常量的调用方须重新编译。生产地址不变，外部注册和订阅管理仍拒绝自定义地址。
+4. **接入补查。** 引用 Airwallex 包并导入 `GlobalPay.Providers.Airwallex`。缺少意图 ID 时传原绑定、商户单号、预留金额和原请求号给 `FindAirwallexPaymentByMerchantOrderIdAsync`，已有意图 ID 时仍用 `QueryPaymentAsync`。旧单缺少尝试证据、存在多条结果或回传请求号冲突时先核实归属。查不到时保留原预留，禁止自动重新建单。
+5. **核对业务字段。** `PaymentResult.Metadata` 和 `WebhookEvent.Metadata` 保留渠道实际返回的支付信息，默认 System.Text.Json 序列化忽略这两个属性。如果回调消费依赖这些字段，显式保存必要值并同步更新消费者。详见[补查与重启恢复](docs/airwallex-recovery.md)。
+
 ### 复核中断的退款查询
 
 示例初始化时自动新增 `refund_checks` 表。请同步升级访问同一数据库的所有退款进程，旧代码不会检查这张表。旧版本若曾在退款失败后收到协议异常，请先按原 `m_refund_id` 核对渠道记录，升级无法还原过去未保存的冲突。
@@ -89,18 +97,20 @@ HAVING COUNT(*) > 1;
 
 ### 从旧的 2.1 预览版迁移预留
 
-[指纹实现](src/GlobalPay.Core/Merchants/PaymentPreparation.cs)按交易实际包含的字段选用格式，优先级为 v4、v3、v2、v1。只有不涉及高版本条件时才使用下一种格式。没有订单明细和关联字段时，存在渠道条件用 v2，否则用 v1。各版本均为 44 个 Base64 字符。应用应原样保存，不按长度判断版本，不根据今天的默认值补算。
+[指纹实现](src/GlobalPay.Core/Merchants/PaymentPreparation.cs)按交易实际包含的字段选用格式，优先级为 v5、v4、v3、v2、v1。只有不涉及高版本条件时才使用下一种格式。没有订单明细和关联字段时，存在渠道条件用 v2，否则用 v1。各版本均为 44 个 Base64 字符。应用应原样保存，不按长度判断版本，不根据今天的默认值补算。
 
-**v4 适用范围**　三个渠道有非空白 `Description` 或非空 `Metadata` 时都使用 v4。按原值保存，元数据键按序号排序后逐项编码，空字典和未提供相同。Airwallex 显式提供 `StatementDescriptor`（包括空字符串）、ZaloPay 提供非默认 `ItemsJson`、自定义 `EmbedDataJson` 字段或 `ExplicitAppTimeMs` 时也使用 v4。含自定义字段的 JSON 要保存完整原文。只含回跳或支付偏好的嵌入数据仍可用已固定的路由和地址恢复。无上述新增字段时遵循下表。
+**v5 适用范围**　仅当绑定中有支付登录账户时使用，包含该账户和 v4 的全部约束。登录账户为空的历史预留仍按 v1 至 v4 计算。核对身份时不可移除该字段来通过旧指纹校验。
 
-| 未触发 v4 时的原预留 | 恢复与提交规则 |
+**v4 适用范围**　未启用 v5 时，三个渠道有非空白 `Description` 或非空 `Metadata` 时都使用 v4。按原值保存，元数据键按序号排序后逐项编码，空字典和未提供相同。Airwallex 显式提供 `StatementDescriptor`（包括空字符串）、ZaloPay 提供非默认 `ItemsJson`、自定义 `EmbedDataJson` 字段或 `ExplicitAppTimeMs` 时也使用 v4。含自定义字段的 JSON 要保存完整原文。只含回跳或支付偏好的嵌入数据仍可用已固定的路由和地址恢复。无上述新增字段时遵循下表。
+
+| 未触发 v5 或 v4 时的原预留 | 恢复与提交规则 |
 | --- | --- |
 | Airwallex | 原 `CustomerId` 为 `null` 时保留原格式。提供了客户字段时使用 v3。必须从原记录核对客户信息，不能用字段缺失推断原值为空。旧预留未固定产品且当前商户有白名单时返回 `PAYMENT_ROUTE_CHANGED`，确认从未发送后再按下文重新准备 |
 | 没有额外条件的旧渠道 | 仅轮换凭据且有效条件不变时仍可提交 |
 | MoMo | 保存生效的 `AutoCapture` 布尔值和原 `ExtraData`。非空 `ExtraData` 使用 v3，否则沿用 v2。未传入时新预留默认自动扣款。手动授权后用 `ConfirmMomoPaymentAsync` 确认或取消。`Authorized` 不能直接按已结算履约 |
 | ZaloPay | 使用 v3 绑定实际 `app_user`。保存准备后的 `ReturnUrl`、原始 `app_trans_id`、生效的 `BankCode` 和业务扩展字段。显式 ATM、CC 与空银行码加支付偏好属于不同条件 |
 
-v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧版本无法证明后来新增的条件。先冻结和核对旧预留，即使长度一致或恢复时可选字段为空也需要核对。提交时发现摘要不同或仅丢失路由、指纹其中之一，会返回 `PAYMENT_ROUTE_CHANGED`。旧目录无准备规则且仍按绑定提交时，允许保留原先无指纹的路由。两者都丢失的输入与历史直接提交无法区分，宿主须先验证记录完整性。已确认成交的查单、验签和退款走原绑定，不需要重建下单指纹。
+v1 是 32 字节摘要。v2 至 v5 是版本字节加完整 SHA-256 摘要。旧版本无法证明后来新增的条件。先冻结和核对旧预留，即使长度一致或恢复时可选字段为空也需要核对。提交时发现摘要不同或仅丢失路由、指纹其中之一，会返回 `PAYMENT_ROUTE_CHANGED`。旧目录无准备规则且仍按绑定提交时，允许保留原先无指纹的路由。两者都丢失的输入与历史直接提交无法区分，宿主须先验证记录完整性。已确认成交的查单、验签和退款走原绑定，不需要重建下单指纹。
 
 1. 先按租户、环境和原绑定盘点历史尝试，冻结旧预留的自动提交。原始值齐全且能证明请求从未出站时，按原主体、编号和实际条件重新准备，逐项核对后通过事务更新未发送记录。保留原值以供追溯。
 2. 原值不明、超时或可能已经发出时，禁止删指纹改走直接提交。按原订单和请求号核对，待结果明确后再决定下一步。遇到跨日 ZaloPay 编号不可复用来建单时，仍用原号查单。
@@ -126,7 +136,7 @@ v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧
 
 | 渠道 | 操作 | 验收条件 |
 | --- | --- | --- |
-| Airwallex | 原代收账户建单，测试全额和部分扣款、查单与通知乱序、退款查询、凭据轮换 | 只对足额扣款履约一次，缺少实扣转复核，退款金额与原预留一致 |
+| Airwallex | 按原登录和代收账户建单，模拟响应丢失与补查、全额和部分扣款、查单与通知乱序、退款查询、凭据轮换 | 只对足额扣款履约一次，缺少实扣转复核，退款金额与原预留一致 |
 | MoMo | 分别预留自动扣款与手动扣款，重启后还原，验证授权、确认或取消、延迟 IPN 和同单多笔退款 | 授权不履约，确认流水可追溯，每次退款仅按匹配明细核对 |
 | ZaloPay | 核对回跳和银行模式，模拟建单超时、跨越越南零点、延迟通知、退款受理及查询 | 按原编号核对，未知结果保留额度，重复事件只履约一次 |
 | 动态商户 | 多节点轮换和停用、漏收失效、读源落后、缓存淘汰和重启 | 各节点在承诺时限内停用。无法取得可信新版本时拒绝调用 |
@@ -147,7 +157,7 @@ v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧
 
 ### 先确定历史归属
 
-1. **建立映射。** 以租户、环境和规范化注册键唯一确定地址。在租户和环境内分配不可复用的注册 ID，记录渠道、收款主体和代收账户。Airwallex 使用 `ClientId` 和 `OnBehalfOfAccountId`，MoMo 使用 `PartnerCode`，ZaloPay 使用 `AppId` 的十进制字符串。
+1. **建立映射。** 以租户、环境和规范化注册键唯一确定地址。在租户和环境内分配不可复用的注册 ID，记录渠道、收款主体和代收账户。Airwallex 使用 `ClientId`、`OnBehalfOfAccountId` 和可选的 `LoginAsAccountId`，MoMo 使用 `PartnerCode`，ZaloPay 使用 `AppId` 的十进制字符串。
 2. **扩展存储。** 在支付尝试、退款、事件去重和履约记录中保存原绑定或关联到不可变的绑定表。保留尝试号、业务订单号、金额币种与精度、有效产品、渠道编号和预留状态。配置版本用于审计，后续操作根据原绑定核验当前有效版本。
 3. **逐笔回填。** 按旧环境、键、收款主体和生效时间核实归属。不唯一的记录继续交由旧处理方或人工核对。不要直接用今天的配置补齐历史记录。[ZaloPay 示例](samples/Host/ZaloPayHost.cs)仅在宿主明确传入 `importVerifiedLegacyScope: true` 时，才在同一事务迁移已核实的旧分区、退款、回调和履约记录。
 4. **迁移写入。** 新支付在出站前唯一预留，退款同时预留额度。Airwallex 必须提供稳定请求号，可通过 `ProviderRequestId`、`IdempotencyKey` 或 `PaymentAttemptId` 传入。ZaloPay 要先生成并保留 `ProviderOrderId`、`ProviderRefundRequestId`。如果预留已存在，按原编号对账。禁止为未知结果重新生成编号或更换收款主体。
@@ -174,7 +184,7 @@ v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧
 | --- | --- | --- |
 | MoMo | 建单的旧 `ProviderTransactionId` 是请求号，可能是纯数字 | 以 `Identifiers.ProviderOrderId` 查单。创建时可以用单次尝试号作为渠道订单号。仅从确认成功的查询或可信通知提取 `Identifiers.ProviderTransactionId` 用于退款。只有请求号的历史记录需先找回订单号并查单 |
 | ZaloPay | 旧 `MerchantOrderId` 表示 `app_trans_id`，建单的旧流水字段可能是令牌。旧退款结果的 `MerchantRefundId` 表示 `m_refund_id` | 新链路保存 `Identifiers.MerchantOrderId` 和 `Identifiers.ProviderOrderId`。查单传入 `Payment` 或 `ProviderOrderId`。支付令牌留在 `NextAction.ClientSecret`，`zp_trans_id` 从成功查单或可信回调取得。旧退款号可直接用于退款查询 |
-| Airwallex | 旧流水字段是 PaymentIntent ID | 保存为 `ProviderOrderId`。首次建单前生成并持久化 UUID 作为 `ProviderRequestId`。超时后用原请求号及相同参数重试，拿到意图编号后按该编号查询。平台账户使用注册配置或宿主授权的强类型选项，后续请求传回原 `Payment` |
+| Airwallex | 旧流水字段是 PaymentIntent ID | 保存为 `ProviderOrderId`。首次建单前生成并持久化 UUID 作为 `ProviderRequestId`。当前预览版遇到超时先按原绑定和商户订单号补查，拿到意图编号后按该编号查询。平台账户使用注册配置或宿主授权的强类型选项，后续请求传回原 `Payment` |
 
 旧入口继续接受历史字段。只有旧字段时，SDK 无法分辨纯数字请求号和真实流水。传入新的 `Payment` 对象后，越南渠道退款要求其中已有真实成交流水。收到只有渠道订单号的通知时，宿主必须按保存的映射查找业务订单。不要从令牌、日期前缀或请求号猜测业务归属。
 
@@ -200,6 +210,8 @@ v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧
 放量前在各商户沙箱跑通支付、部分及全额退款、延迟回调、跨日追查及账户隔离。跟踪关联失败率、回调拒绝率、待确认时长及去重冲突。回退时先停新建单，继续用原注册键处理旧交易，保留新增标识、退款占用和去重记录。确认旧程序能处理灰度期间的退款状态再切换。
 
 ## 协议与测试依据
+
+- [Airwallex 意图列表](https://www.airwallex.com/docs/api/payments/payment_intents/list)、[账户登录](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys)和[沙箱地址](https://www.airwallex.com/docs/developer-tools/sandbox-environment)对应 [AirwallexLookupTests](tests/GlobalPay.UnitTests/AirwallexLookupTests.cs) 与 [AirwallexLoginAccountTests](tests/GlobalPay.UnitTests/AirwallexLoginAccountTests.cs)。
 
 - [Airwallex 部分扣款](https://www.airwallex.com/docs/payments/payment-methods/global/klarna/desktopmobile-website-browser-klarna)和[退款读取](https://www.airwallex.com/docs/api/payments/refunds/create)对应 `AirwallexAmountTests` 和 `AirwallexRefundQueryTests`。
 - [MoMo 确认与取消](https://developers.momo.vn/v3/docs/payment/api/payment-api/confirm/)和[退款查询](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)对应 `MomoConfirmationTests` 和 `MomoRefundQueryTests`。

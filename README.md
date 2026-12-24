@@ -14,7 +14,7 @@ Inject **`IPaymentGateway`** to use Airwallex, MoMo and ZaloPay. Register mercha
 | --- | --- |
 | GlobalPay.Core | Money, merchant bindings, routing, versioned cache, HTTP transport and signature helpers |
 | GlobalPay.Extensions.DependencyInjection | Optional DI integration, named HTTP clients and isolated scopes for store reads |
-| GlobalPay.Providers.Airwallex | PaymentIntents, connected accounts, refunds, webhook subscriptions, payment methods and banks |
+| GlobalPay.Providers.Airwallex | PaymentIntents, merchant order lookup, scoped logins, refunds, webhook subscriptions, payment methods and banks |
 | GlobalPay.Providers.Momo | MoMo v2 payments, refunds and IPN verification |
 | GlobalPay.Providers.ZaloPay | Orders, callbacks, refund validation and reconciliation |
 
@@ -138,7 +138,9 @@ public static partial class Examples
 
 Keys are trimmed and case-insensitive within a tenant and environment. The short form uses the normalized key as the stable registration ID. Use the explicit binding overload below for your own tenant, ID or state. Fixed registrations copy options at startup. Rebuild the gateway to rotate their credentials.
 
-Authorize the registration key on the server. After a timeout, restore the original `SavedPayment`. For Airwallex, use `RecoverAsync` once you have the PaymentIntent ID. Otherwise reconcile under the original account and request ID, then save the intent ID as `ProviderOrderId`.
+Authorize the registration key on the server. After a timeout, use `ReconcileAirwallexAsync` below to restore the original `SavedPayment`. Save a recovered PaymentIntent ID as `ProviderOrderId` after verifying the attempt.
+
+For an [API key covering multiple accounts](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys), set `AirwallexOptions.LoginAsAccountId` to the payment login account when required. Single-account keys normally omit it. Each registration owns its bearer cache. Save the login identity separately from the delegated `OnBehalfOfAccountId`, event owner `WebhookAccountId` and webhook management credentials. Change registration when switching login accounts. Both APIs default to `https://api.sandbox.airwallex.com` in the sandbox.
 
 ## Database and mixed registrations
 
@@ -169,7 +171,7 @@ public static partial class Examples
     public static IPaymentGateway Mixed(IPaymentConfigurationStore store, AirwallexOptions hk)
     {
         var binding = new PaymentBinding(new PaymentAddress("tenant-a", hk.UseSandbox, hk.ProviderKey),
-            "reg-hk-001", PaymentProviders.Airwallex, hk.ClientId, hk.OnBehalfOfAccountId);
+            "reg-hk-001", PaymentProviders.Airwallex, hk.ClientId, hk.OnBehalfOfAccountId, hk.LoginAsAccountId);
         return new PaymentGatewayBuilder()
             .AddAirwallex(binding, hk)
             .AddAirwallex()
@@ -205,7 +207,7 @@ With the default `MetadataLifetime = 0`, an explicit key and no retries or concu
 
 `MaxConcurrentMetadataReads` covers point reads and directory pages. `MaxConcurrentLoads` independently limits full reads. Each defaults to 16 per gateway. `LoadTimeout` defaults to 10 seconds including queue time. A store that ignores cancellation holds its permit until the underlying read finishes. Use `OnStoreReadCompleted` to track the read kind, whether it started, queue time, total elapsed time and error code.
 
-Use `RecoverAsync` with the original binding even if the active route changed. Immediate revocation requires both per-operation checks and authoritative reads. A cold or evicted entry cannot rely on a lagging replica. With a positive lifetime, deliver committed changes to every node. A missed event can leave the previous revision usable until expiry. See the [deployment checks](docs/dynamic-multi-merchant.md#部署与失效验收) in Chinese.
+Restore the original binding even if the active route changed. Immediate revocation requires both per-operation checks and authoritative reads. A cold or evicted entry cannot rely on a lagging replica. With a positive lifetime, deliver committed changes to every node. A missed event can leave the previous revision usable until expiry. See the [deployment checks](docs/dynamic-multi-merchant.md#部署与失效验收) in Chinese.
 
 ### Cache and checkout diagnostics
 
@@ -246,6 +248,18 @@ public static partial class Examples
         return await gateway.CreatePaymentAsync(choice, ct);
     }
 
+    public static async Task<PaymentResult?> ReconcileAirwallexAsync(
+        IPaymentGateway gateway, SavedPayment saved, CancellationToken ct)
+    {
+        var query = saved.Restore();
+        var binding = query.Payment!.Binding!;
+        if (binding.ChannelKey != PaymentProviders.Airwallex)
+            throw new ArgumentException("Expected an Airwallex payment.", nameof(saved));
+        if (query.Payment.ProviderOrderId != null)
+            return await gateway.QueryPaymentAsync(binding, query, ct);
+        return await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(binding, query, ct);
+    }
+
     public static Task<PaymentResult> QueryAsync(IPaymentGateway gateway, PaymentBinding saved,
         string order, PaymentIdentifiers ids, Money expected, CancellationToken ct) =>
         gateway.QueryPaymentAsync(saved, new QueryPaymentRequest
@@ -269,28 +283,29 @@ The default transport applies `PaymentHttpOptions.Timeout` (30 seconds) through 
 | --- | --- |
 | MoMo | `((MomoPaymentOptions)r.ProviderOptions!).AutoCapture`. Preserve `false` for manual capture and keep the original `ExtraData` |
 | ZaloPay | `r.ReturnUrl` includes the effective embedded redirect. Keep `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`, required extension fields, effective `app_user` and `app_trans_id` |
-| Airwallex | Original connected account, stable request ID, `CustomerId`, product and, after creation, PaymentIntent ID |
+| Airwallex | Original login and connected accounts, stable request ID, `CustomerId`, product and, after creation, PaymentIntent ID |
 
-Here `r` is the prepared request. Establish whether the attempt was sent. Keep the complete `PaymentSelection` for any unsent attempt. Airwallex with a supplied customer, MoMo with nonempty `ExtraData` and ZaloPay with its effective user require newer fingerprints. Pause submission if an old reservation cannot establish these values. Follow the [migration guide](MIGRATION.md). Never strip the fingerprint to resubmit. A nonblank `Description`, nonempty `Metadata`, Airwallex `StatementDescriptor` or custom ZaloPay order details trigger a v4 fingerprint. Preserve these fields. Metadata key insertion order may change. Log only approved fields and avoid expanding request objects.
+Here `r` is the prepared request. Establish whether the attempt was sent. Keep the complete `PaymentSelection` for any unsent attempt. Airwallex with a supplied customer, MoMo with nonempty `ExtraData` and ZaloPay with its effective user require newer fingerprints. Pause submission if an old reservation cannot establish these values. Follow the [migration guide](MIGRATION.md). Never strip the fingerprint to resubmit. A nonblank `Description`, nonempty `Metadata`, Airwallex `StatementDescriptor` or custom ZaloPay order details trigger a v4 fingerprint. A non-null payment login uses v5, which also covers those fields. Preserve these fields. Metadata key insertion order may change. Log only approved fields and avoid expanding request objects.
 
 **Original payments.** MoMo and ZaloPay queries with `Payment.PaymentAttemptId` require the original channel order ID in `Payment.ProviderOrderId` or top-level `ProviderOrderId`. They must agree when both are present. Missing IDs raise `ArgumentException` before HTTP. The legacy scalar query retains its merchant order fallback.
 
 **Channel recovery.**
 
 - Airwallex success, cancellation and failure carry no payment action. A 401 invalidates only the rejected bearer. The next call logs in again. No request is automatically replayed. See [authentication errors](https://www.airwallex.com/docs/api/errors).
-- After an interrupted Airwallex creation, query by intent ID on the original binding when available. With only a request ID, verify the same account, original payload, exclusive execution and [channel idempotency conditions](https://www.airwallex.com/docs/payments/get-started/using-payments-intent-api). Only then may the host explicitly recover the create result using the original UUID and identical parameters. Otherwise leave it unresolved.
+- On an interrupted Airwallex create, use `QueryPaymentAsync` for a known intent ID. Otherwise call [FindAirwallexPaymentByMerchantOrderIdAsync](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs) on the original binding with the merchant order, saved request ID and expected amount. Only a complete empty page returns `null`. Keep the reservation. Never automatically create again. Multiple candidates or more pages raise `AIRWALLEX_PAYMENT_AMBIGUOUS`. A mismatch, missing evidence for the saved request or invalid page raises `INVALID_RESPONSE`. Review both outcomes before fulfillment. A timeout or HTTP error remains a separate failure.
 - The MoMo quickstart enables `RequireCheckoutUrls` to check that order overrides and defaults supply both URLs. The default is off for existing integrations. External merchants still need a trusted notification endpoint. Do not fulfill on `Authorized`. The host handles confirmation or cancellation for manual capture.
 - ZaloPay checks the [current date in Vietnam](https://docs.zalopay.vn/docs/specs/order-create/) for new orders. Inject `UtcNow` for tests. `ExplicitAppTimeMs` cannot backdate an order.
 
 ### Recover an order from stored fields
 
-This example saves `PaymentIdentifiers` linked to the business order and the expected amount as scalar fields. After restart, use `var query = row.Restore();` and `gateway.QueryPaymentAsync(query.Payment!.Binding!, query, ct)`. Retain the original reservation. Preserve known IDs when a query or notification omits one. Save `RefundIdentifiers` for refunds in the same way. Avoid serializing entire SDK objects and log only explicitly approved fields.
+This example saves `PaymentIdentifiers` linked to the business order and the expected amount as scalar fields. After restart, use `ReconcileAirwallexAsync` for Airwallex and `RecoverAsync` for a known provider order on other channels. Retain the original reservation. Preserve known IDs when a query or notification omits one. Save `RefundIdentifiers` for refunds in the same way. Avoid serializing entire SDK objects and log only explicitly approved fields.
 
 ```csharp
 public sealed record SavedPayment(
     string Tenant, bool Sandbox, string Key, string Registration, string Channel,
     string Merchant, string? Account, string Order, string? Attempt, string? Product,
-    string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits)
+    string? OrderId, string? RequestId, string? TransactionId, decimal Amount, string CurrencyCode, int Digits,
+    string? LoginAsAccountId = null)
 {
     public static SavedPayment BeforeDispatch(PaymentSelection choice)
     {
@@ -312,13 +327,14 @@ public sealed record SavedPayment(
             b.RegistrationId, b.ChannelKey.Value, b.MerchantId, b.AccountId,
             ids.MerchantOrderId ?? throw new InvalidOperationException("Missing order."),
             ids.PaymentAttemptId, ids.PaymentMethodCode, ids.ProviderOrderId, ids.ProviderRequestId,
-            ids.ProviderTransactionId, expected.Amount, expected.Currency.Code, expected.Currency.DecimalDigits);
+            ids.ProviderTransactionId, expected.Amount, expected.Currency.Code, expected.Currency.DecimalDigits,
+            b.LoginAsAccountId);
     }
 
     public QueryPaymentRequest Restore()
     {
         var address = new PaymentAddress(Tenant, Sandbox, new PaymentProviderKey(Key));
-        var b = new PaymentBinding(address, Registration, new PaymentProviderKey(Channel), Merchant, Account);
+        var b = new PaymentBinding(address, Registration, new PaymentProviderKey(Channel), Merchant, Account, LoginAsAccountId);
         return new QueryPaymentRequest
         {
             MerchantOrderId = Order, ExpectedAmount = Money.FromMajorExact(Amount, new Currency(CurrencyCode, Digits)),
@@ -336,6 +352,8 @@ public sealed record SavedPayment(
 ## Capture and authorization
 
 Airwallex keeps the order value in `Amount` and reports actual capture in `CapturedAmount` on creation, query and verified payment events. A `SUCCEEDED` intent for EUR 100 with EUR 80 captured returns `Pending`, with `RawStatusCode` preserved. Only a matching full capture maps to `Succeeded`. Zero, missing or different amounts require reconciliation under the original binding. Keep the reservation and hold fulfillment. Never submit another charge solely because the normalized result is pending.
+
+For creation, both query paths and verified payment notifications, read `PaymentResult.Metadata` or `PaymentNotification.Payment.Metadata`. These read-only snapshots contain only observed provider values. Missing metadata stays null. An empty object stays empty. Both properties are excluded from default System.Text.Json output. Check business type, order number and ownership before posting credit. Deduplicate fulfillment across polling and notifications in the host transaction. The [list API](https://www.airwallex.com/docs/api/payments/payment_intents/list) reports the latest operation's request ID. If the original attempt cannot be confirmed, retain it for review. See the [recovery walkthrough](docs/airwallex-recovery.md) in Chinese.
 
 MoMo accepts `AutoCapture = false` for `captureWallet` and `payWithCC`. Query with the saved `PaymentIdentifiers` (including `Binding` and the original provider order ID) and `ExpectedAmount`. Confirmation requires `Authorized` (code `9000`) and the provider-issued `PaymentResult.Authorization`. A creation request ID cannot authorize capture or cancellation, even when numeric.
 
