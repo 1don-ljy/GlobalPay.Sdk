@@ -72,6 +72,12 @@ public static partial class ZaloPayGatewayBuilderExtensions
             return Task.FromResult(request with { ProviderRefundRequestId = id });
         });
 
+    // Unified preparation needs no registered operation. The legacy alias still uses ExecuteAsync.
+    internal static PaymentProviderDescriptor DescribeOperations(PaymentProviderDescriptor descriptor) => descriptor
+        .WithOperation(PaymentCapability.GenerateOrderId, OrderId)
+        .WithOperation(PaymentCapability.GenerateRefundRequestId, RefundId)
+        .WithOperation(PaymentCapability.ValidateRefund, ValidateRefund);
+
     private static void RegisterOperations(IPaymentRegistrationBuilder builder)
     {
         builder.AddOperation(OrderId);

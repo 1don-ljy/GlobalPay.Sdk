@@ -33,8 +33,11 @@ public sealed partial class ZaloPayPaymentProvider : IPaymentLookupProvider, IRe
     public static PaymentProviderDescriptor Describe(ZaloPayOptions options)
     {
         if (options == null) throw new ArgumentNullException(nameof(options));
-        return new PaymentProviderDescriptor
+        var descriptor = new PaymentProviderDescriptor
         {
+            Capabilities = PaymentCapability.CreatePayment | PaymentCapability.QueryPayment | PaymentCapability.FindPayment |
+                PaymentCapability.PrepareRefund | PaymentCapability.Refund | PaymentCapability.QueryRefund |
+                PaymentCapability.QueryPaymentMethods | PaymentCapability.VerifyPaymentNotification,
             ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.ZaloPay,
             Preparation = new Checkout(options),
@@ -47,6 +50,7 @@ public sealed partial class ZaloPayPaymentProvider : IPaymentLookupProvider, IRe
             Methods = BuildMethods(options),
             SupportedWalletBrands = new[] { "zalopay" }
         };
+        return ZaloPayGatewayBuilderExtensions.DescribeOperations(descriptor);
     }
 
     public async Task<PaymentResult> CreatePaymentAsync(
