@@ -17,6 +17,32 @@ public sealed class AirwallexLoginAccountTests
     };
 
     [Theory]
+    [InlineData(true, "api.sandbox.airwallex.com")]
+    [InlineData(false, "api.airwallex.com")]
+    public async Task BothLoginsAndBothApisShareTheConfiguredEnvironment(bool sandbox, string host)
+    {
+        var handler = new RecordedHttpMessageHandler((request, _, _) => request.RequestUri!.AbsolutePath.EndsWith("/login")
+            ? JsonResponse("""{"token":"test"}""") : JsonResponse("""{"items":[],"has_more":false}"""));
+        using var http = new HttpClient(handler);
+        var options = Options("A");
+        options.UseSandbox = sandbox;
+        options.WebhookManagement = new AirwallexWebhookCredentials("admin", "admin-key", "admin-account");
+        var gateway = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(http))
+            .AddAirwallex(options).AddAirwallexWebhookManagement().Build();
+        var binding = (await gateway.GetRegistrationAsync(new PaymentScope(PaymentScope.DefaultTenant, sandbox), options.ProviderKey)).Binding;
+        Assert.Null(await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(binding, new QueryPaymentRequest { MerchantOrderId = "order" }));
+        await gateway.ListAirwallexWebhooksAsync(binding);
+        Assert.Equal(4, handler.Requests.Count);
+        Assert.All(handler.Requests, call => Assert.Equal("https://" + host, call.Uri.GetLeftPart(UriPartial.Authority)));
+
+        options.CustomBaseUrl = "https://private.example/";
+        Assert.Throws<ArgumentException>(options.Validate);
+        options.WebhookManagement = null;
+        options.Validate();
+        Assert.Equal("https://private.example", options.GetEffectiveBaseUrl());
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("a b")]
     [InlineData("a,b")]

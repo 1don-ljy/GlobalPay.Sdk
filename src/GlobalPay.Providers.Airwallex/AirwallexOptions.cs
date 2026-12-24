@@ -6,7 +6,7 @@ namespace GlobalPay.Providers.Airwallex;
 public sealed class AirwallexOptions
 {
     public const string ProductionBaseUrl = "https://api.airwallex.com";
-    public const string SandboxBaseUrl = "https://api-demo.airwallex.com";
+    public const string SandboxBaseUrl = "https://api.sandbox.airwallex.com";
 
     /// <summary>
     /// Optional custom provider key if multiple Airwallex merchant accounts are registered.
@@ -47,7 +47,7 @@ public sealed class AirwallexOptions
     internal bool WebhookOnly => string.IsNullOrWhiteSpace(ApiKey) && (CanVerify || WebhookManagement != null);
 
     /// <summary>
-    /// Whether to use the sandbox environment (api-demo.airwallex.com).
+    /// Whether to use the sandbox environment (api.sandbox.airwallex.com).
     /// </summary>
     public bool UseSandbox { get; set; } = true;
 

@@ -81,7 +81,7 @@ public sealed partial class AirwallexPaymentProvider
                 ProviderKey, "WEBHOOK_MANAGEMENT_DISABLED");
 
         // The management login and bearer are isolated from all checkout and refund requests.
-        string origin = _options.UseSandbox ? "https://api.sandbox.airwallex.com" : AirwallexOptions.ProductionBaseUrl;
+        string origin = _options.UseSandbox ? AirwallexOptions.SandboxBaseUrl : AirwallexOptions.ProductionBaseUrl;
         try
         {
             var token = await GetValidBearerTokenAsync(_managementTokens, origin, credentials.ClientId,

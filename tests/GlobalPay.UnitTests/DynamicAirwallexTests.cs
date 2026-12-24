@@ -138,7 +138,9 @@ public sealed class DynamicAirwallexTests
             first ??= receipt.Identifiers!;
             Assert.Equal(merchant, receipt.Identifiers!.Binding);
             var sent = handler.Requests[^1];
-            Assert.Equal(merchant.Address.UseSandbox ? "api-demo.airwallex.com" : "api.airwallex.com", sent.Uri.Host);
+            Assert.Equal(merchant.Address.UseSandbox ? "api.sandbox.airwallex.com" : "api.airwallex.com", sent.Uri.Host);
+            var login = Assert.Single(handler.Requests, r => r.Headers.GetValueOrDefault("x-client-id") == merchant.MerchantId);
+            Assert.Equal(sent.Uri.Host, login.Uri.Host);
             Assert.Equal("Bearer " + merchant.MerchantId + "1", sent.Headers["Authorization"]);
             Assert.Equal(merchant.AccountId, sent.Headers["x-on-behalf-of"]);
         }
