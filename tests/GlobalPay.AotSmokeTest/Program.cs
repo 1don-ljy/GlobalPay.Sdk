@@ -53,6 +53,8 @@ try
         .ConfigurePrimaryHttpMessageHandler(() => new RecordedChannel());
     using var dynamicRoot = dynamicServices.BuildServiceProvider(validateScopes: true);
     await ExerciseExternal(dynamicRoot.GetRequiredService<IPaymentGateway>(), store);
+    await AirwallexRecoverySmoke.Run();
+    Console.WriteLine("PASS Airwallex scoped login, lost response, restored binding, merchant lookup, signed metadata and capture checks");
     Console.WriteLine("PASS standalone + DI, cache diagnostics, prefilter, eviction, fixed + dynamic, three channels, rotation, capture and redirect recovery, payments, queries, refunds, signatures, configuration pages, subscriptions");
     return 0;
 }
