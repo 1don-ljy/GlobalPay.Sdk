@@ -1,0 +1,237 @@
+using System.Net;
+using GlobalPay.DependencyInjection;
+using GlobalPay.Http;
+using GlobalPay.Providers.Airwallex;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+using static GlobalPay.UnitTests.RecordedHttpMessageHandler;
+
+namespace GlobalPay.UnitTests;
+
+public sealed class AirwallexLookupTests
+{
+    private const string Login = """{"token":"scoped"}""";
+    private const string Item = """
+        {"id":"int_a","request_id":"stable","merchant_order_id":"LC_57001","connected_account_id":"connected",
+         "amount":100,"currency":"HKD","captured_amount":100,"status":"SUCCEEDED","metadata":{"order_type":"low_consume"}}
+        """;
+    private const string Empty = """{"items":[],"has_more":false}""";
+    private static string Page(string value) => $$"""{"items":[{{value}}],"has_more":false}""";
+    private static readonly PaymentBinding Shop = new(new PaymentAddress("tenant", true, new PaymentProviderKey("shop")),
+        "reg", PaymentProviders.Airwallex, "client", "connected", "A");
+    private static readonly QueryPaymentRequest Query = new()
+    {
+        MerchantOrderId = "LC_57001", ExpectedAmount = Money.Hkd(100),
+        Payment = new PaymentIdentifiers
+        {
+            Binding = Shop, ProviderKey = Shop.ProviderKey, AccountId = Shop.AccountId, MerchantOrderId = "LC_57001",
+            ProviderRequestId = "stable", PaymentAttemptId = "local", PaymentMethodCode = "card"
+        }
+    };
+    private static AirwallexOptions Options() => new()
+    {
+        ClientId = "client", ApiKey = "key", ProviderKey = Shop.ProviderKey,
+        OnBehalfOfAccountId = "connected", LoginAsAccountId = "A"
+    };
+    private static RecordedHttpMessageHandler Respond(string page) =>
+        new((r, _, _) => JsonResponse(r.RequestUri!.AbsolutePath.EndsWith("/login") ? Login : page));
+    private static IPaymentGateway Start(HttpClient http, MerchantState state = MerchantState.Active) =>
+        new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(http))
+            .AddAirwallex(Shop, Options(), state).Build();
+
+    [Fact]
+    public async Task EncodesOneFilterPreservesBindingAndAllowsIdQueryOnDrainingMerchant()
+    {
+        const string order = "x &page_size=9+?/#香%";
+        var item = Item.Replace(Query.MerchantOrderId, order);
+        var handler = new RecordedHttpMessageHandler((r, _, _) => JsonResponse(r.RequestUri!.AbsolutePath switch
+        {
+            "/api/v1/authentication/login" => Login,
+            "/api/v1/pa/payment_intents" => Page(item),
+            "/api/v1/pa/payment_intents/int_a" => item,
+            _ => throw new InvalidOperationException()
+        }));
+        using var http = new HttpClient(handler);
+        var gateway = Start(http, MerchantState.Draining);
+        var req = Query with { MerchantOrderId = order, Payment = Query.Payment! with { MerchantOrderId = order } };
+        var result = await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, req);
+        Assert.NotNull(result);
+        Assert.Equal(Shop.ProviderKey, result.ProviderKey);
+        Assert.Equal(PaymentStatus.Succeeded, result.Status);
+        Assert.Equal(req.Payment! with { ProviderOrderId = "int_a" }, result.Identifiers);
+        Assert.Equal("low_consume", result.Metadata!["order_type"]);
+        var confirmed = await gateway.QueryPaymentAsync(Shop, req with { Payment = result.Identifiers });
+        Assert.Equal(result.Identifiers, confirmed.Identifiers);
+        var login = handler.Requests[0];
+        Assert.Equal("A", login.Headers["x-login-as"]);
+        var list = handler.Requests[1];
+        Assert.Equal("/api/v1/pa/payment_intents?merchant_order_id=x%20%26page_size%3D9%2B%3F%2F%23%E9%A6%99%25&page_size=2",
+            list.Uri.PathAndQuery);
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.All(handler.Requests.Skip(1), call =>
+        {
+            Assert.Equal(HttpMethod.Get, call.Method);
+            Assert.Equal("Bearer scoped", call.Headers["Authorization"]);
+            Assert.Equal("connected", call.Headers["x-on-behalf-of"]);
+            Assert.False(call.Headers.ContainsKey("x-login-as"));
+            Assert.Empty(call.Body);
+        });
+    }
+
+    [Fact]
+    public async Task DirectoryRegistrationSupportsEmptyThenVisibleThenRevokedWithoutRecreating()
+    {
+        var store = new TestMerchantStore();
+        void Set(int revision, MerchantState state) => store.Set(
+            new PaymentRegistration(Shop, revision, state, AirwallexPaymentProvider.Describe(Options())),
+            () => new AirwallexConfiguration(Shop, revision, Options()));
+        Set(1, MerchantState.Draining);
+        int reads = 0;
+        var handler = new RecordedHttpMessageHandler((r, _, _) => JsonResponse(
+            r.RequestUri!.AbsolutePath.EndsWith("/login") ? Login : ++reads == 1 ? Empty : Page(Item)));
+        using var http = new HttpClient(handler);
+        var services = new ServiceCollection();
+        services.AddSingleton<IPaymentHttpTransport>(new DefaultPaymentHttpTransport(http));
+        services.AddScoped(_ => store);
+        services.AddGlobalPay().AddAirwallex().UseConfigurationStore<TestMerchantStore>();
+        using var sp = services.BuildServiceProvider(validateScopes: true);
+        var gateway = sp.GetRequiredService<IPaymentGateway>();
+        Task<PaymentResult?> Find() => gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query);
+        Assert.Null(await Find());
+        Assert.Equal("int_a", (await Find())!.Identifiers!.ProviderOrderId);
+        Set(2, MerchantState.Revoked);
+        Assert.Equal("MERCHANT_DISABLED", (await Assert.ThrowsAsync<GlobalPayException>(Find)).ProviderErrorCode);
+        Assert.Equal(2, reads);
+        Assert.Equal(3, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task MerchantOrderAloneDoesNotManufactureRequestOrSettlementEvidence()
+    {
+        var handler = Respond(Page(Item.Replace("stable", "later-operation").Replace("100,\"status\"", "80,\"status\"")
+            .Replace(",\"metadata\":{\"order_type\":\"low_consume\"}", "")));
+        using var http = new HttpClient(handler);
+        var result = await Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop,
+            new QueryPaymentRequest { MerchantOrderId = Query.MerchantOrderId });
+        Assert.NotNull(result);
+        Assert.Equal(Shop, result.Identifiers!.Binding);
+        Assert.Null(result.Identifiers.ProviderRequestId);
+        Assert.Null(result.Identifiers.ProviderTransactionId);
+        Assert.Null(result.Metadata);
+        Assert.Equal(PaymentStatus.Pending, result.Status);
+        Assert.Equal(Money.Hkd(80), result.CapturedAmount);
+        Assert.Equal(NextActionType.None, result.NextAction.ActionType);
+    }
+
+    [Theory]
+    [InlineData("""{"has_more":true,"items":[]}""")]
+    [InlineData("""{"has_more":true,"items":[{}]}""")]
+    [InlineData("""{"has_more":false,"items":[{},{}]}""")]
+    [InlineData("two-matches")]
+    public async Task NeverSelectsTheFirstOfMultiplePossibleAttempts(string page)
+    {
+        var handler = Respond(page == "two-matches" ? Page(Item + "," + Item.Replace("int_a", "int_b")) : page);
+        using var http = new HttpClient(handler);
+        var ex = await Assert.ThrowsAsync<GlobalPayException>(() =>
+            Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query));
+        Assert.Equal("AIRWALLEX_PAYMENT_AMBIGUOUS", ex.ProviderErrorCode);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{")]
+    [InlineData("{}")]
+    [InlineData("""{"items":[]}""")]
+    [InlineData("""{"has_more":false}""")]
+    [InlineData("""{"has_more":false,"items":null}""")]
+    [InlineData("""{"has_more":false,"items":[null]}""")]
+    [InlineData("""{"has_more":false,"items":{},"items":[]}""")]
+    [InlineData("""{"has_more":false,"items":[{}],"items":[]}""")]
+    [InlineData("""{"has_more":null,"items":[]}""")]
+    [InlineData("""{"has_more":true,"HAS_MORE":false,"items":[]}""")]
+    [InlineData("""{"has_more":"false","items":[]}""")]
+    public async Task MalformedOrIncompleteIsNeverAnEmptyPage(string page)
+    {
+        var handler = Respond(page);
+        using var http = new HttpClient(handler);
+        var ex = await Assert.ThrowsAsync<PaymentProtocolException>(() =>
+            Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query));
+        Assert.Equal("INVALID_RESPONSE", ex.ProviderErrorCode);
+    }
+
+    [Theory]
+    [InlineData("LC_57001", "LC_57002")]
+    [InlineData("int_a", " ")]
+    [InlineData("stable", "later")]
+    [InlineData("request_id", "omitted")]
+    [InlineData("\"connected\"", "\"other\"")]
+    [InlineData("amount\":100", "amount\":90")]
+    [InlineData("HKD", "USD")]
+    [InlineData("SUCCEEDED", "")]
+    [InlineData("\"low_consume\"", "null")]
+    public async Task RejectsWrongOrInsufficientEvidence(string before, string after)
+    {
+        var handler = Respond(Page(Item.Replace(before, after)));
+        using var http = new HttpClient(handler);
+        await Assert.ThrowsAsync<PaymentProtocolException>(() =>
+            Start(http).FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query));
+    }
+
+    [Fact]
+    public async Task ConflictsAreRejectedBeforeLoginAndIdQueryKeepsItsContract()
+    {
+        var handler = Respond(Empty);
+        using var http = new HttpClient(handler);
+        var gateway = Start(http);
+        var ids = Query.Payment!;
+        var other = new PaymentBinding(Shop.Address, Shop.RegistrationId, Shop.ChannelKey, Shop.MerchantId, Shop.AccountId, "B");
+        Task<PaymentResult?> Find(QueryPaymentRequest req) => gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, req);
+        foreach (var req in new[]
+        {
+            Query with { Payment = ids with { Binding = other } },
+            Query with { Payment = ids with { AccountId = null } },
+            Query with { Payment = ids with { ProviderKey = PaymentProviders.Momo } },
+            Query with { ProviderOptions = new AirwallexPaymentOptions { OnBehalfOfAccountId = "B" } }
+        })
+            Assert.Equal("MERCHANT_BINDING_MISMATCH", (await Assert.ThrowsAsync<GlobalPayException>(() => Find(req))).ProviderErrorCode);
+        foreach (var req in new[]
+        {
+            Query with { MerchantOrderId = " " }, Query with { ProviderOrderId = "int_known" },
+            Query with { ProviderTransactionId = "int_known" }, Query with { Payment = ids with { ProviderOrderId = "int_known" } },
+            Query with { Payment = ids with { MerchantOrderId = "other" } },
+            Query with { Payment = ids with { ProviderRequestId = null } }, Query with { Payment = ids with { ProviderRequestId = "" } }
+        })
+            await Assert.ThrowsAsync<ArgumentException>(() => Find(req));
+        await Assert.ThrowsAsync<ArgumentException>(() => gateway.QueryPaymentAsync(Shop, Query));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query, new CancellationToken(true)));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(401, 2)]
+    [InlineData(403, 1)]
+    [InlineData(0, 1)]
+    public async Task FailuresAreDistinctNoReplayAndOnlyRejectedBearerIsEvicted(int status, int expectedLogins)
+    {
+        int reads = 0;
+        var handler = new RecordedHttpMessageHandler((req, _, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/login")) return JsonResponse(Login);
+            if (++reads > 1) return JsonResponse(Page(Item));
+            if (status == 0) throw new TimeoutException();
+            return JsonResponse("{}", (HttpStatusCode)status);
+        });
+        using var http = new HttpClient(handler);
+        var gateway = Start(http);
+        Task<PaymentResult?> Find() => gateway.FindAirwallexPaymentByMerchantOrderIdAsync(Shop, Query);
+        var ex = await Assert.ThrowsAsync<PaymentApiException>(Find);
+        if (status == 0) Assert.Equal("TIMEOUT", ex.ProviderErrorCode);
+        else Assert.Equal(status, ex.HttpStatusCode);
+        Assert.Equal(1, reads);
+        Assert.Equal("int_a", (await Find())!.Identifiers!.ProviderOrderId);
+        Assert.Equal(expectedLogins, handler.Requests.Count(r => r.Headers.ContainsKey("x-api-key")));
+        Assert.Equal(2, reads);
+    }
+}

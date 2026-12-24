@@ -51,6 +51,27 @@ internal sealed class AirwallexNextActionDto
     public string? QrCode { get; set; }
 }
 
+// Absence, null and duplicate pagination fields cannot establish uniqueness.
+internal sealed class AirwallexPaymentIntentPage
+{
+    private bool? _more;
+    private AirwallexPaymentIntentResponse?[]? _items;
+
+    [JsonPropertyName("has_more")]
+    public bool? HasMore
+    {
+        get => _more;
+        set => _more = _more == null && value != null ? value : throw new JsonException("Invalid has_more.");
+    }
+
+    [JsonPropertyName("items")]
+    public AirwallexPaymentIntentResponse?[]? Items
+    {
+        get => _items;
+        set => _items = _items == null && value != null ? value : throw new JsonException("Invalid items.");
+    }
+}
+
 internal sealed class AirwallexPaymentIntentResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
     // Keep the JSON object intact until we can reject ambiguous keys and non-string values.
@@ -257,6 +278,7 @@ internal sealed class AirwallexBankItemDto
 [JsonSerializable(typeof(AirwallexAuthResponse))]
 [JsonSerializable(typeof(AirwallexCreateIntentRequest))]
 [JsonSerializable(typeof(AirwallexPaymentIntentResponse))]
+[JsonSerializable(typeof(AirwallexPaymentIntentPage))]
 [JsonSerializable(typeof(AirwallexCreateRefundRequest))]
 [JsonSerializable(typeof(AirwallexRefundResponse))]
 [JsonSerializable(typeof(AirwallexWebhookPayload))]

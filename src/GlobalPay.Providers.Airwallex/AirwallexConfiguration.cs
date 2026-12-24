@@ -36,7 +36,11 @@ public static partial class AirwallexGatewayBuilderExtensions
         new(PaymentProviders.Airwallex, true, (provider, query, ct) =>
             ((IAirwallexPaymentProvider)provider).GetAvailableBanksAsync(query.Method, query.Country, ct));
 
-    private static void RegisterOperations(IPaymentRegistrationBuilder builder) => builder.AddOperation(Banks);
+    private static void RegisterOperations(IPaymentRegistrationBuilder builder)
+    {
+        builder.AddOperation(Banks);
+        builder.AddOperation(FindIntent);
+    }
 
     /// <summary>Enable the Airwallex factory for externally managed merchants.</summary>
     public static TBuilder AddAirwallex<TBuilder>(this TBuilder builder) where TBuilder : IPaymentRegistrationBuilder
