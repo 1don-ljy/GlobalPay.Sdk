@@ -69,14 +69,14 @@ public sealed partial class AirwallexPaymentProvider
         if (refund)
         {
             var item = obj.Deserialize(AirwallexJsonContext.Default.AirwallexRefundResponse);
-            if (item == null || string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.PaymentIntentId) ||
+            if (item?.Amount == null || string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.PaymentIntentId) ||
                 string.IsNullOrWhiteSpace(item.Status) || name != "refund." + item.Status.ToLowerInvariant())
                 throw new PaymentProtocolException("Incomplete or inconsistent Airwallex refund event.", ProviderKey);
             ValidateObjectAccount(_options.OnBehalfOfAccountId, item.ConnectedAccountId, account, item.AccountId);
             string? merchantRefund = null;
             item.Metadata?.TryGetValue("merchant_refund_id", out merchantRefund);
             return new RefundNotification(ProviderKey, envelope.Id, name, account, item.PaymentIntentId!, item.Id,
-                MapRefundStatus(item.Status), ParseMoney(item.Amount, item.Currency), item.Status)
+                MapRefundStatus(item.Status), ParseMoney(item.Amount.Value, item.Currency), item.Status)
             {
                 MerchantRefundId = merchantRefund, ProviderRefundRequestId = item.RequestId
             };
@@ -107,13 +107,19 @@ public sealed partial class AirwallexPaymentProvider
 
     private Money ParseMoney(decimal amount, string currency, Currency? originalCurrency = null, bool allowZero = false)
     {
+        var value = ParseExactMoney(amount, currency, originalCurrency);
+        if (value.Amount < 0 || (!allowZero && value.Amount == 0))
+            throw new PaymentProtocolException("Invalid Airwallex amount or currency.", ProviderKey);
+        return value;
+    }
+
+    private Money ParseExactMoney(decimal amount, string currency, Currency? originalCurrency)
+    {
         try
         {
             var parsed = new Currency(currency);
             if (originalCurrency is { } original && original.Code == parsed.Code) parsed = original;
-            var value = Money.FromMajorExact(amount, parsed);
-            if (!allowZero || value.Amount != 0) value.EnsurePositive();
-            return value;
+            return Money.FromMajorExact(amount, parsed);
         }
         catch (ArgumentException ex)
         {

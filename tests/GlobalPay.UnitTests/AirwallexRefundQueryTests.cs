@@ -62,11 +62,99 @@ public sealed class AirwallexRefundQueryTests
         Assert.Equal(Query.ExpectedAmount, result.ConfirmedAmount);
     }
 
+    [Theory]
+    [InlineData(null, null, "refund")]
+    [InlineData(null, "legacy", "legacy")]
+    [InlineData("reserved", null, "reserved")]
+    public async Task PreparationOnlyPinsTheOriginalIntentAccountAndRequestId(string? reserved, string? legacy, string expected)
+    {
+        var handler = Respond(Response.Replace("\"rr\"", "\"" + expected + "\""));
+        using var client = new HttpClient(handler);
+        var gateway = Gateway(client);
+        var input = Create with { Binding = null, ProviderRefundRequestId = reserved, IdempotencyKey = legacy };
+        var prepared = await gateway.PrepareRefundAsync(Binding, input);
+        Assert.Equal(input with { Binding = Binding, ProviderRefundRequestId = expected }, prepared);
+        Assert.Empty(handler.Requests);
+        var result = await gateway.RefundAsync(Binding, prepared);
+        Assert.Equal(expected, result.Identifiers!.ProviderRefundRequestId);
+        var call = handler.Requests[1];
+        Assert.Equal("account", call.Headers["x-on-behalf-of"]);
+        Assert.Contains("\"request_id\":\"" + expected + "\"", call.Body);
+        Assert.Contains("\"payment_intent_id\":\"pi\"", call.Body);
+    }
+
+    [Fact]
+    public async Task PreparationRejectsMissingIntentsWrongDelegationAndWebhookOnlyAccounts()
+    {
+        var handler = Respond(Response);
+        using var client = new HttpClient(handler);
+        var gateway = Gateway(client);
+        foreach (var input in new[]
+        {
+            Create with { Payment = Query.Payment! with { ProviderOrderId = null }, ProviderTransactionId = "pi" },
+            Create with { ProviderTransactionId = "other" }
+        })
+            await Assert.ThrowsAsync<ArgumentException>(() => gateway.PrepareRefundAsync(Binding, input));
+        await Assert.ThrowsAsync<GlobalPayException>(() => gateway.PrepareRefundAsync(Binding,
+            Create with { ProviderOptions = new AirwallexPaymentOptions { OnBehalfOfAccountId = "other" } }));
+        var verifier = new PaymentGatewayBuilder().UseHttpTransport(new DefaultPaymentHttpTransport(client))
+            .AddAirwallex(Binding, new AirwallexOptions
+            {
+                ProviderKey = Binding.ProviderKey, ClientId = "client", OnBehalfOfAccountId = "account",
+                WebhookSecret = "secret", WebhookTimestampTolerance = TimeSpan.FromMinutes(5)
+            }).Build();
+        var denied = await Assert.ThrowsAsync<GlobalPayException>(() => verifier.PrepareRefundAsync(Binding, Create));
+        Assert.Equal("PAYMENT_API_DISABLED", denied.ProviderErrorCode);
+        Assert.Empty(handler.Requests);
+    }
+
     [Fact]
     public async Task QueryRejectsAnotherProviderRefundId()
     {
         using var client = new HttpClient(Respond(Response.Replace("\"rf\"", "\"other\"")));
-        await Assert.ThrowsAsync<PaymentProtocolException>(() => Gateway(client).QueryRefundAsync(Binding, Query));
+        var error = await Assert.ThrowsAsync<PaymentProtocolException>(() => Gateway(client).QueryRefundAsync(Binding, Query));
+        var conflict = Assert.IsAssignableFrom<IRefundConflictEvidence>(error.InnerException);
+        Assert.Equal("other", conflict.ObservedRefundId);
+        Assert.Equal("rf", Query.ProviderRefundId);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(6)]
+    public async Task RefundAndQuerySupplyOnlyObservedEvidenceOnAmountConflict(int observed)
+    {
+        using var client = new HttpClient(Respond(Response.Replace("\"amount\":5", $"\"amount\":{observed},\"private\":\"private-info\"")));
+        var gateway = Gateway(client);
+        foreach (var error in new[]
+        {
+            await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.RefundAsync(Binding, Create)),
+            await Assert.ThrowsAsync<PaymentProtocolException>(() => gateway.QueryRefundAsync(Binding, Query))
+        })
+        {
+            var evidence = Assert.IsAssignableFrom<IRefundConflictEvidence>(error.InnerException);
+            Assert.Equal("INVALID_RESPONSE", error.ProviderErrorCode);
+            Assert.Null(error.RawResponseBody);
+            Assert.DoesNotContain("private-info", error.ToString());
+            Assert.Equal(Money.Usd(observed), evidence.ObservedAmount);
+            Assert.Equal(RefundStatus.Succeeded, evidence.ObservedStatus);
+            Assert.Equal("rf", evidence.ObservedRefundId);
+            Assert.Equal("SETTLED", evidence.RawStatusCode);
+            Assert.Null(evidence.RawSubStatusCode);
+        }
+    }
+
+    [Theory]
+    [InlineData("\"amount\":5,", "")]
+    [InlineData("\"amount\":5", "\"amount\":null")]
+    [InlineData("\"rf\"", "\"rf\",\"connected_account_id\":\"other\"")]
+    [InlineData("\"pi\"", "\"other-intent\"")]
+    [InlineData("\"rr\"", "\"other-request\"")]
+    public async Task MissingAmountOrUnrelatedDataCannotSupplyConflictEvidence(string field, string replacement)
+    {
+        using var client = new HttpClient(Respond(Response.Replace(field, replacement).Replace("\"amount\":5", "\"amount\":0")));
+        var error = await Assert.ThrowsAsync<PaymentProtocolException>(() => Gateway(client).QueryRefundAsync(Binding, Query));
+        Assert.False(error.InnerException is IRefundConflictEvidence);
     }
 
     [Theory]

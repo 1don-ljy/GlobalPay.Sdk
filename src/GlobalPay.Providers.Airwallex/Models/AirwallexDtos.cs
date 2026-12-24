@@ -161,7 +161,7 @@ internal sealed class AirwallexRefundResponse : GlobalPay.Http.IPaymentResponseD
     public string? AccountId { get; set; }
 
     [JsonPropertyName("amount")]
-    public decimal Amount { get; set; }
+    public decimal? Amount { get; set; }
 
     [JsonPropertyName("currency")]
     public string Currency { get; set; } = string.Empty;
