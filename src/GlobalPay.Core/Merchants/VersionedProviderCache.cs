@@ -490,7 +490,8 @@ internal static class MerchantIdentity
     {
         var d = provider.Descriptor;
         if (binding.ProviderKey != provider.ProviderKey || d.ProviderKey != provider.ProviderKey ||
-            d.ChannelKey != binding.ChannelKey || d.UseSandbox != binding.Address.UseSandbox)
+            d.ChannelKey != binding.ChannelKey || d.UseSandbox != binding.Address.UseSandbox ||
+            (provider as IPaymentLoginIdentity)?.LoginAsAccountId != binding.LoginAsAccountId)
             throw MerchantErrors.Mismatch(binding.ProviderKey);
         if (provider is IPaymentMerchantIdentity identity)
         {

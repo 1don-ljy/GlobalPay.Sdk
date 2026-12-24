@@ -21,7 +21,8 @@ internal sealed class FixedRegistration
                 d.UseSandbox ?? throw new ArgumentException("A provider must declare its environment."), d.ProviderKey);
             binding = new PaymentBinding(address, provider.ProviderKey.Value,
                 d.ChannelKey ?? throw new ArgumentException("A provider must declare its channel."),
-                identity?.MerchantId ?? provider.ProviderKey.Value, identity?.AccountId);
+                identity?.MerchantId ?? provider.ProviderKey.Value, identity?.AccountId,
+                (identity as IPaymentLoginIdentity)?.LoginAsAccountId);
         }
         MerchantIdentity.Validate(binding, provider, requireIdentity: false);
         Registration = new PaymentRegistration(binding, revision, state, d);

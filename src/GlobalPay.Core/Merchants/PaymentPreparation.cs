@@ -85,7 +85,9 @@ internal static class SelectedPayment
         var correlation = rules?.GetCorrelationTerm(request);
         var description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description;
         var details = rules?.GetOrderDetails(request);
-        byte version = description != null || request.Metadata is { Count: > 0 } || details is { Count: > 0 }
+        // Only scoped payment logins need the new layout. Keep all older reservations byte-for-byte stable.
+        byte version = binding.LoginAsAccountId != null ? (byte)5 :
+            description != null || request.Metadata is { Count: > 0 } || details is { Count: > 0 }
             ? (byte)4 : correlation != null ? (byte)3 : channelTerms != null ? (byte)2 : (byte)1;
         writer.Write((int)version);
         Field(binding.Address.TenantId);
@@ -95,6 +97,7 @@ internal static class SelectedPayment
         Field(binding.RegistrationId);
         Field(binding.MerchantId);
         Field(binding.AccountId);
+        if (version == 5) Field(binding.LoginAsAccountId);
         Field(request.MerchantOrderId);
         Field(request.PaymentAttemptId);
         Field(request.ProviderOrderId);
@@ -111,7 +114,7 @@ internal static class SelectedPayment
         writer.Write(rules != null);
         Field(rules?.NotificationVersion);
         if (string.IsNullOrWhiteSpace(request.ReturnUrl)) Field(rules?.ReturnVersion);
-        if (version == 4)
+        if (version >= 4)
         {
             Field(channelTerms);
             Field(correlation);

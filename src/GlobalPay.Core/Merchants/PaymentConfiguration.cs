@@ -60,6 +60,12 @@ public interface IPaymentMerchantIdentity
     string? AccountId { get; }
 }
 
+/// <summary>Optional fixed account scope for providers sharing credentials across payment accounts.</summary>
+public interface IPaymentLoginIdentity : IPaymentMerchantIdentity
+{
+    string? LoginAsAccountId { get; }
+}
+
 public interface IPaymentAccountOptions : IProviderPaymentOptions
 {
     string? AccountId { get; }

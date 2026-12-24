@@ -63,10 +63,17 @@ public sealed record PaymentBinding
     public PaymentProviderKey ChannelKey { get; }
     public string MerchantId { get; }
     public string? AccountId { get; }
+    /// <summary>Optional account used to obtain a payment token, distinct from the delegated account.</summary>
+    public string? LoginAsAccountId { get; }
     public PaymentProviderKey ProviderKey => Address.ProviderKey;
 
     public PaymentBinding(PaymentAddress address, string registrationId, PaymentProviderKey channelKey,
         string merchantId, string? accountId = null)
+        : this(address, registrationId, channelKey, merchantId, accountId, null) { }
+
+    [System.Text.Json.Serialization.JsonConstructor]
+    public PaymentBinding(PaymentAddress address, string registrationId, PaymentProviderKey channelKey,
+        string merchantId, string? accountId, string? loginAsAccountId)
     {
         Address = address ?? throw new ArgumentNullException(nameof(address));
         RegistrationId = PaymentAddress.Identity(registrationId, nameof(registrationId));
@@ -74,6 +81,7 @@ public sealed record PaymentBinding
         ChannelKey = channelKey;
         MerchantId = PaymentAddress.Identity(merchantId, nameof(merchantId));
         AccountId = accountId == null ? null : PaymentAddress.Identity(accountId, nameof(accountId));
+        LoginAsAccountId = loginAsAccountId == null ? null : PaymentAddress.Identity(loginAsAccountId, nameof(loginAsAccountId));
     }
 }
 
