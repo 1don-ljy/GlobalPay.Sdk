@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using GlobalPay.Http;
 using GlobalPay.Providers.Airwallex.Models;
@@ -650,6 +651,21 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
         return copy;
     }
 
+    private IReadOnlyDictionary<string, string>? ReadMetadata(JsonElement metadata)
+    {
+        if (metadata.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return null;
+        if (metadata.ValueKind != JsonValueKind.Object)
+            throw new PaymentProtocolException("Expected an Airwallex metadata object.", ProviderKey);
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pair in metadata.EnumerateObject())
+        {
+            if (pair.Value.ValueKind != JsonValueKind.String || values.ContainsKey(pair.Name))
+                throw new PaymentProtocolException("Invalid or duplicate Airwallex metadata entry.", ProviderKey);
+            values.Add(pair.Name, pair.Value.GetString()!);
+        }
+        return values;
+    }
+
     private PaymentResult MapToPaymentResult(AirwallexPaymentIntentResponse response, string order,
         Money? expected, PaymentIdentifiers identifiers)
     {
@@ -689,6 +705,7 @@ public sealed partial class AirwallexPaymentProvider : IAirwallexPaymentProvider
             MerchantOrderId = order,
             Identifiers = identifiers,
             ProviderTransactionId = response.Id,
+            Metadata = ReadMetadata(response.Metadata),
             Status = response.Status == "REQUIRES_PAYMENT_METHOD" && nextAction.ActionType != NextActionType.None
                 ? PaymentStatus.RequiresAction : status,
             Amount = amount, CapturedAmount = captured,

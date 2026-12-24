@@ -53,6 +53,10 @@ internal sealed class AirwallexNextActionDto
 
 internal sealed class AirwallexPaymentIntentResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
+    // Keep the JSON object intact until we can reject ambiguous keys and non-string values.
+    [JsonPropertyName("metadata")]
+    public JsonElement Metadata { get; set; }
+
     string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => Status;
 
     [JsonPropertyName("connected_account_id")]

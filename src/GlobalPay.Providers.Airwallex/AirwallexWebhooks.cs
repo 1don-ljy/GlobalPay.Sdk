@@ -94,6 +94,7 @@ public sealed partial class AirwallexPaymentProvider
             ProviderKey = ProviderKey, EventId = envelope.Id, EventType = name, SubscriptionAccountId = account,
             MerchantOrderId = intent.MerchantOrderId, ProviderTransactionId = intent.Id,
             PaymentStatus = status, Amount = amount, CapturedAmount = captured,
+            Metadata = ReadMetadata(intent.Metadata),
             Identifiers = new PaymentIdentifiers
             {
                 ProviderKey = ProviderKey, MerchantOrderId = intent.MerchantOrderId, ProviderOrderId = intent.Id,
