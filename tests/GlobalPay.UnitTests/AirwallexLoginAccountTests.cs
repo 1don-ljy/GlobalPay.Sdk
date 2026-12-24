@@ -104,8 +104,10 @@ public sealed class AirwallexLoginAccountTests
         }
     }
 
-    [Fact]
-    public async Task SharedKeyConcurrentColdLoginsAndRefreshStaySeparatedEvenWhenAWaiterCancels()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SharedKeyConcurrentColdLoginsAndRefreshStaySeparatedEvenWhenAWaiterCancels(bool lookup)
     {
         var handler = new ConcurrentLogins();
         using var http = new HttpClient(handler);
@@ -122,7 +124,11 @@ public sealed class AirwallexLoginAccountTests
         var bindings = (await gateway.ListRegistrationsAsync(Scope)).Select(r => r.Binding).ToArray();
         async Task Read(PaymentBinding b, CancellationToken ct = default)
         {
-            var result = await gateway.QueryPaymentAsync(b, Query with { ProviderOrderId = b.LoginAsAccountId }, ct);
+            var result = lookup
+                ? await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(b, Query with { ProviderOrderId = null }, ct)
+                : await gateway.QueryPaymentAsync(b, Query with { ProviderOrderId = b.LoginAsAccountId }, ct);
+            Assert.NotNull(result);
+            Assert.Equal(b.LoginAsAccountId, result.Identifiers!.ProviderOrderId);
             Assert.Equal(b, result.Identifiers!.Binding);
         }
         Task Batch() => Task.WhenAll(Enumerable.Range(0, 64).Select(i => Read(bindings[i % 2])));
@@ -164,12 +170,39 @@ public sealed class AirwallexLoginAccountTests
                 string expiry = counter == 1 ? "2030-01-01T00:03:00Z" : "2030-01-01T00:12:00Z";
                 return JsonResponse($$"""{"token":"{{id}}-{{counter}}","expires_at":"{{expiry}}"}""");
             }
-            string account = request.RequestUri.Segments.Last();
+            bool lookup = request.RequestUri.AbsolutePath == "/api/v1/pa/payment_intents";
+            // Both accounts have the same merchant order. Only the authenticated bearer scopes this lookup.
+            if (lookup) Assert.Equal("?merchant_order_id=order&page_size=2", request.RequestUri.Query);
+            string account = lookup ? request.Headers.Authorization!.Parameter!.Split('-')[0] : request.RequestUri.Segments.Last();
             Assert.Equal($"{account}-{Logins[account]}", request.Headers.Authorization!.Parameter);
             Assert.False(request.Headers.Contains("x-login-as"));
             Interlocked.Increment(ref SuccessfulReads);
-            return JsonResponse(Intent.Replace("\"pi\"", "\"" + account + "\""));
+            var item = Intent.Replace("\"pi\"", "\"" + account + "\"");
+            return JsonResponse(lookup ? """{"has_more":false,"items":[""" + item + "]}" : item);
         }
+    }
+
+    [Fact]
+    public async Task ScopedWebhookOnlyRestartsVerifyOneAccountEvenWithTheSameClientKeyAndSecret()
+    {
+        static PaymentBinding Binding(string login) => new(Scope.Address(PaymentProviders.Airwallex),
+            "reg", PaymentProviders.Airwallex, "shared-client", null, login);
+        static IPaymentGateway Restart(PaymentBinding b) => new PaymentGatewayBuilder()
+            .AddAirwallex(b, new AirwallexOptions
+            {
+                WebhookSecret = "shared", WebhookTimestampTolerance = TimeSpan.FromMinutes(5),
+                WebhookAccountId = b.LoginAsAccountId
+            }, MerchantState.Draining).Build();
+        var a = Binding("A");
+        var b = Binding("B");
+        var raw = AirwallexWebhookTests.Sign(
+            """{"id":"evt","name":"payment_intent.succeeded","account_id":"A","data":{"object":""" + Intent + "}}",
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), "shared");
+        var payment = Assert.IsType<PaymentNotification>(await Restart(a).VerifyNotificationAsync(a, raw)).Payment;
+        Assert.Equal(a, payment.Identifiers!.Binding);
+        await Assert.ThrowsAsync<WebhookSignatureException>(() => Restart(b).VerifyNotificationAsync(b, raw));
+        var error = await Assert.ThrowsAsync<GlobalPayException>(() => Restart(b).VerifyNotificationAsync(a, raw));
+        Assert.Equal("MERCHANT_BINDING_MISMATCH", error.ProviderErrorCode);
     }
 
     [Fact]
