@@ -75,8 +75,14 @@ internal sealed class AirwallexPaymentIntentPage
 internal sealed class AirwallexPaymentIntentResponse : GlobalPay.Http.IPaymentResponseDiagnostics
 {
     // Keep the JSON object intact until we can reject ambiguous keys and non-string values.
+    private JsonElement _metadata;
     [JsonPropertyName("metadata")]
-    public JsonElement Metadata { get; set; }
+    public JsonElement Metadata
+    {
+        get => _metadata;
+        set => _metadata = _metadata.ValueKind == JsonValueKind.Undefined
+            ? value : throw new JsonException("Duplicate payment metadata.");
+    }
 
     string GlobalPay.Http.IPaymentResponseDiagnostics.ProviderCode => Status;
 

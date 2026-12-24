@@ -169,6 +169,7 @@ public sealed class AirwallexLookupTests
     [InlineData("amount\":100", "amount\":90")]
     [InlineData("HKD", "USD")]
     [InlineData("SUCCEEDED", "")]
+    [InlineData("\"metadata\":", "\"metadata\":null,\"metadata\":")]
     [InlineData("\"low_consume\"", "null")]
     public async Task RejectsWrongOrInsufficientEvidence(string before, string after)
     {

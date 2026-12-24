@@ -77,6 +77,8 @@ public sealed class AirwallexMetadataTests
     }
 
     [Theory]
+    [InlineData("""{"order_type":"conflict"},"metadata":null""")]
+    [InlineData("""null,"METADATA":{}""")]
     [InlineData("""{"type":"one","type":"two"}""")]
     [InlineData("""{"amount":100}""")]
     [InlineData("""{"order_type":null}""")]
