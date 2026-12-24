@@ -2,9 +2,11 @@
 
 [English](README.md) | **简体中文**
 
+[单商户接入](#单商户快速接入) · [多商户配置](#数据库商户和混合部署) · [预留与恢复](#选商户预留下单和查单) · [确认与取消](#实扣金额与授权确认) · [退款](#退款与跨日查询) · [回调](#回调) · [并发实测](docs/benchmarks/README.md) · [本地验证](#在-windows-x64-上验证)
+
 接入 Airwallex、MoMo 和 ZaloPay 时，业务服务只注入 **`IPaymentGateway`**。可以在启动时注册多个固定商户，也可以让网关按订单读取数据库配置，二者共用同一套下单、查单、退款和通知接口。
 
-**从 1.x 升级需要修改调用代码并重新编译。** 先读[迁移指南](MIGRATION.md)，再看[架构设计](docs/dynamic-multi-merchant.md)和[兼容性评审](docs/payment-gateway-v2-impact.md)。五个包均提供 .NET Framework 4.6.2、.NET Standard 2.0 和 .NET 8 三组程序集。
+**从 1.x 升级需要修改调用代码并重新编译。** 从 2.0 或早期预览版升级时，先按[迁移指南](MIGRATION.md)核对未发送的预留、在途退款和手动授权。可查阅[架构设计](docs/dynamic-multi-merchant.md)与[接口兼容性评审](docs/payment-gateway-v2-impact.md)。五个包均提供 .NET Framework 4.6.2、.NET Standard 2.0 和 .NET 8 三组程序集。
 
 **.NET 6 和 .NET 10 宿主**可直接引用相同版本的 NuGet 包。Windows x64 的[包消费测试](eng/Verify-PackageRuntimes.ps1)验证 .NET 6.0.36 选择 `netstandard2.0`，.NET 10 选择 `net8.0` 并通过 Native AOT。微软已于 2024 年 11 月 12 日[结束 .NET 6 支持](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core)，建议新部署选用仍受支持的运行时。
 
@@ -185,7 +187,9 @@ public static partial class Examples
 | `LoadAsync` | 以完整绑定和预期版本为条件读取配置，版本已变返回 `null`。仅在这里解析密钥引用并构造对应渠道的不可变配置 |
 | 可选的 `IPaymentRegistrationDirectory.GetPageAsync` | 路由、枚举和聚合需要同一快照的授权分页。只按键选择商户可以省略目录 |
 
-参考 [Airwallex SQLite 实现](samples/Host/SqliteAirwallexStore.cs)和[多进程验证](tests/GlobalPay.UnitTests/MerchantProcessTests.cs)。样例只存版本化密钥引用，默认关闭回调。外部来源默认每次操作核验元数据，同版本复用实例和令牌。变更后递增版本，提交后在各节点调用 `IMerchantCacheInvalidator.Invalidate(address, revision)`。设置正数 `MetadataLifetime` 会允许短暂使用旧配置。`Draining` 拒绝新支付，仍可核对原单。`Revoked` 拒绝使用这份配置。
+参考 [Airwallex SQLite 实现](samples/Host/SqliteAirwallexStore.cs)和[多进程验证](tests/GlobalPay.UnitTests/MerchantProcessTests.cs)。样例只存版本化密钥引用，默认关闭回调。变更配置时递增版本，事务提交后在各节点调用 `IMerchantCacheInvalidator.Invalidate(address, revision)`。
+
+**停用前先保存原绑定。** `GetRegistrationAsync` 和 `ListRegistrationsAsync` 只返回 `Active` 商户。`Draining` 停止新单、支付方式查询和订阅管理，仍可用原绑定查单、退款、查退、验签和确认或取消已有 MoMo 授权。`Revoked` 禁止继续使用该注册的凭据。
 
 用渠道的 `Describe(options)` 生成描述符。元数据包含生效的产品、限额和回调配置摘要，保留生成描述符所需的非密钥配置，密钥只在 `LoadAsync` 中解析。旧 Store 手写描述符时，请先迁移到 `Describe`。按键预留缺少准备规则时会返回 `MERCHANT_CONFIG_INVALID`。
 
@@ -199,13 +203,15 @@ public static partial class Examples
 | 按原绑定查单，或 MoMo 退款 | 1 | 同版本命中 0 |
 | ZaloPay 准备并提交退款 | 2 | 同版本命中 0 |
 
-`MaxConcurrentMetadataReads` 限制点查和目录分页，`MaxConcurrentLoads` 单独限制完整读取，每个网关默认各 16。`LoadTimeout` 包含排队时间。可通过 `OnStoreReadCompleted` 统计读取类型、是否开始、等待时间、总耗时和错误码。
+`MaxConcurrentMetadataReads` 限制点查和目录分页，`MaxConcurrentLoads` 单独限制完整读取，每个网关默认各 16。`LoadTimeout` 默认 10 秒，包含排队时间。调用方超时后，忽略取消的底层读取会继续占用名额直到结束。用 `OnStoreReadCompleted` 统计读取类型、是否开始、等待时间、总耗时和错误码。
 
-数据库商户也用 `RecoverAsync` 恢复原绑定，避免按当前配置重新路由。立即撤销需同时满足逐次校验和权威读取。显式失效通知会单独保留至多 `MaxEntries` 个地址的版本下限。淘汰商户实例不会清除此记录，历史容量用尽或进程重启后仍须从权威库校验。每个节点用独立稳定的标识调用 `ApplyPendingChanges` 并持续消费到游标不再变化。限时缓存的每个节点都应在配置事务提交后消费失效事件，漏收时可能用旧值直至到期。参见[部署验收](docs/dynamic-multi-merchant.md#部署与失效验收)。
+数据库商户也用 `RecoverAsync` 恢复原绑定，避免按当前配置重新路由。立即撤销需同时满足逐次校验和权威读取。显式失效通知会单独保留至多 `MaxEntries` 个地址的版本下限。淘汰商户实例不会清除此记录，历史容量用尽或进程重启后仍须从权威库校验。使用 SQLite 示例的节点用独立稳定的标识调用 `ApplyPendingChanges` 并持续消费到游标不再变化。限时缓存的每个节点都应在配置事务提交后消费失效事件，漏收时可能用旧值直至到期。参见[部署验收](docs/dynamic-multi-merchant.md#部署与失效验收)。
 
 ### 缓存与聚合诊断
 
-`MaxEntries` 默认 1,024，统计单个网关内不同的租户、环境、注册键组合。满载时在最多 8 个候选中优先淘汰较久未使用的空闲项。抽样无法确定可用项时再扫描，其间不淘汰在途读取或加载。空闲清理仍按 `IdleLifetime` 周期触发。缓存淘汰可能导致同版本实例重建。请按工作集和内存预算调整容量。
+`MaxEntries` 默认 1,024，统计单个网关内不同的租户、环境、注册键组合。按地址独立加锁，满载时先在最多 8 个候选中淘汰较久未用的空闲项，必要时再扫描。正在使用、刷新或加载的条目受保护。`IdleLifetime` 默认 15 分钟，由访问触发清理。淘汰后同版本实例也可能重建。
+
+[并发方案与实测数据](docs/benchmarks/README.md)比较全局锁、商户独立锁、64 分片和主线。16 并发、256 家均匀热命中时，主线约为每秒 2,907 万次本地操作。加入模拟 HTTP 等待后，各版每秒约完成 1,016～1,021 次模拟下单。热命中场景显式缓存 5 分钟，生产选型应优先核对停用时限、工作集和存储延迟。
 
 | 观测 | 建议处理 |
 | --- | --- |
@@ -251,11 +257,11 @@ public static partial class Examples
 
 `choice.Request` 已包含有效产品和可提前确定的渠道编号，包括 ZaloPay 的 `app_trans_id`。将 `SelectedRoute` 的条件和 `SelectionFingerprint` 与预留一起保存。指纹仅用于对比交易条件，授权始终由服务端完成。发送前会复核商户、产品、金额、标识和配置端点。只轮换密钥可继续提交。原产品停用或端点变更时，处理 `PAYMENT_ROUTE_CHANGED`，不要改号重付。
 
-默认 HTTP 传输对成功和错误响应都限制为 1 MiB，按处理器解压后交给 SDK 的字节计数。可通过 `PaymentHttpOptions.MaxResponseBytes` 设置正整数。超过上限时返回 `RESPONSE_TOO_LARGE`，不保留响应正文。发送后发生此错误也要按原单核对。
+默认传输的 `PaymentHttpOptions.Timeout` 为 30 秒，覆盖读取正文。若传入的 `HttpClient.Timeout` 更短，以较短者为准。成功和错误响应都按处理器解压后交给 SDK 的字节计数，限制取 `MaxResponseBytes`（默认 1 MiB）与客户端 `MaxResponseContentBufferSize` 中较小值。超限返回 `RESPONSE_TOO_LARGE`，不保留正文。出站后超时或超限都要先核对原单。
 
 ### 预留时要存什么
 
-`SavedPayment.BeforeDispatch(choice)` 用于后续核对。若还需要在确认未出站时恢复提交，必须另存原绑定、修订、请求字段、完整路由与不透明指纹。仅保存摘要无法还原原值。
+`SavedPayment.BeforeDispatch(choice)` 用于后续查单。若还需要在确认未出站时恢复提交，必须另存原绑定、修订、请求字段、完整路由与不透明指纹。仅保存摘要无法还原原值。
 
 | 渠道 | 从准备后的 `choice.Request` 额外保留 |
 | --- | --- |
@@ -263,7 +269,7 @@ public static partial class Examples
 | ZaloPay | `r.ReturnUrl` 已包含嵌入的有效回跳地址。另存 `(r.ProviderOptions as ZaloPayPaymentOptions)?.BankCode`、所需扩展字段、实际 `app_user` 和 `app_trans_id` |
 | Airwallex | 原代收账户、稳定请求号、`CustomerId` 和产品，成功建单后补存 PaymentIntent ID |
 
-表中 `r` 指准备后的请求。恢复前确认是否已经出站。提交未发送的预留时，保留完整 `PaymentSelection`。Airwallex 非空客户字段、MoMo 非空 `ExtraData` 和 ZaloPay 的实际用户需要新版指纹。旧记录无法证明这些内容时，暂停提交，按[迁移指南](MIGRATION.md)核对。切勿删指纹重发。非空白 `Description`、非空 `Metadata`、Airwallex 的 `StatementDescriptor` 和 ZaloPay 自定义订单明细会启用 v4 指纹。原样保存这些值，元数据键的插入顺序可以变化。日志只记录允许的字段，切勿展开请求对象。
+表中 `r` 指准备后的请求。恢复前确认是否已经出站。提交未发送的预留时，保留完整 `PaymentSelection`。Airwallex 非 `null` 的 `CustomerId`、MoMo 非空 `ExtraData` 和 ZaloPay 的实际用户需要新版指纹。旧记录无法证明这些内容时，暂停提交，按[迁移指南](MIGRATION.md)核对。切勿删指纹重发。非空白 `Description`、非空 `Metadata`、Airwallex 的 `StatementDescriptor` 和 ZaloPay 自定义订单明细会启用 v4 指纹。原样保存这些值，元数据键的插入顺序可以变化。日志只记录允许的字段，切勿展开请求对象。
 
 **原单查询。** MoMo、ZaloPay 的 `Payment.PaymentAttemptId` 一旦提供，须在 `Payment.ProviderOrderId` 或顶层 `ProviderOrderId` 提供原渠道订单号，同时提供时必须一致。缺号会在 HTTP 前抛出 `ArgumentException`。旧标量入口保留业务号回退。
 
@@ -333,6 +339,8 @@ MoMo 的 `captureWallet` 和 `payWithCC` 支持 `AutoCapture = false`。查单�
 
 在构建网关或生成配置快照前设置 `options.ConfirmationStore = store`。生产环境手动确认必须提供共享的 `IMomoConfirmationStore`，缺失时返回 `MOMO_CONFIRMATION_STORE_REQUIRED`。沙箱未配置时仅在当前 Provider 实例内保存最多 4,096 笔，跨进程或重启测试也要配置共享存储。参见[单机 SQLite 示例](samples/Host/SqliteMomoConfirmationStore.cs)和[迁移步骤](MIGRATION.md#升级-momo-手动确认)。
 
+保存原单字段和决策记录。`Authorization` 是进程内凭据，重启后需要重新查单。IPN 或自行拼装的结果不能替代该凭据。
+
 把原查单结果、决策（`Capture` 扣款或 `Cancel` 取消）和独立请求号传给 `ConfirmMomoPaymentAsync`。SDK 在发送前调用 `TryReserveAsync`。重复或冲突时返回 `MOMO_CONFIRMATION_RESERVED`，应读取原记录。重启、超时或结果不明时按原单查询，示例提供 `Find` 和 `ReconcileAsync`。查到仍是授权时继续等待核对，不会自动补发。只有扣款成功才能确认成交。
 
 ```csharp
@@ -352,6 +360,8 @@ public static partial class Examples
 **兼容边界**　MoMo、ZaloPay 查单依赖渠道订单号。单独设置顶层 `ProviderTransactionId` 不校验响应流水。已有确认流水时传 `Payment.ProviderTransactionId` 和 `ExpectedAmount`。旧退款入口在 `Payment` 缺失时会把数字旧值当成成交流水，请先核实来源。新接入始终传原单的 `PaymentIdentifiers`，禁止把请求号或客户端令牌用作退款流水。
 
 先检查已有退款预留和原单归属。越南渠道需要已确认的交易号。示例假设业务退款号符合各渠道的格式，`tryReserve` 同时检查币种、原子占用可退余额并保存渠道请求号。
+
+MoMo 按 `ProviderRefundRequestId ?? IdempotencyKey ?? MerchantRefundId` 取退款请求号。预留前检查最终值满足[渠道 50 字符上限](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)，SDK 当前不检查该长度。保存 `RefundResult.Identifiers` 供查退使用。旧顶层 `ProviderRefundId` 可能是占位值 `"0"`，此时结构化字段为 `null`，不要把占位值传给查询。
 
 ```csharp
 public static partial class Examples
@@ -441,7 +451,7 @@ public static partial class Examples
 }
 ```
 
-验签后仍须核对原单、收款主体、金额与币种。以租户、环境、注册 ID 和事件 ID 去重，在一个事务中更新状态并写入履约任务。未知事件留作审计，不能触发履约。
+验签后仍须核对原单、收款主体、金额与币种。以租户、环境、注册 ID 和事件 ID 去重，另以业务订单约束履约次数。退款通知按原退款预留核对部分退款金额。应在一个事务中更新状态并写入相应任务。未知事件留作审计。
 
 ### 向支付平台应答
 
@@ -514,6 +524,8 @@ public static partial class Examples
 
 用 `IsComplete` 和 `BindingFailures` 判断结果是否完整。`GetAllAvailablePaymentMethodsAsync` 遇到首个渠道错误就抛出异常。按选中的注册把 `Category` 和 `MethodCode` 分别传给 `PreferredMethod` 和 `PaymentMethodCode`。Airwallex 收银台还需使用 `NextAction.PaymentMethodCode` 和客户端密钥。避免记录密钥或原始回调。
 
+有外部配置时，未指定商户的自动路由、枚举和跨商户聚合都需要 `IPaymentRegistrationDirectory`，缺少时返回 `MERCHANT_DIRECTORY_REQUIRED`。默认每页 100 条，授权范围最多 1,000 个候选（含非活跃记录）。报告模式每批最多并发查询 4 家，严格模式逐家查询。两者默认最多聚合 10,000 项。
+
 `Any` 自动路由会在排序前检查 MoMo 默认产品的金额限制。Airwallex 未配置 `CheckoutMethodCodes` 时，静态目录仅列出卡，未指定产品的收银台可保留开放选择。配置白名单后，唯一匹配项会写入预留，多项匹配时请明确指定产品代码。客户端按 `NextAction.PaymentMethodCode` 限制收银台选项。实时返回的 `RequiresExplicitProvider` 产品需指定注册键和产品代码，提交前会再查有效性。显式白名单仍生效。建单传 `NotifyUrl` 将在登录前被拒绝。MoMo 请求错误（如 `10`、`42`）通过 `GlobalPayException.ProviderErrorCode` 返回，`40`、`41`、`43` 及未知结果需保留原单核对。
 
 ## 在 Windows x64 上验证
@@ -530,6 +542,8 @@ $feed = "artifacts/sdk-$([guid]::NewGuid().ToString('N'))"
 ./eng/Verify-PackageRuntimes.ps1 -PackageSource $feed
 $smoke = "tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj"
 dotnet run --project $smoke -c Release
+dotnet publish $smoke -c Release -r win-x64 --self-contained false
+& ./tests/GlobalPay.AotSmokeTest/bin/Release/net8.0/win-x64/publish/GlobalPay.AotSmokeTest.exe
 dotnet publish $smoke -c Release -r win-x64 --self-contained true -p:SmokePublishMode=Trimmed -o artifacts/smoke/trim
 & ./artifacts/smoke/trim/GlobalPay.AotSmokeTest.exe
 dotnet publish $smoke -c Release -r win-x64 --self-contained true -p:SmokePublishMode=NativeAot -o artifacts/smoke/aot

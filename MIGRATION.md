@@ -1,8 +1,16 @@
 # GlobalPay SDK 2.x 迁移指南
 
+| 当前接入 | 建议先做的检查 |
+| --- | --- |
+| 1.x | 先完成[网关迁移和历史归属核对](#从-1x-升级到-200)，再应用下节的 2.1 变更 |
+| 2.0.0 | 对照[预览版检查表](#本次预览版升级检查)核对配置、支付、授权、回调和在途退款 |
+| 早期 2.1 预览版 | 优先盘点[未发送预留](#从旧的-21-预览版迁移预留)、[MoMo 确认记录](#升级-momo-手动确认)和[中断的退款查询](#复核中断的退款查询) |
+
+升级时统一实际引用的包版本。库提供 `net462`、`netstandard2.0`、`net8.0` 三套程序集。.NET 6 宿主选择 `netstandard2.0`，.NET 10 宿主选择 `net8.0`。可用[包消费脚本](eng/Verify-PackageRuntimes.ps1)验证宿主加载的程序集和运行结果。
+
 ## 从 2.0 升级到 2.1 预览版
 
-`IPaymentGateway` 未增加必实现成员。原有按条件路由、按绑定提交和渠道编号助手保留。按键准备和按选择提交是扩展方法，需要重新编译才能在代码里使用。先统一升级引用的包，再按下面的顺序迁移。所有操作均由应用授权，Controller、存储、对账与履约留在宿主。
+[IPaymentGateway](src/GlobalPay.Core/Abstractions/IPaymentGateway.cs)相对 2.0 未增加必实现成员。原有按条件路由、按绑定提交和渠道编号助手保留。[按键准备和按选择提交](src/GlobalPay.Core/Merchants/PaymentPreparation.cs)是扩展方法，需要重新编译才能调用。Controller、授权、持久化、对账与履约由宿主负责。
 
 1. **补齐元数据。** 在 `GetRevisionAsync` 和目录分页中用渠道的 `Describe(options)` 构造描述符。同一修订的产品设置、默认回跳与通知地址须和 `LoadAsync` 返回的快照一致。按需读取生成摘要所需的配置，无需读取凭据。只做管理或验签的 Airwallex 注册可在无密钥投影上使用 `with { SupportsPayments = false, Methods = Array.Empty<AvailablePaymentMethod>() }`。手写旧描述符缺少 `Preparation` 时，新按键重载在预留前返回 `MERCHANT_CONFIG_INVALID`。旧条件重载仍能返回未准备的请求，不提供预留指纹保证。
 2. **准备原单。** 按[中文示例](README.zh-CN.md)用 `ResolveBindingAsync(scope, key, request, ct)` 取得绑定、修订和有效请求。保存稳定编号、精确金额、产品、路由条件与 `SelectionFingerprint`。事务提交后调用 `CreatePaymentAsync(choice, ct)`。不要再替换选定请求中的编号。ZaloPay 已生成或检查 `app_trans_id`，退款用 `PrepareZaloPayRefundAsync` 一次生成并校验 `m_refund_id`。跨日只按原号核对。
@@ -19,6 +27,7 @@
 | --- | --- |
 | Airwallex 验签 | 固定和外部配置均需订阅密钥、预期账户（优先 `WebhookAccountId`，否则 `OnBehalfOfAccountId`）和正的 `WebhookTimestampTolerance`。仅提供密钥也会启用验签。只做支付且不接收回调的服务可显式设 `EnableWebhooks = false` |
 | API 传输 | SDK 默认客户端和 DI 命名客户端都关闭自动重定向和 Cookie。自备客户端或传输要自行应用相同策略。固定支付注册的 `CustomBaseUrl` 须为可信的 HTTPS 绝对地址，不能包含用户信息、查询或片段。宿主控制允许的域名。外部配置仍禁止覆盖主机 |
+| 超时与正文大小 | 默认传输的 `PaymentHttpOptions.Timeout` 为 30 秒，覆盖响应正文，较短的客户端超时优先。`MaxResponseBytes` 要求正数，默认 1 MiB，与 `HttpClient.MaxResponseContentBufferSize` 取较小值。成功和错误响应均按解压后读到的字节计数。`RESPONSE_TOO_LARGE` 保留 HTTP 状态码，正文为空。出站后结果不明时先核对原单 |
 | 自动路由 | `Any` 在商户排序前检查 MoMo 默认产品的金额限制。显式指定产品或商户时不回退。Airwallex 白名单仅有一个匹配产品时自动固定，有多个时请指定代码，前端按 `NextAction.PaymentMethodCode` 限制收银台 |
 | 支付状态 | Airwallex 的 `Amount` 仍为意图金额。`CapturedAmount` 表示实扣，缺失时为 `null`。创建、查单和支付通知均保留渠道原码。`SUCCEEDED` 但实扣缺失或不等于订单金额时返回 `Pending`。核对历史部分扣款，暂停自动履约，禁止据此重扣。退款额度按已核实的实扣与历史退款计算 |
 | MoMo 两步支付 | `AutoCapture = false` 仅适用于 `captureWallet` 和 `payWithCC`。查单时传入含原绑定的 `Payment`、渠道订单号和 `ExpectedAmount`。需同时得到 `Authorized`（`9000`）及 `PaymentResult.Authorization`。保存决策和独立请求号，传原查单结果给 `ConfirmMomoPaymentAsync`。建单结果和手工拼装的结果无法确认。重启或超时先重新查原单，禁止换号重试或改为相反操作 |
@@ -29,6 +38,14 @@
 - Airwallex 创建和查询退款时核对元数据、请求号、支付意图、关联账户和金额。支付意图与退款对象显式返回的 `connected_account_id` 必须匹配原代收账户。事件账户和代收账户不同且归属不明时，按[账户核对规则](docs/webhook-architecture.md#airwallex-支付与退款账户核对)转查单或查退。升级前用实际订阅版本的支付和退款样本验证账户字段。
 - MoMo 提交退款和查退的匹配明细中，金额缺失或为 `null` 仅允许出现在非成功结果中。显式非正金额或与预留不符时，即使状态为失败，也会抛出 `PaymentProtocolException`。内部的 `MomoRefundConflictException` 保留观测金额、有效退款流水及状态码。不要仅凭观测状态释放额度。
 - ZaloPay 查退响应没有金额或金额为 `null` 时仍可读取状态，金额为零、负数或与预留不符时抛出 `PaymentProtocolException`。发生编号或金额冲突时，`InnerException` 为 `ZaloPayRefundConflictException`。
+
+**MoMo 退款编号迁移**
+
+1. 提交退款时，`ProviderRefundRequestId ?? IdempotencyKey ?? MerchantRefundId` 决定最终请求号。前两项同时提供时必须一致。[官方退款接口](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)将 `requestId` 限制为 50 个字符。[请求校验](src/GlobalPay.Core/Models/PaymentContracts.cs)检查冲突和空白，未限制长度。宿主在预留前校验最终值，已发出请求的编号必须原样保留。
+2. 保存 [RefundIdentifiers](src/GlobalPay.Core/Models/TransactionIdentifiers.cs)。失败结果的旧顶层 `RefundResult.ProviderRefundId` 可能为 `"0"`，结构化字段此时为 `null`。不要把占位值写入查退请求。若已有正数退款流水，后续响应缺失该字段时保留已知值。
+3. [查退](src/GlobalPay.Providers.Momo/MomoRefundQuery.cs)以原商户退款号定位订单，再校验对应明细。查询报文的请求号由 SDK 另行生成。只看到查询成功但缺少匹配项时继续保留额度。
+
+**ZaloPay 付款查询与退款查询分开判断。** [付款查询](src/GlobalPay.Providers.ZaloPay/ZaloPayPaymentProvider.cs)中 `return_code=1` 却仍标记 `is_processing` 会触发协议异常。对于 `return_code=2`，子码 `-54` 映射为过期，`-332`、`-333` 映射为失败，其余保留待核对。查退使用独立的状态映射，跨日保留预留时的完整 `m_refund_id`。
 
 **使用 SQLite 示例的宿主**可先在现有库执行只读检查。生产系统如将同一收款主体映射到多个注册，应按真实收款主体和环境定义唯一范围。
 
@@ -46,6 +63,9 @@ HAVING COUNT(*) > 1;
 
 使用 SQLite 配置示例的节点应先运行 `Initialize` 创建通知游标表。节点 ID 在重启时保持稳定，同时运行的网关各用独立 ID。状态读取始终走主库，按[部署与失效验收](docs/dynamic-multi-merchant.md#部署与失效验收)核验通知、缓存过期与副本滞后。SDK 不提供跨进程消息总线。
 
+- 列表、自动路由和聚合需要 `IPaymentRegistrationDirectory`。切换到 `Draining` 前保存旧单和回调的绑定。该状态允许原单操作和 MoMo 授权决策，不能通过 `GetRegistrationAsync` 重新获取绑定。见[状态表](docs/dynamic-multi-merchant.md#商户状态与失败处理)。
+- 正数 `MetadataLifetime` 允许旧配置短时生效。显式失效历史独立保留最多 `MaxEntries` 个地址的版本下限，重启后依赖权威源。用[并发实测与复现脚本](docs/benchmarks/README.md)比较容量、命中、频繁淘汰和模拟回源次数。不要直接套用热缓存测试中的 5 分钟有效期。
+
 测试工程使用 `Microsoft.Data.Sqlite` 10.0.16 和 `SQLitePCLRaw.bundle_e_sqlite3` 3.0.5，并直接检查运行中的 SQLite 版本。复制宿主示例时请独立检查自己的依赖和实际加载版本，参考 [GHSA-2m69-gcr7-jv3q](https://github.com/advisories/GHSA-2m69-gcr7-jv3q)。五个 SDK 包均不引入 SQLite。
 
 ### 复核中断的退款查询
@@ -57,19 +77,23 @@ HAVING COUNT(*) > 1;
 
 ### 升级 MoMo 手动确认
 
+先恢复原 `PaymentIdentifiers`，传入原绑定、渠道订单号和 `ExpectedAmount` 查单。授权阶段尚无成交流水，`Payment.ProviderTransactionId` 和 `Payment.AccountId` 必须为 `null`。核对渠道、合作伙伴号、注册键、环境、授权号及金额后，SDK 才会签发进程内的 `PaymentResult.Authorization`。仅有 `9000`、数字请求号或 IPN 都不足以执行指令。重启后重新查单，不能从数据库反序列化该凭据。
+
 1. 暂停旧实例的手动确认，盘点已经发出和仍待核对的命令，保留原决策和请求号。升级前把这些记录导入共享存储。缺少证据的历史授权保持冻结，先按原单核对。空库无法识别旧版本已经发送的指令。
-2. 将 `IMomoConfirmationStore` 的实现赋给所有固定和动态注册的 `MomoOptions.ConfirmationStore`。生产环境缺少存储时，手动确认会在出站前返回 `MOMO_CONFIRMATION_STORE_REQUIRED`。自动扣款和查单无需该存储。沙箱默认保护仅在单个 Provider 生命周期内有效，达到 4,096 笔时停止新增。
+2. 将 [IMomoConfirmationStore](src/GlobalPay.Providers.Momo/IMomoConfirmationStore.cs) 的实现赋给所有固定和动态注册的 `MomoOptions.ConfirmationStore`。生产环境缺少存储时，手动确认会在出站前返回 `MOMO_CONFIRMATION_STORE_REQUIRED`。自动扣款和查单无需该存储。沙箱默认保护仅在单个 Provider 生命周期内有效，达到 4,096 笔时停止新增。
 3. 存储按环境和实际合作伙伴号分别保证渠道订单号、授权号和确认请求号唯一。持久化完整原绑定、原支付标识、金额、动作和请求号，对重复和冲突返回 `false`。只有首次成功提交事务才能返回 `true`。配置轮换和同一商户的不同注册名必须访问同一份记录。禁止在 HTTP 期间持有数据库事务。
 4. [SQLite 示例](samples/Host/SqliteMomoConfirmationStore.cs)适用于同机共享数据库。部署时运行 `new SqliteMomoConfirmationStore(path).Initialize()`，运行期各进程指向同一文件。多机使用带唯一约束的权威数据库。只允许经服务端授权的任务调用 `Find(binding, providerOrderId)` 和 `ReconcileAsync(gateway, binding, providerOrderId, ct)`。重启后重新查单，凭据不落库。
 5. 收到 `MOMO_CONFIRMATION_RESERVED`、超时、进程中断或完成写入失败时，沿用原记录查询。查到状态与原决策匹配且金额和流水一致才写终态。相反终态、缺少证据和授权长期未变化需要人工核对。提交后、出站前崩溃也会保留 `Pending`，没有自动解锁或补发。不得清库或换号重试。
 
+[确认实现](src/GlobalPay.Providers.Momo/MomoConfirmation.cs)先认领当前授权对象，再调用 `TryReserveAsync`，持久化成功后才允许发送。只有确认成功的扣款或取消才调用 `CompleteAsync`。新的查单对象仍受原决策约束。用[并发决策测试](tests/GlobalPay.UnitTests/MomoDecisionTests.cs)和[进程重启测试](tests/GlobalPay.UnitTests/MomoDecisionProcessTests.cs)核对宿主实现。
+
 ### 从旧的 2.1 预览版迁移预留
 
-此次变更保持 `IPaymentGateway`、注册方式和 `SelectionFingerprint` 的 44 个 Base64 字符长度。只改变有新增交易条件的渠道。应用把指纹作为不透明值原样存取，不能截断、补齐或根据当前默认值重算。
+[指纹实现](src/GlobalPay.Core/Merchants/PaymentPreparation.cs)按交易实际包含的字段选用格式，优先级为 v4、v3、v2、v1。只有不涉及高版本条件时才使用下一种格式。没有订单明细和关联字段时，存在渠道条件用 v2，否则用 v1。各版本均为 44 个 Base64 字符。应用应原样保存，不按长度判断版本，不根据今天的默认值补算。
 
 **v4 适用范围**　三个渠道有非空白 `Description` 或非空 `Metadata` 时都使用 v4。按原值保存，元数据键按序号排序后逐项编码，空字典和未提供相同。Airwallex 显式提供 `StatementDescriptor`（包括空字符串）、ZaloPay 提供非默认 `ItemsJson`、自定义 `EmbedDataJson` 字段或 `ExplicitAppTimeMs` 时也使用 v4。含自定义字段的 JSON 要保存完整原文。只含回跳或支付偏好的嵌入数据仍可用已固定的路由和地址恢复。无上述新增字段时遵循下表。
 
-| 原预留 | 恢复与提交规则 |
+| 未触发 v4 时的原预留 | 恢复与提交规则 |
 | --- | --- |
 | Airwallex | 原 `CustomerId` 为 `null` 时保留原格式。提供了客户字段时使用 v3。必须从原记录核对客户信息，不能用字段缺失推断原值为空。旧预留未固定产品且当前商户有白名单时返回 `PAYMENT_ROUTE_CHANGED`，确认从未发送后再按下文重新准备 |
 | 没有额外条件的旧渠道 | 仅轮换凭据且有效条件不变时仍可提交 |
@@ -92,7 +116,7 @@ v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧
 
 ### 版本与回退
 
-`./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` 在空目录导出已测试的五个包。CI 使用 `2.1.0-preview.<运行号>.<重跑序号>`，本地验证使用独立随机后缀，直接 `dotnet pack` 的 `preview.local` 只供开发。保留历史 `2.0.0` 包。正式版本尚未发布。默认 2.x 比较基线为 `5ad9591`，可用 `-V2Baseline 0741cbc` 复核更早的 2.0.0。保留基线提交的完整历史，若采用压缩合并，需先将基线保存在长期可达的引用中。
+`./eng/Verify-Packages.ps1 -OutputDirectory artifacts/sdk` 在空目录导出已测试的五个包。CI 使用 `2.1.0-preview.<运行号>.<重跑序号>`，本地验证使用独立随机后缀，直接 `dotnet pack` 的 `preview.local` 只供开发。保留历史 `2.0.0` 包。仓库默认生成预览版本。默认 2.x 比较基线为 `5ad9591`，可用 `-V2Baseline 0741cbc` 复核更早的 2.0.0。保留基线提交的完整历史，若采用压缩合并，需先将基线保存在长期可达的引用中。
 
 先按商户执行沙箱支付、延迟通知、跨日核对、退款和轮换演练。回退先停新单，保留已创建的编号、预留和事件去重记录。旧程序不能处理新增状态时，由原版本继续服务在途订单。
 
@@ -167,7 +191,6 @@ v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧
 - 支付专用回调接口收到有效退款或不支持的事件会抛出 `NonPaymentWebhookException`。订阅多种事件的实例使用 `IWebhookNotificationProvider` 分类。退款事件按原支付编号及退款流水更新退款。已验签且不支持的事件记录后按协议确认。
 - 路由先筛选再按优先级数值升序、注册键顺序选择。多环境或同渠道多商户有歧义时需指定范围。展示列表中的 `RequiresExplicitProvider` 表示必须指定商户。Airwallex 静态目录默认仅列卡，可通过 `CheckoutMethodCodes` 限制收银台产品。动态方式以实时查询结果为准。客户端须将 `NextAction.PaymentMethodCode` 传给收银台。
 - MoMo 和 ZaloPay 的国际卡、国内卡分别使用 `EnableInternationalCard`、`EnableDomesticCard`。MoMo 的默认请求类型也可显式启用对应产品。ATM 卡归类为卡支付。ZaloPay 网关会在签名前合并回跳地址和支付选项。只有商户已签约并通过沙箱验证后才打开旧 `CC`、`ATM` 的 `EnableLegacyCardBankCodes`。
-- 默认传输新增 `PaymentHttpOptions.MaxResponseBytes`，默认 1 MiB，要求大于零。实际采用此值和 `HttpClient.MaxResponseContentBufferSize` 中较小者，按处理器解压后读到的字节数限制。超限抛出 `PaymentApiException`，错误码 `RESPONSE_TOO_LARGE`，保留 HTTP 状态码，正文为空。请求超时覆盖响应读取。自定义传输自行执行相同保护。
 - DI 使用短生命周期命名客户端。独立构建器在 .NET 8 使用两分钟的池内连接生命周期。.NET Framework 端点的 `ConnectionLeaseTimeout` 由宿主评估。诊断钩子仅提供服务源地址及关联号、耗时、状态等摘要。异常中的原始响应可能含敏感信息，避免直接记录。
 
 ### 验证与回退
@@ -182,5 +205,5 @@ v1 是 32 字节摘要。v2 至 v4 是版本字节加完整 SHA-256 摘要。旧
 - [MoMo 确认与取消](https://developers.momo.vn/v3/docs/payment/api/payment-api/confirm/)和[退款查询](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)对应 `MomoConfirmationTests` 和 `MomoRefundQueryTests`。
 - [MoMo 状态码](https://developers.momo.vn/v3/docs/payment/api/result-handling/resultcode/)、[查单](https://developers.momo.vn/v3/docs/payment/api/payment-api/query/)和[退款](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/)对应 `MomoProtocolTests`。
 - [ZaloPay 建单](https://docs.zalopay.vn/docs/specs/order-create/)、[退款](https://docs.zalopay.vn/docs/specs/order-refund/)、[退款查询](https://docs.zalopay.vn/docs/specs/order-query-refund/)和[子状态码](https://docs.zalopay.vn/docs/developer-tools/knowledge-base/status-codes/)对应 `ZaloPayMethodsTests` 和 `ZaloPayRefundTests`。
-- [Airwallex 投递规则](https://www.airwallex.com/docs/developer-tools/webhooks/webhooks-overview)、[支付及退款通知](https://www.airwallex.com/docs/developer-tools/webhooks/listen-for-webhook-events/online-payments)、[平台代收](https://www.airwallex.com/docs/payments-for-platforms/airwallex-gateway/process-payments-and-manage-funds/collect-payments-on-behalf-of-connected-accounts)和[配置分页](https://www.airwallex.com/docs/api/payments/config/payment_method_types)对应账户、回调及分页测试。
+- [Airwallex 投递规则](https://www.airwallex.com/docs/developer-tools/webhooks/webhooks-overview)、[支付意图与事件](https://www.airwallex.com/docs/api/payments/payment_intents)、[通知报文](https://www.airwallex.com/docs/developer-tools/webhooks/listen-for-webhook-events#webhook-payload)、[平台代收](https://www.airwallex.com/docs/payments-for-platforms/airwallex-gateway/process-payments-and-manage-funds/collect-payments-on-behalf-of-connected-accounts)和[配置分页](https://www.airwallex.com/docs/api/payments/config/payment_method_types)对应账户、回调及分页测试。
 - [固定摘要向量](tests/GlobalPay.UnitTests/OfficialSignatureAndMoneyTests.cs)用 Node.js 的 HMAC-SHA256 独立计算，保留原字段拼接断言。示例密钥和离线报文仅用于测试。

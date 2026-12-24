@@ -2,9 +2,11 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+[Quickstart](samples/MomoQuickstart/Checkout.cs) · [Merchant architecture](docs/dynamic-multi-merchant.md) · [Select and reserve](#select-reserve-submit-and-query) · [Refunds](#refunds-and-reconciliation-across-dates) · [Webhooks](docs/webhook-architecture.md) · [Concurrency benchmarks](docs/benchmarks/README.md) · [Verification](#verify-on-windows-x64)
+
 Inject **`IPaymentGateway`** to use Airwallex, MoMo and ZaloPay. Register merchants at startup, load configuration from a database on demand or combine both sources. The same gateway handles checkout, queries, refunds and notifications.
 
-**Upgrading from 1.x requires source changes and recompilation.** See the [migration guide](MIGRATION.md), [architecture](docs/dynamic-multi-merchant.md) and [compatibility review](docs/payment-gateway-v2-impact.md) in Chinese. All five packages include assemblies for .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8.
+**Upgrading from 1.x requires source changes and recompilation.** From 2.0 or an earlier preview, first review unsent reservations, pending refunds and manual authorizations. See the [migration guide](MIGRATION.md) and [compatibility review](docs/payment-gateway-v2-impact.md) in Chinese. All five packages include assemblies for .NET Framework 4.6.2, .NET Standard 2.0 and .NET 8.
 
 **.NET 6 and .NET 10 applications** can reference the same NuGet packages. The [Windows x64 tests](eng/Verify-PackageRuntimes.ps1) verify that .NET 6.0.36 uses `netstandard2.0` and .NET 10 uses `net8.0`, including Native AOT on .NET 10. Microsoft [ended support for .NET 6](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core) on November 12, 2024. Choose a supported runtime for new deployments.
 
@@ -185,7 +187,9 @@ Resolve the gateway and run `await gateway.ValidateConfigurationAsync(ct)` at st
 | `LoadAsync` | Match the full binding and expected revision. Return `null` when the revision changed. Resolve secret references here and create the typed configuration snapshot. |
 | Optional `IPaymentRegistrationDirectory.GetPageAsync` | Supply authorized pages with a consistent snapshot ID for routing, listing and aggregation. Explicit keys work without a directory. |
 
-See the [SQLite Airwallex store](samples/Host/SqliteAirwallexStore.cs) and [multi-process test](tests/GlobalPay.UnitTests/MerchantProcessTests.cs). The sample stores versioned secret references and disables webhooks. By default, each external operation checks the current revision and reuses the provider and token for the same revision. Increment the revision on changes and call `IMerchantCacheInvalidator.Invalidate(address, revision)` on every node after commit. A positive `MetadataLifetime` permits temporary staleness. `Draining` stops new payments while keeping existing orders serviceable. `Revoked` blocks use of the credentials.
+See the [SQLite Airwallex store](samples/Host/SqliteAirwallexStore.cs) and [multi-process test](tests/GlobalPay.UnitTests/MerchantProcessTests.cs). The sample stores versioned secret references and disables webhooks. Increment the revision on changes and call `IMerchantCacheInvalidator.Invalidate(address, revision)` on every node after commit.
+
+**Save the binding before draining a registration.** `GetRegistrationAsync` and `ListRegistrationsAsync` return only active registrations. Draining stops new orders, method queries and subscription administration. The original binding still supports queries, refunds, refund lookups, verification and decisions on existing MoMo holds. Revocation blocks use of those credentials.
 
 Build each descriptor with the channel's `Describe(options)`. Project the effective products, limits and callback settings from non-secret data. Resolve credentials only inside `LoadAsync`. Migrate handwritten descriptors to `Describe` first. By-key reservation reports `MERCHANT_CONFIG_INVALID` if preparation rules are missing.
 
@@ -199,7 +203,7 @@ With the default `MetadataLifetime = 0`, an explicit key and no retries or concu
 | Query by original binding or submit a MoMo refund | 1 | 0 on a hit |
 | Prepare and submit a ZaloPay refund | 2 | 0 on a hit |
 
-`MaxConcurrentMetadataReads` covers point reads and directory pages. `MaxConcurrentLoads` independently limits full reads. Each defaults to 16 per gateway. `LoadTimeout` includes queueing. Use `OnStoreReadCompleted` to track the read kind, whether it started, queue time, total elapsed time and error code.
+`MaxConcurrentMetadataReads` covers point reads and directory pages. `MaxConcurrentLoads` independently limits full reads. Each defaults to 16 per gateway. `LoadTimeout` defaults to 10 seconds including queue time. A store that ignores cancellation holds its permit until the underlying read finishes. Use `OnStoreReadCompleted` to track the read kind, whether it started, queue time, total elapsed time and error code.
 
 Use `RecoverAsync` with the original binding even if the active route changed. Immediate revocation requires both per-operation checks and authoritative reads. A cold or evicted entry cannot rely on a lagging replica. With a positive lifetime, deliver committed changes to every node. A missed event can leave the previous revision usable until expiry. See the [deployment checks](docs/dynamic-multi-merchant.md#部署与失效验收) in Chinese.
 
@@ -207,7 +211,9 @@ Use `RecoverAsync` with the original binding even if the active route changed. I
 
 Explicit invalidations retain a separate revision floor for up to `MaxEntries` addresses across provider eviction. Always check the authoritative source after restart or when notification history rolls over. In the SQLite sample, give each gateway a unique stable node ID and call `ApplyPendingChanges` until the cursor stops advancing.
 
-`MaxEntries` defaults to 1,024 distinct tenant, environment and registration key combinations per gateway. At capacity the cache favors older idle entries among up to eight candidates. It scans for another victim if sampling fails. Active reads and loads stay pinned. Idle sweeps still run on access at `IdleLifetime` intervals. Eviction can recreate a provider at the same revision. Size the cache for the working set and available memory.
+`MaxEntries` defaults to 1,024 distinct tenant, environment and registration key combinations per gateway. Each address has its own lock. At capacity the cache favors older idle entries among up to eight candidates and scans if sampling fails. Active users, refreshes and loads keep their entries. Access triggers idle sweeps at `IdleLifetime` intervals (15 minutes by default). Eviction can recreate a provider at the same revision.
+
+The [offline comparison](docs/benchmarks/README.md) covers a global lock, per-address locks, 64 stripes and the main branch. With 16 workers spread across 256 warm merchants, the main build completed about 29.1 million local operations per second. With simulated HTTP latency the variants completed about 1,016–1,021 checkouts per second. Warm scenarios explicitly cache metadata for five minutes. Size your deployment using its revocation deadline, working set and store latency.
 
 | Signal | How to use it |
 | --- | --- |
@@ -253,7 +259,7 @@ Persist the returned `Identifiers`. Recover the original binding for queries and
 
 The prepared `choice.Request` contains the effective product and all IDs known before submission, including ZaloPay's `app_trans_id`. Persist the `SelectedRoute` criteria and `SelectionFingerprint` with the reservation. The fingerprint compares terms. Authorization stays on the server. The gateway checks the merchant, product, amount, IDs and configured endpoints before sending. Credential-only rotation is supported. Handle `PAYMENT_ROUTE_CHANGED` if the product is disabled or an endpoint changes. Never pay again under a new ID to resolve an uncertain outcome.
 
-The default HTTP transport limits both successful and error responses to 1 MiB after handler decompression. Set `PaymentHttpOptions.MaxResponseBytes` to a positive byte count to change it. `RESPONSE_TOO_LARGE` has no raw body. Reconcile the original order if this occurs after submission.
+The default transport applies `PaymentHttpOptions.Timeout` (30 seconds) through body reads. A shorter `HttpClient.Timeout` takes precedence. For both success and error responses the byte limit after handler decompression is the smaller of `MaxResponseBytes` (1 MiB by default) and the client's `MaxResponseContentBufferSize`. `RESPONSE_TOO_LARGE` retains no raw body. Reconcile the original order after a timeout or limit error following dispatch.
 
 ### What to reserve
 
@@ -335,6 +341,8 @@ MoMo accepts `AutoCapture = false` for `captureWallet` and `payWithCC`. Query wi
 
 Set `options.ConfirmationStore = store` before building the gateway or creating a configuration snapshot. Live manual confirmation requires a shared `IMomoConfirmationStore`. Missing configuration raises `MOMO_CONFIRMATION_STORE_REQUIRED`. The sandbox fallback holds up to 4,096 decisions per provider instance. Use a shared store for process and restart tests. See the [single-host SQLite sample](samples/Host/SqliteMomoConfirmationStore.cs) and [migration guide](MIGRATION.md#升级-momo-手动确认).
 
+Persist the original order fields and decision record. The provider issues `Authorization` in memory after verifying the hold. Query again after restart. Neither an IPN nor a reconstructed result supplies that authority.
+
 Pass the unchanged query result, one decision (`Capture` or `Cancel`) and a distinct request ID to `ConfirmMomoPaymentAsync`. The SDK calls `TryReserveAsync` before dispatch. On `MOMO_CONFIRMATION_RESERVED`, read the original record. After restart, timeout or uncertain response, query the original order. The sample exposes `Find` and `ReconcileAsync`. A continuing hold stays pending without a resend. Only a successful capture establishes a settlement.
 
 ```csharp
@@ -354,6 +362,8 @@ public static partial class Examples
 **Compatibility**　MoMo and ZaloPay query by channel order ID. The top-level `ProviderTransactionId` alone does not check the returned settlement. Supply `Payment.ProviderTransactionId` when known and include `ExpectedAmount`. Legacy refunds without `Payment` treat a numeric legacy value as a settlement ID. Verify the source first. New integrations should pass the original `PaymentIdentifiers` and keep request IDs and checkout tokens out of settlement fields.
 
 First check for a prior reservation and verify ownership of the original payment. The Vietnamese channels require a confirmed transaction ID. The example assumes channel-compatible refund references. The reservation callback verifies currency, atomically reserves refundable funds and saves the request ID.
+
+MoMo takes the refund request ID from `ProviderRefundRequestId ?? IdempotencyKey ?? MerchantRefundId`. Check the final value against the [50-character limit](https://developers.momo.vn/v3/docs/payment/api/payment-api/refund/) before reservation. The SDK currently leaves that length check to the host. Save `RefundResult.Identifiers` for lookup. If the legacy top-level `ProviderRefundId` is the placeholder `"0"`, the structured field is null. Omit the placeholder from queries.
 
 ```csharp
 public static partial class Examples
@@ -443,7 +453,7 @@ public static partial class Examples
 }
 ```
 
-After verification, check the original order, account, amount and currency. Deduplicate by tenant, environment, registration ID and event ID. Record the state transition and fulfillment task in one transaction. Keep unknown events for audit only.
+After verification, check the original order, account, amount and currency. Deduplicate by tenant, environment, registration ID and event ID. Independently enforce one fulfillment per business order. Compare partial refunds to the refund reservation. Record each transition and any resulting work in one transaction. Keep unknown events for audit only.
 
 ### Acknowledging a delivery
 
@@ -516,6 +526,8 @@ public static partial class Examples
 
 Inspect `IsComplete` and `BindingFailures`. `GetAllAvailablePaymentMethodsAsync` stops at the first channel error. Use the selected registration's `Category` and `MethodCode` as `PreferredMethod` and `PaymentMethodCode`. Pass `NextAction.PaymentMethodCode` and the client secret to Airwallex checkout. Keep secrets and raw callbacks out of logs.
 
+With an external store, routing without a key, listing and cross-merchant aggregation require `IPaymentRegistrationDirectory`. Otherwise they fail with `MERCHANT_DIRECTORY_REQUIRED`. Defaults are 100 entries per page and 1,000 authorized candidates including inactive registrations. Reports query up to four merchants per batch. Strict aggregation queries one at a time. Both default to a limit of 10,000 methods.
+
 For `Any`, the router checks MoMo's default product limits before ranking merchants. With no Airwallex `CheckoutMethodCodes` configured, the static catalog advertises cards and an unspecified checkout can remain open. With an allowlist, a single matching product is saved automatically. Specify a product code when several match. Apply `NextAction.PaymentMethodCode` in the client checkout. For live products marked `RequiresExplicitProvider`, specify the registration key and product code. The provider checks current availability before creating the intent. An explicit allowlist remains binding. Order-level `NotifyUrl` is rejected before login. MoMo request errors such as `10` and `42` surface through `GlobalPayException.ProviderErrorCode`. Reconcile codes `40`, `41`, `43` and unknown outcomes against the original order.
 
 ## Verify on Windows x64
@@ -532,6 +544,8 @@ $feed = "artifacts/sdk-$([guid]::NewGuid().ToString('N'))"
 ./eng/Verify-PackageRuntimes.ps1 -PackageSource $feed
 $smoke = "tests/GlobalPay.AotSmokeTest/GlobalPay.AotSmokeTest.csproj"
 dotnet run --project $smoke -c Release
+dotnet publish $smoke -c Release -r win-x64 --self-contained false
+& ./tests/GlobalPay.AotSmokeTest/bin/Release/net8.0/win-x64/publish/GlobalPay.AotSmokeTest.exe
 dotnet publish $smoke -c Release -r win-x64 --self-contained true -p:SmokePublishMode=Trimmed -o artifacts/smoke/trim
 & ./artifacts/smoke/trim/GlobalPay.AotSmokeTest.exe
 dotnet publish $smoke -c Release -r win-x64 --self-contained true -p:SmokePublishMode=NativeAot -o artifacts/smoke/aot

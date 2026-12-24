@@ -1,6 +1,16 @@
 # Webhook 方案评审 · 平台差异、兼容性与实施顺序
 
-**评审日期 2026-12-13，基线 `0741cbc`（2.0.0），订阅扩展 `a74e9cb`。** 配套[整体设计与调用方示例](webhook-architecture.md)。下文记录当时的原包实测和扩展验证结果。2.1 预览版已增加独立管理或验签部署、订单级通知地址校验和预留条件检查，最新行为见[迁移指南](../MIGRATION.md)。
+**适用范围**　原评审日期为 2026-12-13，基线 `0741cbc`（2.0.0），订阅扩展 `a74e9cb`。第 4 节的 18 项检查和第 5 节的 129 项测试是历史记录。下面列出升级到 2.1 预览版时需要复核的行为。接入步骤见[回调架构](webhook-architecture.md)和[迁移指南](../MIGRATION.md)。
+
+## 2.1 预览版复核
+
+| 检查点 | 现行规则 | 验证依据 |
+| --- | --- | --- |
+| Airwallex 订单地址 | 建单不接受 `NotifyUrl`。保留买家回跳 `ReturnUrl`。迁移时删除通用模板里的通知地址 | [渠道实现](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentProvider.cs) |
+| 管理和验签 | 两类服务可以省略支付密钥。管理需要显式注册、管理凭据和活跃商户。验签需要订阅密钥、预期账户及正时间容差 | [订阅测试](../tests/GlobalPay.UnitTests/AirwallexSubscriptionTests.cs) |
+| 账户归属 | 外层事件账户与对象代收账户分别核对。跨账户支付事件必须有匹配的 `connected_account_id`。退款也可由对象的 `account_id` 证明。多个字段同时出现时逐一核对 | [签名与账户测试](../tests/GlobalPay.UnitTests/AirwallexWebhookTests.cs) |
+| 可履约状态 | Airwallex 成功意图还需足额实扣。MoMo 的授权 IPN 不产生手动确认凭据。ZaloPay 验签后按原 `app_trans_id` 和已确认交易号核对 | [实扣测试](../tests/GlobalPay.UnitTests/AirwallexAmountTests.cs)、[授权测试](../tests/GlobalPay.UnitTests/MomoConfirmationTests.cs)、[渠道测试](../tests/GlobalPay.UnitTests/ZaloPayOrderTests.cs) |
+| 接口边界 | 一次验证只处理一个原绑定。SDK 未提供验签后自动选择多商户的入口，仍由宿主确认授权、持久化、去重和应答 | [网关入口](../src/GlobalPay.Core/Gateway/PaymentGateway.cs) |
 
 ## 1. 评审结论
 
@@ -9,7 +19,7 @@
 | 决策 | 评审意见 | 对使用者的影响 |
 | --- | --- | --- |
 | 交易服务继续注入一个 `IPaymentGateway` | 通过 | 保留 2.0 已有调用。收银台不必知道订阅 ID、密钥或渠道应答格式 |
-| 每笔订单统一设置 `NotifyUrl` | 不通过 | Airwallex 不消费这个字段，外部 MoMo、ZaloPay 会拒绝不同地址。统一使用原单的业务接收方 |
+| 每笔订单统一设置 `NotifyUrl` | 不通过 | Airwallex 在 2.1 拒绝这个字段，外部 MoMo、ZaloPay 会拒绝不同地址。统一使用原单的业务接收方 |
 | 所有平台都实现同一套订阅增删改查 | 不通过 | 订单通知、手工后台设置和 API 订阅的可执行操作不同。配置页面按能力与权限展示 |
 | SDK 提供 Controller、自动挂载路由或新增 ASP.NET Core 包 | 不纳入 | 客户复用现有 HTTP 入口。仓库可提供独立示例，同一处理函数可以服务多个商户 |
 | SDK 要求实现收件箱、订单仓储或事件分发接口 | 不纳入 | 调用方沿用自己的幂等和持久化方案，不增加接入依赖 |
@@ -25,7 +35,7 @@
 
 | 产品 | 地址与管理方式 | 身份与验签 | 成功应答及补偿 |
 | --- | --- | --- | --- |
-| Airwallex PaymentIntent | [建单](https://www.airwallex.com/docs/api/payments/payment_intents/create)中的 `return_url` 用于[买家回跳](https://www.airwallex.com/docs/payments/integration-options/web-checkout/drop-in-element/guest-user-checkout)。[独立订阅 API](https://www.airwallex.com/docs/api/webhooks/webhooks)支持创建、读取、列表、更新地址、删除 | 按[订阅密钥](https://www.airwallex.com/docs/developer-tools/webhooks/webhooks-overview)验证时间戳与原始正文，检查投递时间，再核对账户。投递文档使用 `account_id`，[支付样例](https://www.airwallex.com/docs/payments/reference/payments-webhooks)也有 `accountId` | 返回 HTTP 200。处理重复、乱序和延迟事件。退款受理与最终结算分别记账，[退款状态说明](https://www.airwallex.com/docs/payments/manage-payments/refunds) |
+| Airwallex PaymentIntent | [建单](https://www.airwallex.com/docs/api/payments/payment_intents/create)中的 `return_url` 用于[买家回跳](https://www.airwallex.com/docs/payments/integration-options/web-checkout/drop-in-element/guest-user-checkout)。[独立订阅 API](https://www.airwallex.com/docs/api/webhooks/webhooks)支持创建、读取、列表、更新地址、删除 | 按[订阅密钥](https://www.airwallex.com/docs/developer-tools/webhooks/webhooks-overview)验证时间戳与原始正文，检查投递时间，再核对账户。[投递文档](https://www.airwallex.com/docs/developer-tools/webhooks/listen-for-webhook-events#webhook-payload)使用 `account_id`，SDK 还兼容 `accountId` | 返回 HTTP 200。处理重复、乱序和延迟事件。退款受理与最终结算分别记账，[退款状态说明](https://www.airwallex.com/docs/payments/payment-operations/manage-payments/refunds) |
 | MoMo 钱包支付 | [建单](https://developers.momo.vn/v3/docs/payment/api/wallet/onetime/)时传 `ipnUrl`，`redirectUrl` 用于页面跳转 | 核对约定字段签名、`partnerCode`、渠道订单号、金额和结果码。退款使用已确认的交易流水 | [IPN 规范](https://developers.momo.vn/v3/docs/payment/api/result-handling/notification/)要求 15 秒内 HTTP 204 且无正文。避免在入口同步调用下游系统 |
 | ZaloPay 建单 | [订单接口](https://docs.zalopay.vn/docs/specs/order-create/)允许传 `callback_url`，省略时平台可使用应用默认值。`redirecturl` 在 `embed_data` 内 | 按[回调协议](https://docs.zalopay.vn/docs/specs/callback-api/)核验 `data` 字符串的 MAC，再读内层 `app_id` 和交易标识 | 当前 SDK 建议 HTTP 200，JSON 中 `return_code = 1` 表示成功。支付通知不代表退款完成，使用原 `m_refund_id` [查询退款](https://docs.zalopay.vn/docs/specs/order-query-refund/) |
 
@@ -60,8 +70,8 @@
 ### 3.1 保持兼容的具体做法
 
 1. **隔离管理权限。** [交易网关](../src/GlobalPay.Core/Gateway/PaymentGateway.cs)的 `ExecuteAsync` 根据操作对象、渠道与商户状态执行，未表达后台操作者、订阅所有者和独立管理凭据。回调地址变更会影响后续事件的投递。建议由调用方授权后显式调用 Airwallex 渠道包的订阅 API。认领、差异比较、自动修复、审批及审计都留在调用方。
-2. **限制接口增长。** 固定商户不必部署管理服务，调用方和第三方 Provider 不用实现空方法。不要给 `IPaymentGateway`、`IPaymentProvider`、`IPaymentConfigurationStore` 追加抽象成员，也不依赖默认接口实现跨越三个目标框架。[.NET 兼容性规则](https://learn.microsoft.com/en-us/dotnet/core/compatibility/library-change-rules)及 [CP0006](https://learn.microsoft.com/dotnet/fundamentals/package-validation/diagnostic-ids)说明相关风险。
-3. **保留默认行为。** 2.0 的 Airwallex 会忽略 `NotifyUrl`。新接入建议在宿主策略层拒绝误填并给出可操作提示，老应用先记录不含地址的告警。不得在 2.x 中默认将静默忽略改成抛错，或直接放开数据库商户覆盖通知地址。已有 `ReturnUrl` 行为保持不变。
+2. **限制接口增长。** 固定商户不必部署管理服务，调用方和第三方 Provider 不用实现空方法。不要给 `IPaymentGateway`、`IPaymentProvider`、`IPaymentConfigurationStore` 追加抽象成员，也不依赖默认接口实现跨越三个目标框架。[.NET 兼容性规则](https://learn.microsoft.com/en-us/dotnet/core/compatibility/library-change-rules)及 [CP0006](https://learn.microsoft.com/en-us/dotnet/fundamentals/apicompat/diagnostic-ids)说明相关风险。
+3. **迁移订单地址。** 第 4 节的 2.0 实验确认 Airwallex 会忽略 `NotifyUrl`。当时建议由宿主提前拦截。2.1 预览版已经在 SDK 内拒绝该字段。外部 MoMo、ZaloPay 仍然要求固定的受信任地址。
 4. **保护商户状态。** 不用 `ListRegistrationsAsync` 或当前默认路由推断历史回调归属。单独的接收服务若绕开网关，必须核对与原绑定完全相同的权威注册及最新状态，不能只读端点表。正数 `MetadataLifetime` 会造成可见延迟。紧急撤销依赖权威状态和多节点失效，无法满足时停止该入口并补查。密钥轮换或订阅换代不得改变旧订单的绑定。
 5. **控制依赖。** 维持五包。渠道包实现协议，Core 保持无渠道依赖，DI 仅做组合。受控出站请求复用 `IPaymentHttpTransport`，DTO 用源生成元数据。三个目标框架不增加 ASP.NET Core、ORM 或队列依赖。HTTP 接入示例只引用 SDK，SDK 不引用示例。
 6. **保护旧宿主。** `VerifyNotificationAsync` 仍然返回单个已验证通知或抛出明确异常。需要认证查询的资源 ID 不得包装为支付成功。未知事件继续使用 `UnsupportedNotification`。引入新业务类型前核查现有模式匹配代码，避免旧代码把它归到支付履约分支。
@@ -88,9 +98,9 @@
 
 调用方若需把业务事件转发到其他系统，应独立管理投递目的地、签名、重试和审计。涉及外部 HTTP 目标时参考 [OWASP 出站请求防护指南](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)，限制域名、网络出口及重定向。
 
-## 4. 现有包实测与复核方式
+## 4. 2.0.0 原包实测与复核方式
 
-在 Windows 上用 .NET 8 建立独立消费程序，引用五个本地 `2.0.0` 包，校验包文件哈希与本地源一致。复用[记录式 HTTP 处理器](../tests/GlobalPay.UnitTests/RecordedHttpMessageHandler.cs)和[测试商户存储](../tests/GlobalPay.UnitTests/TestMerchantStore.cs)，发送虚构订单与本地签名报文。**18 项检查全部通过**，结果描述当前基线，包括需要改进的行为。
+在 Windows 上用 .NET 8 建立独立消费程序，引用五个本地 `2.0.0` 包，校验包文件哈希与本地源一致。复用[记录式 HTTP 处理器](../tests/GlobalPay.UnitTests/RecordedHttpMessageHandler.cs)和[测试商户存储](../tests/GlobalPay.UnitTests/TestMerchantStore.cs)，发送虚构订单与本地签名报文。**18 项检查全部通过**，结果描述 `0741cbc` 基线，包括需要改进的行为。
 
 | 检查 | 操作与观察 |
 | --- | --- |
@@ -101,7 +111,7 @@
 | 10–13 | 同一合法报文两次均返回事件。另一个订阅密钥被拒，正确密钥签发的其他账户报文也被拒。未建模的争议事件返回 `UnsupportedNotification` |
 | 14–17 | 同一商户提高版本、切换密钥并进入 `Draining`。按键读取不再返回可用注册，原绑定可以新密钥验签，旧密钥不再可用。再提高版本并撤销后，原绑定验签也被拒 |
 
-另将[设计文档](webhook-architecture.md)的两段 C# 分文件编译并执行。两个并发调用竞争同一内存预留，只发出一次模拟建单。ZaloPay 编号在预留前生成，重复的签名通知由宿主测试集合去重，错误签名被拒绝。内存预留仅用于验证调用时序，未验证真实数据库的跨节点并发。
+另将[设计文档](webhook-architecture.md)当时的两段 C# 分文件编译并执行。两个并发调用竞争同一内存预留，只发出一次模拟建单。ZaloPay 编号在预留前生成，重复的签名通知由宿主测试集合去重，错误签名被拒绝。内存预留仅用于验证调用时序，未验证真实数据库的跨节点并发。
 
 可从仓库的 [Airwallex 动态测试](../tests/GlobalPay.UnitTests/DynamicAirwallexTests.cs)、[回调测试](../tests/GlobalPay.UnitTests/AirwallexWebhookTests.cs)、[MoMo 测试](../tests/GlobalPay.UnitTests/DynamicMomoTests.cs)、[ZaloPay 测试](../tests/GlobalPay.UnitTests/DynamicZaloPayTests.cs)和[宿主恢复测试](../tests/GlobalPay.UnitTests/HostLifecycleTests.cs)复核相关行为。上表为单独实验，未加入仓库单元测试计数。
 
@@ -116,9 +126,9 @@ P1 与 P2 可独立采用。客户可以沿用平台控制台管理订阅，也�
 | P2 · Airwallex 订阅 API | 在渠道包内按独立管理权限显式创建、读取、分页列举、更新 URL 和删除 | 模拟验证请求号、权限错误、分页、超时与错误映射。除显式调用外没有订阅写入，未知结果不盲目重建 | 认领存量、授权、保存密钥、巡检、处理超时和变更审批 |
 | P3 · 共享订阅（另行评审） | 仅评估从指定订阅的原始报文中验证并提取账户身份 | 不能接受冲突身份或把一个商户的验证结果套到另一商户。2.0 单绑定路径保持原义 | 账户授权映射、订阅切换、跨代去重与回滚 |
 
-**当前源码的验证结果。** [订阅测试](../tests/GlobalPay.UnitTests/AirwallexSubscriptionTests.cs)验证五个远程操作、分页编码、账户与令牌隔离、凭据轮换、错误处理和禁用规则。[协议测试](../tests/GlobalPay.UnitTests/GatewayRoutingSniffingAndEndToEndTests.cs)核对三种应答。共 129 项单元测试通过，全部使用模拟环境。普通发布、全裁剪与 Native AOT 的 [win-x64 程序](../tests/GlobalPay.AotSmokeTest/Program.cs)均实际执行了五个订阅操作。
+**订阅扩展阶段的验证结果。** [订阅测试](../tests/GlobalPay.UnitTests/AirwallexSubscriptionTests.cs)验证五个远程操作、分页编码、账户与令牌隔离、凭据轮换、错误处理和禁用规则。[协议测试](../tests/GlobalPay.UnitTests/GatewayRoutingSniffingAndEndToEndTests.cs)核对三种应答。共 129 项单元测试通过，全部使用模拟环境。普通发布、全裁剪与 Native AOT 的 [win-x64 程序](../tests/GlobalPay.AotSmokeTest/Program.cs)均实际执行了五个订阅操作。
 
-[包脚本](../eng/Verify-Packages.ps1)使用 `-V2Baseline 0741cbc` 对三个目标框架做 API 兼容性检查。[NuGet 消费程序](../tests/GlobalPay.PackageConsumer/Program.cs)覆盖新 API，原 2.0.0 消费程序替换 DLL 后在 `net462` 和 `net8.0` 均运行通过。
+[包脚本](../eng/Verify-Packages.ps1)在该轮验证中使用 `-V2Baseline 0741cbc` 对三个目标框架做 API 兼容性检查。[NuGet 消费程序](../tests/GlobalPay.PackageConsumer/Program.cs)覆盖新 API，原 2.0.0 消费程序替换 DLL 后在 `net462` 和 `net8.0` 均运行通过。 当前默认对照提交为 `5ad9591`，复核早期基线时再显式指定 `0741cbc`。
 
 ### 调用方上线演练参考
 

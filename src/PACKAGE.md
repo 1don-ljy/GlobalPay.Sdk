@@ -1,6 +1,6 @@
 # GlobalPay SDK 2.1 Preview
 
-Use the same package version of GlobalPay.Core, GlobalPay.Extensions.DependencyInjection and the channel packages you install.
+Use one version across GlobalPay.Core, any installed channel packages and the optional GlobalPay.Extensions.DependencyInjection package. Inject `IPaymentGateway`. The host owns authorization, durable reservations, event deduplication and reconciliation.
 
 ## Upgrading from 2.0
 
@@ -10,13 +10,13 @@ MoMo request errors carry the numeric provider code. Unknown transaction outcome
 
 Airwallex reports `CapturedAmount` separately from `Amount`. Only a matching full capture maps a successful intent to `Succeeded`. Reconcile missing or different captures before fulfillment. Apply the reserved checkout method in the client. All enabled Airwallex verifiers need an expected account and a positive timestamp tolerance in addition to the subscription secret.
 
-Configure a shared durable `MomoOptions.ConfirmationStore` for live manual capture or cancellation. The store must commit one decision and a separate request ID before dispatch. Read the saved decision and query the original order after conflicts or timeouts. The sandbox fallback is local to one provider instance.
+For live MoMo manual confirmation, query the original bound order with its expected amount. Pass the unchanged authorized result to `ConfirmMomoPaymentAsync`. A numeric creation request ID or IPN cannot authorize the decision. Configure a shared durable `MomoOptions.ConfirmationStore`. Reserve one decision and a distinct request ID before dispatch. On conflict, timeout or restart, read the saved decision and reconcile the original order. The sandbox fallback is local to one provider instance.
 
-Save the original description, metadata, statement descriptor and custom order details with the opaque fingerprint. New v4 reservations check these fields. Reconcile old reservations before resubmitting. The default HTTP transport now caps responses at 1 MiB. Configure `PaymentHttpOptions.MaxResponseBytes` as needed. A `RESPONSE_TOO_LARGE` error retains no response body.
+Save the original description, metadata, statement descriptor and custom order details with the opaque fingerprint. New v4 reservations check these fields. Reconcile old reservations before resubmitting. The default transport applies a 30-second timeout through body reads and caps success and error responses at 1 MiB. Configure `PaymentHttpOptions.MaxResponseBytes` as needed. A `RESPONSE_TOO_LARGE` error retains no response body.
 
-All three channels support `QueryRefundAsync`. Supply the original payment and reserved refund amount. Airwallex also needs the provider refund ID. Keep unresolved amounts reserved.
+All three channels support `QueryRefundAsync`. Supply the original payment and reserved refund amount. Airwallex also needs the provider refund ID. Keep unresolved amounts reserved. For MoMo, use the nullable refund transaction ID in `RefundResult.Identifiers`. Omit a legacy placeholder of `"0"`. For ZaloPay, keep the original dated `m_refund_id` across midnight.
 
-Check the Airwallex event account and connected account separately. If these accounts differ, payment and refund events must identify the bound connected account. MoMo rejects explicit nonpositive or conflicting refund amounts even on failure. On `PaymentProtocolException`, reconcile the original refund before changing the reservation.
+Check the Airwallex event account and connected account separately. If these accounts differ, payment and refund events must identify the bound connected account. MoMo refund submission and matched lookup items, as well as ZaloPay refund queries, reject nonpositive or mismatched amounts. MoMo success also requires a positive refund transaction ID and an amount. On `PaymentProtocolException`, reconcile the original refund before changing the reservation.
 
 Use trusted HTTPS API endpoints. SDK clients disable automatic redirects and cookies. Apply the same settings to custom clients.
 
@@ -24,9 +24,9 @@ Use trusted HTTPS API endpoints. SDK clients disable automatic redirects and coo
 
 Recompile the host. The gateway now requires a trusted tenant and environment when selecting a merchant. Save the returned payment binding, selected product and original request IDs before sending a payment. Use that same binding for queries, refunds and notification verification.
 
-Use `GetRegistrationAsync` for an explicit merchant and `ResolveBindingAsync` for routing. Map each callback endpoint to a trusted binding. Use `VerifyNotificationAsync` to distinguish payment, refund and unsupported events. Applications remain responsible for authorization, durable deduplication and reconciliation.
+For new orders, select and reserve the effective request as described above. Map each callback endpoint to a trusted binding. Use `VerifyNotificationAsync` to distinguish payment, refund and unsupported events. During draining, recover the original binding from storage. Registration lookups return only active merchants.
 
-Fixed registrations work without a database. For external registrations, enable each channel's parameterless registration extension and supply an `IPaymentConfigurationStore`. Never include raw credentials in a binding, log, event or order record.
+Fixed registrations work without a database. For external registrations, enable each channel's parameterless registration extension and supply an `IPaymentConfigurationStore`. Never include raw credentials in a binding, log, event or order record. Implement `IPaymentRegistrationDirectory` for listing, routing without a key and aggregate method queries. External metadata is checked on every point operation by default. A positive `MetadataLifetime` permits staleness. Increment the revision on changes and invalidate every gateway after commit.
 
 For explicit Airwallex subscription operations, use `AddAirwallexWebhookManagement()` in an authorized host and set `AirwallexOptions.WebhookManagement` to dedicated scoped credentials for that active registration. Checkout and notification verification work independently. Your application owns the HTTP endpoint, authorization, request IDs and signing secret storage.
 

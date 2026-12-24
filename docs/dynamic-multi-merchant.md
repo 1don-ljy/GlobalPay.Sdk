@@ -2,7 +2,7 @@
 
 **本仓库已实现单网关架构。** 业务系统只注入 `IPaymentGateway`。固定配置、数据库和配置中心共用商户绑定、路由、实例解析和渠道执行流程。商户配置来源由应用启动时配置，业务代码按订单绑定调用。
 
-本文替代 `b209635` 中的双网关提案。`2.0.0` 是破坏性主版本。当前代码支持固定、外部和混合配置。已有 2.0 调用方请先读[迁移指南](../MIGRATION.md)。验证范围为本地构建、数据库样例与模拟渠道，实际商户沙箱验证及切流由部署方执行。具体破坏性变更、隔离实验、迁移步骤和上线条件见[现有架构影响与兼容性评审](payment-gateway-v2-impact.md)。
+本文描述 2.1 预览版。1.x 到 2.0 的破坏性变化见[架构影响评审](payment-gateway-v2-impact.md)。已运行 2.0 或早期预览版的应用请先读[迁移指南](../MIGRATION.md)。性能决策与逐轮数据见[缓存并发比较](benchmarks/README.md)。离线验证包含本地构建、数据库样例与模拟渠道。实际商户沙箱验收及切流由部署方执行。
 
 | 最重要的判断 | 结论 |
 | --- | --- |
@@ -31,6 +31,14 @@
 商户配置在数据库中且需要随时增删时，按渠道注册工厂。下面的 `open` 是宿主创建 Store 的工厂，返回的对象由 DI 作用域管理。
 
 ```csharp
+using System;
+using GlobalPay;
+using GlobalPay.DependencyInjection;
+using GlobalPay.Providers.Airwallex;
+using GlobalPay.Providers.Momo;
+using GlobalPay.Providers.ZaloPay;
+using Microsoft.Extensions.DependencyInjection;
+
 public static class MerchantSetup
 {
     public static void Configure<TStore>(IServiceCollection services,
@@ -53,7 +61,7 @@ public static class MerchantSetup
 
 ### 业务调用顺序
 
-[中英文接入示例](../README.zh-CN.md)包含可编译代码。以下片段说明与宿主订单服务的协作顺序，`orders` 由应用实现。`scope` 来自服务端授权，`request` 已包含稳定尝试号与该渠道所需的请求号。ZaloPay 的 `app_trans_id` 由渠道在选择时直接生成并校验。
+[中文接入示例](../README.zh-CN.md)和[英文接入示例](../README.md)包含可编译代码。以下片段说明与宿主订单服务的协作顺序，`orders` 由应用实现。`scope` 来自服务端授权，`request` 已包含稳定尝试号与该渠道所需的请求号。ZaloPay 的 `app_trans_id` 由渠道在选择时直接生成并校验。
 
 ```csharp
 // 支付服务只注入一个 IPaymentGateway gateway。
@@ -80,14 +88,16 @@ var refund = await gateway.RefundAsync(order.Binding, reservedRefund, ct);
 var notification = await gateway.VerifyNotificationAsync(endpoint.Binding, raw, ct);
 ```
 
-`ResolveBindingAsync` 返回选定绑定、选定版本和经过产品约束校验的请求。按键重载要求通过渠道 `Describe` 提供无密钥准备规则。保存 `SelectedRoute` 条件、`SelectionFingerprint`、稳定标识及金额。发送前复核产品和回调摘要。指纹只用于检测变化，宿主仍须校验业务归属。已有可靠绑定时可以直接提交，网关仍核验身份和状态。自动路由与显式选择最终都产生相同的绑定。重试先读已保存的交易，不能按今天的默认商户重新选路。
+[选择扩展方法](../src/GlobalPay.Core/Merchants/PaymentPreparation.cs)把注册键作为条件交给网关。渠道的 `Describe` 必须提供无密钥的准备规则，否则按键选择报 `MERCHANT_CONFIG_INVALID`。选择完成时，`selection.Request` 已包含有效产品、原绑定、可预生成的渠道编号和元数据快照。
+
+宿主应把完整请求、`SelectedRoute`、`SelectionFingerprint` 与绑定和版本一起预留。按选择提交时检查绑定一致性、路由和指纹，再以当前配置复核交易条件。仅保存查单字段适合重启后核对，不能据此还原未发送的预留。指纹不授予操作权限。早期描述符的兼容路径与 v1 至 v4 适用范围见[预留迁移](../MIGRATION.md#从旧的-21-预览版迁移预留)。
 
 ## 3. 组件与依赖
 
 ```mermaid
 flowchart TB
     App["业务系统 · 授权、订单、对账"] --> G["IPaymentGateway"]
-    G -->|新交易选择| D["商户目录 · 只读描述符"]
+    G -->|新交易选择| D["显式键点查或授权目录 · 无密钥描述符"]
     D --> R["IPaymentRouter · 纯规则选择"]
     R -->|选定绑定| App
     G -->|持绑定执行| V["PaymentProviderResolver"]
@@ -95,9 +105,11 @@ flowchart TB
     V -->|身份、状态、版本| S
     S --> A["固定配置快照"]
     S --> B["宿主 Store · 数据库或配置中心"]
-    V --> C["按注册和版本复用实例"]
+    V -->|固定来源| A
+    A --> P["Airwallex / MoMo / ZaloPay"]
+    V -->|外部来源| C["按地址与版本复用实例"]
     C -->|缺少匹配实例| F["IPaymentProviderFactory"]
-    F --> P["Airwallex / MoMo / ZaloPay"]
+    F --> P
     C -->|命中| P
     P --> H["共享 IPaymentHttpTransport"]
 ```
@@ -109,7 +121,7 @@ flowchart TB
 | Core · `IPaymentGateway` | 选择绑定、校验请求、分派支付与可选能力、保留原异常语义 | 单例，无当前租户或当前商户字段。只有操作期间持有 Provider |
 | Core · 目录与路由 | 异步获取授权范围内的无密钥描述符。路由器对候选快照执行筛选和排序 | 选择过程不加载所有商户密钥，不登录渠道。自定义路由返回的候选仍须复核 |
 | Core · `PaymentProviderResolver` | 每次执行检查身份、版本和状态，协调缓存与工厂 | 解析器和缓存为内部组件。调用方不管理 Provider 生命周期 |
-| Core · `IPaymentConfigurationStore` | 定义获取注册元数据和指定版本快照的契约。固定来源以内存快照实现，同样遵守身份校验 | 宿主提供外部实现。通过可选的目录契约支持范围查询，按键读取即可接入显式支付 |
+| Core · `IPaymentConfigurationStore` | 定义外部注册的版本查询和按版本完整加载。固定注册直接来自网关内的快照 | 仅按键接入可省略目录。列举、自动路由和跨商户聚合需要外部 Store 同时实现 `IPaymentRegistrationDirectory` |
 | Core · `IPaymentProviderFactory` | 接收已校验配置与共享传输层，按渠道构造原有 Provider | 渠道包实现无状态工厂。构造后核对 `ProviderKey`、`Descriptor.ChannelKey` 和环境 |
 | DI 包 | 组合网关、来源、工厂、配置读取作用域和传输层 | 单例通过 `IServiceScopeFactory` 为外部读取创建独立作用域。释放前复制所需快照，不缓存 DbContext、请求服务或用户信息 |
 | 宿主 | 商户授权、配置写入与密钥管理、保存交易、回调去重、履约、对账 | SDK 保持与 ORM、数据库和消息系统解耦。独立构建器使用同一 Core 管线，接收宿主管理的配置来源实例 |
@@ -121,10 +133,10 @@ flowchart TB
 | 对象 | 关键字段 | 用途 |
 | --- | --- | --- |
 | 授权范围 `PaymentScope` | 服务端租户、环境、允许的注册范围 | 约束选路和目录查询。显式指定注册键也必须在此范围内 |
-| 商户地址 | `TenantId + Environment + ProviderKey` | 业务选商户。沿用 [PaymentProviderKey](../src/GlobalPay.Core/Primitives/PaymentProviderKey.cs) 去首尾空格、大小写不敏感规则，拒绝空键和标准化重复键 |
+| 商户地址 | `TenantId + UseSandbox + ProviderKey` | 业务选商户。沿用 [PaymentProviderKey](../src/GlobalPay.Core/Primitives/PaymentProviderKey.cs) 去首尾空格、大小写不敏感规则，拒绝空键和标准化重复键 |
 | 交易绑定 `PaymentBinding` | 商户地址、稳定 `RegistrationId`、`ChannelKey`、收款主体标识、已授权的代收账户（如有） | 在首次发送前持久化，如实恢复原注册。它不含密钥、Provider 引用、配置来源或当前令牌，也不能替代授权 |
 | 选择结果 `PaymentSelection` | 绑定、选定时的 `Revision`、有效支付产品和校验后的创建请求 | 供宿主预留支付尝试。版本用于审计，轮换凭据后仍可为同一主体处理原单 |
-| 宿主交易记录 | 原绑定、尝试号、业务订单号、渠道订单号与请求号、已确认交易号、金额币种及精度、退款号和退款请求号 | 唯一约束按租户、环境和交易类型划分，渠道标识按注册分区。沿用 [交易标识模型](../src/GlobalPay.Core/Models/TransactionIdentifiers.cs) |
+| 宿主交易记录 | 原绑定、尝试号、业务订单号、渠道订单号与请求号、已确认交易号、金额币种及精度、退款号和退款请求号 | 按[交易标识模型](../src/GlobalPay.Core/Models/TransactionIdentifiers.cs)区分用途。多个注册共用真实收款主体时，唯一约束覆盖该主体和环境。另按业务单限制履约次数 |
 
 `ProviderKey = awx-hk` 表示一个注册，`ChannelKey = airwallex` 表示一种协议。请求的 `ProviderOptions.ProviderKey` 表示渠道。现有 `PaymentIdentifiers.ValidateFor` 只核对注册键和可选订单号。宿主必须在**每次**操作前核查当前主体与订单归属，禁止从前端直接反序列化绑定后调用网关。
 
@@ -148,7 +160,12 @@ flowchart TB
 | `IPaymentConfigurationStore.LoadAsync` | 按绑定和预期版本读取不可变渠道配置。并发更新导致版本不符时返回 `null`，解析器最多尝试三轮 |
 | `IPaymentProviderFactory.Create` | 根据受信任的渠道配置和共享传输层构建实例。校验失败不发布。宿主提交配置变更后通知各节点失效，缓存管理不进入网关的业务接口 |
 
-**路由和聚合。** 目录按租户、环境与授权范围返回同一版本的描述符。分页时先完成一致的候选筛选，再选择优先级和注册键。保留[原路由规则](../src/GlobalPay.Core/Routing/DefaultPaymentRouter.cs)的金额、产品、钱包、歧义与环境检查。目录缺失、版本不一致或候选被截断时拒绝自动路由，不能只在已加载实例中选择。聚合支持指定范围、结果上限、取消和有限并发。保留遇错即停与显式部分结果两种语义，部分结果按完整绑定报告失败。
+**路由与目录。** [解析器](../src/GlobalPay.Core/Merchants/PaymentProviderResolver.cs)按显式键点查，自动选择使用完整授权快照。目录需逐页保持相同的 `SnapshotId`，不能重复游标、注册键或稳定 ID。授权检查和候选计数包含非活跃注册。固定和外部记录共同计数，超过上限报 `MERCHANT_SCOPE_TOO_LARGE`。缺少外部目录报 `MERCHANT_DIRECTORY_REQUIRED`。只有 `Active` 记录参与[路由](../src/GlobalPay.Core/Routing/DefaultPaymentRouter.cs)。同一渠道有多个候选时，应按业务授权收窄范围或显式指定注册键。
+
+**支付方式聚合。** [聚合实现](../src/GlobalPay.Core/Gateway/ScopedPaymentMethods.cs)先验证完整目录，再排除环境或固定币种必然不匹配的商户。仅当币种限制跨产品、跨版本都成立时才能设置 `HasFixedPaymentCurrencies`。报告的 `PrefilteredCount` 只统计被预筛掉的活跃商户。剩余商户还要解析实例并实际查询。
+
+- `GetAllAvailablePaymentMethodsAsync` 逐家查询，首次失败即停止。
+- `GetPaymentMethodsReportAsync` 分批并发，按目录顺序合并结果。每家商户的 `GlobalPayException` 进入 `BindingFailures`。超出支付方式上限的整组结果记为 `PAYMENT_METHOD_LIMIT`。目录错误或调用方取消仍可终止整次查询。
 
 **渠道扩展。** 通用操作由网关直接提供。银行列表、ZaloPay 预生成编号等专有操作由渠道包提供强类型网关扩展，在注册渠道时显式绑定请求类型、处理方法和操作权限。扩展通过同一网关实现的操作分派契约提交数据，Core 不引用渠道类型。网关执行身份与状态检查后才把实例交给已注册的处理方法。能力缺失时明确拒绝，不能改用其他渠道。业务方拿到结果，不能传入任意委托或长期持有 Provider。原始授权 HTTP 调用需要独立的受信任接入策略，未解决前不迁移依赖该能力的宿主。
 
@@ -179,19 +196,30 @@ flowchart TB
 
 ### 缓存与并发约束
 
+[版本缓存](../src/GlobalPay.Core/Merchants/VersionedProviderCache.cs)通过并发字典查找槽位。热命中只需该地址的锁。新增、移除、空闲扫描和显式失效通过维护锁协调。需要两层锁时，先拿维护锁，再拿单个槽位锁。存储 I/O 和诊断回调在锁外执行。
+
 1. **先检查归属。** 宿主在每次调用前授权。以完整 `PaymentAddress`（租户、环境、标准化注册键）定位缓存槽，条目保存含稳定注册 ID、渠道和主体的不可变绑定，以及版本、状态与 Provider。每次操作校验预期绑定。缓存命中也执行状态检查。
 2. **按注册与版本合并加载。** `MetadataLifetime > TimeSpan.Zero` 时，同一网关中同一地址的并发点查在首次访问或到期刷新时共用一次 `GetRevisionAsync`。每个调用方独立校验绑定和商户状态。失效通知会隔离旧读取，单个调用方取消不会中断其他等待者。目录分页单独读取。两种模式下，同一地址、版本的一批并发冷请求只执行一次 `LoadAsync` 和一次工厂构造。逐次校验模式下，晚到操作独立核验版本，不能直接沿用早先开始的读。不同商户可并行，设置全局加载并发上限。共享加载独立超时，单个等待者取消只结束自己的等待。
 3. **防止旧读覆盖。** 失效消息携带地址和最低版本。每个活跃槽记录加载任务和已知最低版本，新读到的版本和失效通知都只能提高下限。只有加载任务仍属于当前槽且返回版本不低于下限时才能发布或续期。读取 v7 途中收到 v8 时，丢弃迟到的 v7 并重新读取，忽略重复或乱序的旧通知。无法读取足够新的版本时拒绝操作。
 4. **按版本替换。** 原子发布新实例，停止向后来请求分配旧实例。加载完成时复核实例和版本下限。已委派的操作结束后释放引用，旧实例退出缓存。不得修改共享 `Options`、跨商户复用认证令牌或销毁共享传输层。Airwallex 实例内部缓存的令牌随实例一起换代。
-5. **限制缓存和并发规模。** 配置最大条目数、闲置回收、加载超时与并发上限。回收缓存槽时隔离旧任务，防止回填。无在途任务后释放缓存槽，显式通知的版本下限按独立容量保留。下一次冷读必须走权威源。首期不缓存缺失记录。失败任务清除后允许后续请求重新加载，未通过校验不得用旧实例兜底。
+5. **限制缓存规模。** 无使用者且没有刷新或加载任务时，槽位才可淘汰。容量满时分区抽取最多 8 项，优先选择较久未访问的可用项，移除前复核占用和最后使用时间。抽样失败时短暂阻止新占用，全量扫描直到找到可用项。全部繁忙时拒绝新增，`CapacityRejected` 可辅助区分容量和存储故障。
+6. **避免过早清理。** 空闲扫描由访问触发。扫描开始后刚被释放的槽位留到下一轮再检查。淘汰实例与失效历史分别计数。查无记录不做负缓存，读取失败后可重新加载，不向失败的请求交付旧实例。
+
+[并发测试与历史数据](benchmarks/README.md)比较全局锁、独立锁、64 分片及加入采样淘汰后的实现。压测刻意区分单热点、多商户、频繁淘汰、逐次核验和模拟下单。用 `OnCacheResolved` 区分命中、等待合并、空闲和容量淘汰，用 `OnStoreReadCompleted` 追踪每次实际读取。两种回调默认关闭，启用后应快速返回并支持并发。
 
 ### 商户状态与失败处理
 
-| 状态 | 新支付 | 原单查单、退款与退款查询 | 绑定回调 |
+下表按 [网关](../src/GlobalPay.Core/Gateway/PaymentGateway.cs)与已注册操作的 `ActiveOnly` 标志划分。允许操作仍以渠道能力、凭据、服务器授权及原绑定一致为前提。
+
+| 操作 | Active | Draining | Revoked |
 | --- | --- | --- | --- |
-| `Active` | 允许 | 按渠道能力和授权允许 | 启用时验签 |
-| `Draining` 停止新收款 | 拒绝，含预留后尚未提交的创建 | 只允许核对过原绑定的存量订单 | 允许验签与核对原单 |
-| `Revoked` 紧急撤销 | 拒绝 | 拒绝使用该凭据，转人工或受控对账 | 禁止继续采用被撤销密钥，隔离待核对 |
+| 按键读取注册、枚举和路由候选 | 可用 | 点查拒绝，列表排除 | 点查拒绝，列表排除 |
+| 新支付、已有预留的首次发送、支付方式、银行和订阅管理 | 允许 | 拒绝 | 拒绝 |
+| 原单查单、退款、查退、已启用的绑定验签 | 允许 | 保留原绑定时允许 | 拒绝 |
+| [MoMo 确认或取消](../src/GlobalPay.Providers.Momo/MomoConfirmation.cs) | 允许 | 可处理已有授权 | 拒绝 |
+| [ZaloPay 编号和预校验](../src/GlobalPay.Providers.ZaloPay/ZaloPayConfiguration.cs) | 允许 | 仅退款编号、预校验与准备，不能生成新支付单号 | 拒绝 |
+
+`Draining` 期间从已授权的交易或端点记录恢复原绑定。迁移前应让所有手动确认进程连接同一份决策存储。紧急撤销时，隔离未核对的事件和订单，不再使用撤销凭据。
 
 通过 `GlobalPayException.ProviderErrorCode` 区分 `MERCHANT_NOT_FOUND`、`MERCHANT_DISABLED`、`MERCHANT_BINDING_MISMATCH`、`MERCHANT_CONFIG_INVALID` 和 `MERCHANT_STORE_UNAVAILABLE`。对外隐藏租户与配置是否存在。需要读取配置却遇到超时、解密失败或非法版本时，终止本次调用，不尝试其他注册。保留 `OperationCanceledException`、`WebhookSignatureException`、`PaymentProtocolException` 和渠道异常的原有语义。仅配置读取可有限重试，网关不得自动重发结果不明的支付或退款。
 
@@ -199,22 +227,22 @@ flowchart TB
 
 ## 6. 渠道差异与回调边界
 
-本节描述 2.0.0 已实现的单绑定路径。当前源码另提供可显式启用的 Airwallex 订阅操作。订单级通知、远程订阅或多商户共享入口的使用方式见[Webhook 架构设计](webhook-architecture.md)和[兼容性评审](webhook-compatibility-review.md)。一份订阅覆盖多个账户的独立验签能力仍待评审。
+2.1 预览版的 `VerifyNotificationAsync` 一次只验证一个受信任绑定。Airwallex 可显式启用远程订阅管理。平台事件中的代收账户检查仍基于调用前选定的绑定。按一个订阅验签后再从多家商户中选择的方案尚未实现。详见[Webhook 架构](webhook-architecture.md)与[兼容性评审](webhook-compatibility-review.md)。
 
 统一网关的每个回调入口由服务端映射到唯一绑定。端点参数只能用于查找候选，验签前不信任正文中的租户、商户、账户或订单号。先限制请求体和访问频率，再按原始输入调用指定渠道验签。验签后核对账户、订单、金额、币种和事件归属。映射缺失、匹配多条或验签失败时停止处理，禁止遍历全部商户密钥试签。
 
 | 渠道 | 必须保持的原有语义 | 统一网关的放行条件 |
 | --- | --- | --- |
-| [Airwallex](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentProvider.cs) 与 [通知验证](../src/GlobalPay.Providers.Airwallex/AirwallexWebhooks.cs) | 实例独立缓存 Bearer Token。支付、查单、退款保持同一 `OnBehalfOfAccountId`。验签按 `WebhookAccountId ?? OnBehalfOfAccountId` 绑定订阅账户 | 首期试点仅允许绑定内已授权的固定账户或明确的自营账户，拒绝请求切换账户。启用回调时显式配置订阅身份、密钥和时间容差。退款通知走 `VerifyNotificationAsync`，未知通知不触发履约 |
-| [MoMo](../src/GlobalPay.Providers.Momo/MomoPaymentProvider.cs) | IPN 验签后核对 `PartnerCode`。业务订单、`orderId`、`requestId` 与已确认的 `transId` 含义不同 | 每个注册绑定商户编号和 IPN 路径，退款使用原交易号与支付产品，不能将回调里的渠道订单号直接视为业务单号 |
+| [Airwallex](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentProvider.cs) 与 [通知验证](../src/GlobalPay.Providers.Airwallex/AirwallexWebhooks.cs) | 支付、查单、退款保持同一代收账户。验签以 `WebhookAccountId ?? OnBehalfOfAccountId` 核对外层账户 | 跨账户通知另核对[对象账户](webhook-architecture.md#airwallex-支付与退款账户核对)。成功意图需实扣等于订单金额才可确认。退款核对原退款预留 |
+| [MoMo](../src/GlobalPay.Providers.Momo/MomoPaymentProvider.cs) | IPN 验签后核对合作伙伴号。业务订单、`orderId`、`requestId`、授权和已确认成交流水分开保存 | 只有原绑定查单可获得手动确认凭据。生产使用共享决策存储，出站前互斥预留。超时或重启后先查原单。退款成功需有有效流水及正金额 |
 | [ZaloPay](../src/GlobalPay.Providers.ZaloPay/ZaloPayPaymentProvider.cs) | 请求用 Key1，回调用 Key2 并核对 AppId。创建、退款和查询对日期及标识的要求不同 | 使用 `ResolveBindingAsync`、`PrepareZaloPayRefundAsync` 和 `QueryRefundAsync`。预留前生成和校验 ID，随预留一起持久化，退款受理保留 `Pending`，跨日仍用原 `m_refund_id` 查询 |
 
-**密钥轮换。** 首期每个端点仅接受当前有效的验签配置。换密钥时要安排延迟通知的查单与人工复核。若渠道接入要求新旧签名重叠，应先完成同一注册内限定密钥版本及有效期的验签支持再迁移该商户。旧验签材料不能用于支付或退款，紧急撤销不得保留宽限期。
+**密钥轮换。** 当前每个绑定仅接受当前有效的验签配置。换密钥时要安排延迟通知的查单与人工复核。若渠道接入要求新旧签名重叠，应先完成同一注册内限定密钥版本及有效期的验签支持再迁移该商户。旧验签材料不能用于支付或退款，紧急撤销不得保留宽限期。
 
 ## 7. 当前实现与上线边界
 
 [默认配置](../src/GlobalPay.Core/Merchants/PaymentConfiguration.cs)限制每个网关的配置缓存为 1,024 项，空闲回收时间为 15 分钟，最多并行加载 16 份配置，单次读取超时 10 秒。外部目录每页 100 项，单次最多 1,000 个候选。部分结果查询每批最多 4 个商户，累计最多 10,000 个支付方式。超过候选上限时缩小授权范围。严格聚合遇错停止，报告模式通过 `BindingFailures` 指明不完整的商户。
 
-[单网关接口](../src/GlobalPay.Core/Abstractions/IPaymentGateway.cs)、[解析器](../src/GlobalPay.Core/Merchants/PaymentProviderResolver.cs)、[版本缓存](../src/GlobalPay.Core/Merchants/VersionedProviderCache.cs)和[作用域读取](../src/GlobalPay.Extensions.DependencyInjection/ScopedConfigurationStore.cs)已实现。首次发送前，网关要求 Airwallex 提供稳定请求号，ZaloPay 提供已预留的渠道订单号和退款请求号。MoMo 可从尝试号派生稳定的订单号。SDK 无法确认宿主是否已提交预留事务。
+**区分两类超时。** [配置读取](../src/GlobalPay.Core/Merchants/StoreRead.cs)的限时包括排队。DI [作用域](../src/GlobalPay.Extensions.DependencyInjection/ScopedConfigurationStore.cs)保留至实际读取返回。[默认 HTTP 传输](../src/GlobalPay.Core/Http/DefaultPaymentHttpTransport.cs)的 30 秒限时覆盖读取正文，响应默认上限为 1 MiB。自备客户端设置更短时限或更低容量时取较严格值。出站后遇到超时、取消或 `RESPONSE_TOO_LARGE` 时，保留预留并核对渠道结果。
 
 数据分区、授权、密钥管理、事务预留、事件分发与补偿调度由宿主负责。当前未内置远程消息总线、通用 ORM 或跨版本双密钥宽限策略。离线验证范围与生产放行条件见[影响与兼容性评审](payment-gateway-v2-impact.md)。
