@@ -8,6 +8,7 @@ public readonly struct PaymentProviderKey : IEquatable<PaymentProviderKey>, ICom
 {
     public string Value { get; }
 
+    [System.Text.Json.Serialization.JsonConstructor]
     public PaymentProviderKey(string value)
     {
         if (string.IsNullOrWhiteSpace(value))

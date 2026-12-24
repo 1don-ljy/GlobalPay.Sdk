@@ -1,9 +1,32 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Xunit;
 
 namespace GlobalPay.UnitTests;
 
+[JsonSerializable(typeof(PaymentBinding))]
+internal partial class BindingTestJson : JsonSerializerContext { }
+
 public sealed class PaymentBindingTests
 {
+    [Theory]
+    [InlineData(null)]
+    [InlineData("A")]
+    public void RestoresBoundKeysAndLoginUsingSourceGeneratedJson(string? login)
+    {
+        var binding = new PaymentBinding(new PaymentAddress("tenant", true, new PaymentProviderKey("Shop")),
+            "registration", PaymentProviders.Airwallex, "client", "connected", login);
+        var type = BindingTestJson.Default.PaymentBinding;
+        var json = JsonSerializer.Serialize(binding, type);
+        Assert.Equal(binding, JsonSerializer.Deserialize(json, type));
+        if (login == null)
+        {
+            var legacy = json.Replace("\"LoginAsAccountId\":null,", "");
+            Assert.DoesNotContain("LoginAsAccountId", legacy);
+            Assert.Equal(binding, JsonSerializer.Deserialize(legacy, type));
+        }
+    }
+
     [Fact]
     public void ScopeIsImmutableRejectsForeignKeysAndSeparatesTenantAndEnvironment()
     {
