@@ -1,0 +1,137 @@
+diff --git a/src/GlobalPay.Core/Merchants/VersionedProviderCache.cs b/src/GlobalPay.Core/Merchants/VersionedProviderCache.cs
+index 0f1dce34a30fc82e6fe59a51a70824bc0a6528c2..e02ab5ca34884aa51a23ea41ba6b8e251bdd52c9 100644
+--- a/src/GlobalPay.Core/Merchants/VersionedProviderCache.cs
++++ b/src/GlobalPay.Core/Merchants/VersionedProviderCache.cs
+@@ -8,0 +9,5 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
++    private sealed class Stripe
++    {
++        public readonly Dictionary<PaymentAddress, Slot> Slots = new();
++    }
++
+@@ -10,0 +16,2 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
++        public readonly Stripe Stripe;
++        public Slot(Stripe stripe) => Stripe = stripe;
+@@ -31,2 +38,5 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-    private readonly object _gate = new();
+-    private readonly Dictionary<PaymentAddress, Slot> _slots = new();
++    private readonly object _maintenance = new();
++    private int _count;
++    private volatile bool _evicting;
++    private const int StripeCount = 64; // Power of two for masked addressing.
++    private readonly Stripe[] _stripes = Enumerable.Range(0, StripeCount).Select(_ => new Stripe()).ToArray();
+@@ -55 +65,2 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-        lock (_gate)
++        var stripe = Segment(address);
++        lock (stripe)
+@@ -57,2 +68 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-            // Cold reads always hit the authoritative store. Only a live slot can serve stale data.
+-            if (_slots.TryGetValue(address, out var slot) && minimumRevision > slot.MinimumRevision)
++            if (stripe.Slots.TryGetValue(address, out var slot) && minimumRevision > slot.MinimumRevision)
+@@ -69,0 +80,12 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
++    private Stripe Segment(PaymentAddress address) => _stripes[address.GetHashCode() & (StripeCount - 1)];
++
++    private Slot? TryAcquire(Stripe stripe, PaymentAddress address)
++    {
++        lock (stripe)
++        {
++            if (_evicting || !stripe.Slots.TryGetValue(address, out var slot)) return null;
++            slot.Users++;
++            return slot;
++        }
++    }
++
+@@ -72 +94,7 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-        lock (_gate)
++        var stripe = Segment(address);
++        if (Fresh(Stopwatch.GetTimestamp(), Volatile.Read(ref _lastSweep), _options.IdleLifetime)
++            && TryAcquire(stripe, address) is { } hit) return hit;
++
++        // Share the full capacity across stripes. Only admission and periodic sweeps
++        // need maintenance, always before a single stripe lock, never the reverse.
++        lock (_maintenance)
+@@ -74 +102 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-            long now = Stopwatch.GetTimestamp();
++            var now = Stopwatch.GetTimestamp();
+@@ -77,4 +105,11 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-                _lastSweep = now;
+-                foreach (var key in _slots.Where(p => p.Value.CanEvict &&
+-                    !Fresh(now, p.Value.LastUse, _options.IdleLifetime)).Select(p => p.Key).ToArray())
+-                    _slots.Remove(key);
++                Volatile.Write(ref _lastSweep, now);
++                foreach (var segment in _stripes)
++                {
++                    lock (segment)
++                    {
++                        var expired = segment.Slots.Where(p => p.Value.CanEvict &&
++                            !Fresh(now, p.Value.LastUse, _options.IdleLifetime)).Select(p => p.Key).ToArray();
++                        foreach (var key in expired) segment.Slots.Remove(key);
++                        _count -= expired.Length;
++                    }
++                }
+@@ -83 +118,19 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-            if (!_slots.TryGetValue(address, out var slot))
++            if (TryAcquire(stripe, address) is { } current) return current;
++            if (_count >= _options.MaxEntries) EvictOldest(address.ProviderKey);
++            var slot = new Slot(stripe) { Users = 1 };
++            lock (stripe) stripe.Slots.Add(address, slot);
++            _count++;
++            return slot;
++        }
++    }
++
++    // _maintenance serializes admissions. During a global capacity scan, new pins
++    // wait outside their stripe lock. Already pinned calls can still finish.
++    private void EvictOldest(PaymentProviderKey key)
++    {
++        _evicting = true;
++        try
++        {
++            long oldest = long.MaxValue;
++            PaymentAddress? victim = null;
++            foreach (var stripe in _stripes)
+@@ -85 +138 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-                if (_slots.Count >= _options.MaxEntries)
++                lock (stripe)
+@@ -87,4 +140,6 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-                    var oldest = _slots.Where(p => p.Value.CanEvict)
+-                        .OrderBy(p => p.Value.LastUse).FirstOrDefault();
+-                    if (oldest.Key == null) throw MerchantErrors.Unavailable(address.ProviderKey);
+-                    _slots.Remove(oldest.Key);
++                    foreach (var pair in stripe.Slots)
++                    {
++                        if (!pair.Value.CanEvict || pair.Value.LastUse >= oldest) continue;
++                        victim = pair.Key;
++                        oldest = pair.Value.LastUse;
++                    }
+@@ -92 +146,0 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-                _slots.Add(address, slot = new Slot());
+@@ -94,2 +148,4 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-            slot.Users++;
+-            return slot;
++            if (victim == null) throw MerchantErrors.Unavailable(key);
++            var segment = Segment(victim);
++            lock (segment) segment.Slots.Remove(victim);
++            _count--;
+@@ -96,0 +153 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
++        finally { _evicting = false; }
+@@ -111 +168 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-    // Called under _gate. Only the actual read can set the freshness timestamp.
++    // Called under the stripe lock. Only the actual read can set the freshness timestamp.
+@@ -129 +186 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-        lock (_gate)
++        lock (slot.Stripe)
+@@ -158 +215 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-        lock (_gate)
++        lock (slot.Stripe)
+@@ -203 +260 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-                lock (_gate)
++                lock (slot.Stripe)
+@@ -229 +286 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-                lock (_gate)
++                lock (slot.Stripe)
+@@ -241 +298 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-            lock (_gate)
++            lock (slot.Stripe)
+@@ -278 +335 @@ internal sealed class VersionedProviderCache : IMerchantCacheInvalidator
+-        lock (_gate)
++        lock (slot.Stripe)
