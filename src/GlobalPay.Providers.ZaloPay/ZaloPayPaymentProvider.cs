@@ -11,7 +11,7 @@ namespace GlobalPay.Providers.ZaloPay;
 /// Supports CreateOrder (/v2/create), Query (/v2/query), Refund (/v2/refund),
 /// and Dual-Key (Key1 request MAC + Key2 callback MAC) HMAC-SHA256 verification.
 /// </summary>
-public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
+public sealed partial class ZaloPayPaymentProvider : IPaymentLookupProvider, IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly ZaloPayOptions _options;
@@ -186,17 +186,52 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
         return supplied ?? current;
     }
 
-    private static void ValidateOrderId(string id, long time)
+    private static void ValidateOrderId(string id, long? time)
     {
         if (!HasDatePrefix(id) || id.Length > 40 ||
-            !id.StartsWith(VietnamDate(time).ToString("yyMMdd_", CultureInfo.InvariantCulture), StringComparison.Ordinal) ||
-            id.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c == '|'))
-            throw new ArgumentException("Expected a current Vietnam date prefix and valid app_trans_id.", nameof(id));
+            id.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c == '|') ||
+            !DateTime.TryParseExact("20" + id.Substring(0, 6), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ||
+            (time.HasValue && date != VietnamDate(time.Value)))
+            throw new ArgumentException("Invalid app_trans_id or Vietnam date prefix.", nameof(id));
+    }
+
+    async Task<PaymentResult?> IPaymentLookupProvider.FindPaymentAsync(QueryPaymentRequest request, CancellationToken ct)
+    {
+        if (request == null) throw new ArgumentNullException(nameof(request));
+        if (request.ExpectedAmount is { } amount && amount.Currency != Currency.VND)
+            throw new ArgumentException("ZaloPay payments require VND.", nameof(request));
+        string? original = request.ResolveOrderId(ProviderKey);
+        if (original == null && (request.Payment != null || request.ProviderTransactionId != null))
+            throw new ArgumentException("Supply the original app_trans_id for this payment.", nameof(request));
+
+        // A historical app_trans_id retains its original Vietnam date even after midnight or restart.
+        string id = original ?? request.MerchantOrderId;
+        if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("An app_trans_id is required.", nameof(request));
+        ValidateOrderId(id, time: null);
+        var query = original == null ? request with { ProviderOrderId = id } : request;
+        var (order, response) = await ReadOrderAsync(query, ct).ConfigureAwait(false);
+        if (response.SubReturnCode == -101)
+        {
+            if (response.ReturnCode != 2 || response.IsProcessing || response.Amount != 0 || response.ZpTransId != 0)
+                throw new PaymentProtocolException("Conflicting ZaloPay order absence evidence.", ProviderKey);
+            return null;
+        }
+        if (response.SubReturnCode is -92 or -401 or -402)
+            throw new GlobalPayException("ZaloPay rejected the order lookup.", ProviderKey,
+                response.SubReturnCode.Value.ToString(CultureInfo.InvariantCulture));
+        return MapOrder(query, order, response);
     }
 
     public async Task<PaymentResult> QueryPaymentAsync(
         QueryPaymentRequest request,
         CancellationToken cancellationToken = default)
+    {
+        var (order, response) = await ReadOrderAsync(request, cancellationToken).ConfigureAwait(false);
+        return MapOrder(request, order, response);
+    }
+
+    private async Task<(string Order, ZaloPayQueryResponse Response)> ReadOrderAsync(QueryPaymentRequest request,
+        CancellationToken cancellationToken)
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
         if (request.ProviderTransactionId is { } legacy && request.Payment?.ProviderTransactionId is { } confirmed && legacy != confirmed)
@@ -224,7 +259,11 @@ public sealed partial class ZaloPayPaymentProvider : IRefundablePaymentProvider,
             form,
             ZaloPayJsonContext.Default.ZaloPayQueryResponse,
             cancellationToken: cancellationToken).ConfigureAwait(false);
+        return (appTransId, response);
+    }
 
+    private PaymentResult MapOrder(QueryPaymentRequest request, string appTransId, ZaloPayQueryResponse response)
+    {
         PaymentStatus status = response.ReturnCode switch
         {
             1 => PaymentStatus.Succeeded,
