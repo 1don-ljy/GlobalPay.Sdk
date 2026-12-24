@@ -43,6 +43,24 @@ public static class Program
         var zalo = await gateway.GetRegistrationAsync(scope, PaymentProviders.ZaloPay);
         if (string.IsNullOrEmpty(await gateway.GenerateZaloPayRefundRequestIdAsync(zalo.Binding, "r1"))) return 7;
 
+        foreach (var registration in await gateway.ListRegistrationsAsync(scope))
+        {
+            var owner = registration.Binding;
+            bool air = owner.ChannelKey == PaymentProviders.Airwallex;
+            var prepared = await gateway.PrepareRefundAsync(owner, new RefundRequest
+            {
+                MerchantOrderId = "o", MerchantRefundId = "r1", RefundAmount = Money.Vnd(10000),
+                Payment = new PaymentIdentifiers
+                {
+                    Binding = owner, ProviderKey = owner.ProviderKey, MerchantOrderId = "o",
+                    ProviderOrderId = air ? "intent" : "order", ProviderTransactionId = air ? null : "77"
+                }
+            });
+            if (prepared.Binding != owner || string.IsNullOrWhiteSpace(prepared.ProviderRefundRequestId)) return 11;
+            if (owner.ChannelKey == PaymentProviders.ZaloPay &&
+                prepared != await gateway.PrepareZaloPayRefundAsync(owner, prepared)) return 12;
+        }
+
         var dynamicServices = new ServiceCollection();
         dynamicServices.AddScoped(_ => new MerchantStore());
         dynamicServices.AddGlobalPay().AddMomo().UseConfigurationStore<MerchantStore>();

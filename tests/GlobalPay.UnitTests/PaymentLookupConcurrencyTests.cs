@@ -53,6 +53,78 @@ public sealed class PaymentLookupConcurrencyTests
         }
     };
 
+    private static RefundRequest RefundInput(PaymentBinding shop) => new()
+    {
+        MerchantOrderId = "same-order", MerchantRefundId = "same-refund",
+        RefundAmount = shop.ChannelKey == PaymentProviders.Airwallex ? Money.Hkd(25) : Money.Vnd(10000),
+        Payment = Restore(shop).Payment! with
+        {
+            ProviderOrderId = shop.ChannelKey == PaymentProviders.Airwallex ? "intent" : "261212_attempt",
+            ProviderTransactionId = shop.ChannelKey == PaymentProviders.Airwallex ? null : "123"
+        }
+    };
+
+    [Theory]
+    [InlineData("airwallex")]
+    [InlineData("momo")]
+    [InlineData("zalopay")]
+    public async Task CancellationAndDeadlineOfTwoPreparedRefundsNeverReplayOrChangeAccounts(string channel)
+    {
+        var store = new TestMerchantStore();
+        var first = Publish(store, channel, 11, 1);
+        var second = Publish(store, channel, 22, 1);
+        var handler = new PendingRefundChannel();
+        using var http = new HttpClient(handler);
+        using var root = Build(store, http, TimeSpan.FromSeconds(1));
+        var gateway = root.GetRequiredService<IPaymentGateway>();
+        var a = await gateway.PrepareRefundAsync(first, RefundInput(first));
+        var b = await gateway.PrepareRefundAsync(second, RefundInput(second));
+        using var cts = new CancellationTokenSource();
+        var cancelled = gateway.RefundAsync(first, a, cts.Token);
+        var timedOut = gateway.RefundAsync(second, b);
+        await handler.BothArrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        var error = await Assert.ThrowsAsync<PaymentApiException>(() => timedOut);
+        Assert.Equal("TIMEOUT", error.ProviderErrorCode);
+        Assert.Equal(new[] { "11", "22" }, handler.Owners.OrderBy(x => x));
+        Assert.Equal(a, await gateway.PrepareRefundAsync(first, a));
+        Assert.Equal(b, await gateway.PrepareRefundAsync(second, b));
+        Assert.Equal(2, handler.Owners.Count);
+    }
+
+    private sealed class PendingRefundChannel : HttpMessageHandler
+    {
+        internal readonly TaskCompletionSource BothArrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<string> Owners = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/authentication/login")
+                return JsonResponse($$"""{"token":"{{request.Headers.GetValues("x-login-as").Single()}}"}""");
+            var body = await request.Content!.ReadAsStringAsync(ct);
+            if (path == "/v2/refund")
+            {
+                var fields = body.Split('&');
+                var owner = fields.Single(i => i.StartsWith("app_id=", StringComparison.Ordinal)).Split('=')[1];
+                Assert.Contains(fields, i => i.StartsWith("m_refund_id=", StringComparison.Ordinal) &&
+                    i.EndsWith("_" + owner + "_same-refund", StringComparison.Ordinal));
+                Owners.Enqueue(owner);
+            }
+            else
+            {
+                using var json = JsonDocument.Parse(body);
+                Assert.True(path is "/api/v1/pa/refunds/create" or "/v2/gateway/api/refund");
+                Owners.Enqueue(path == "/api/v1/pa/refunds/create" ? request.Headers.Authorization!.Parameter!
+                    : json.RootElement.GetProperty("partnerCode").GetString()!);
+            }
+            if (Owners.Count == 2) BothArrived.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("Expected cancellation or timeout.");
+        }
+    }
+
     private static ServiceProvider Build(TestMerchantStore store, HttpClient http, TimeSpan timeout)
     {
         var services = new ServiceCollection();
@@ -70,23 +142,13 @@ public sealed class PaymentLookupConcurrencyTests
     {
         var store = new TestMerchantStore();
         var shops = new[] { Publish(store, channel, 11, 1), Publish(store, channel, 22, 1) };
-        RefundRequest Input(PaymentBinding shop) => new()
-        {
-            MerchantOrderId = "same-order", MerchantRefundId = "same-refund",
-            RefundAmount = channel == "airwallex" ? Money.Hkd(25) : Money.Vnd(10000),
-            Payment = Restore(shop).Payment! with
-            {
-                ProviderOrderId = channel == "airwallex" ? "intent" : "261212_attempt",
-                ProviderTransactionId = channel == "airwallex" ? null : "123"
-            }
-        };
         var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException("Unexpected request"));
         using var client = new HttpClient(handler);
         RefundRequest[] saved;
         using (var root = Build(store, client, TimeSpan.FromSeconds(10)))
         {
             var gateway = root.GetRequiredService<IPaymentGateway>();
-            var mismatch = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.PrepareRefundAsync(shops[0], Input(shops[1])));
+            var mismatch = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.PrepareRefundAsync(shops[0], RefundInput(shops[1])));
             Assert.Equal("MERCHANT_BINDING_MISMATCH", mismatch.ProviderErrorCode);
             Assert.Equal(0, store.Reads);
             var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -94,7 +156,7 @@ public sealed class PaymentLookupConcurrencyTests
             {
                 var shop = shops[i % 2];
                 await start.Task;
-                var result = await gateway.PrepareRefundAsync(shop, Input(shop));
+                var result = await gateway.PrepareRefundAsync(shop, RefundInput(shop));
                 Assert.Equal(shop, result.Binding);
                 Assert.Equal(shop, result.Payment!.Binding);
                 if (channel == "zalopay") Assert.EndsWith("_" + shop.MerchantId + "_same-refund", result.ProviderRefundRequestId);
