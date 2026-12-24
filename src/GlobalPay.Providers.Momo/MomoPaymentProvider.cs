@@ -33,8 +33,19 @@ public sealed partial class MomoPaymentProvider : IPaymentLookupProvider, IRefun
     public static PaymentProviderDescriptor Describe(MomoOptions options)
     {
         if (options == null) throw new ArgumentNullException(nameof(options));
-        return new PaymentProviderDescriptor
+        return Describe(options, options.ConfirmationStore != null);
+    }
+
+    /// <summary>Describe a directory revision without loading credentials or resolving the decision store.
+    /// Live confirmation requires the same durable journal on every worker.</summary>
+    public static PaymentProviderDescriptor Describe(MomoOptions options, bool hasConfirmationStore)
+    {
+        if (options == null) throw new ArgumentNullException(nameof(options));
+        var descriptor = new PaymentProviderDescriptor
         {
+            Capabilities = PaymentCapability.CreatePayment | PaymentCapability.QueryPayment | PaymentCapability.FindPayment |
+                PaymentCapability.PrepareRefund | PaymentCapability.Refund | PaymentCapability.QueryRefund |
+                PaymentCapability.QueryPaymentMethods | PaymentCapability.VerifyPaymentNotification,
             ProviderKey = options.ProviderKey,
             ChannelKey = PaymentProviders.Momo,
             Preparation = new Checkout(options),
@@ -47,6 +58,9 @@ public sealed partial class MomoPaymentProvider : IPaymentLookupProvider, IRefun
             Methods = BuildMethods(options),
             SupportedWalletBrands = new[] { "momo" }
         };
+        return options.UseSandbox || hasConfirmationStore
+            ? descriptor.WithOperation(PaymentCapability.ConfirmPayment, MomoGatewayBuilderExtensions.ConfirmPayment)
+            : descriptor;
     }
 
     public async Task<PaymentResult> CreatePaymentAsync(

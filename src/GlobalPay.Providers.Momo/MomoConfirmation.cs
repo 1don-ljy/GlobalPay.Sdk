@@ -38,7 +38,7 @@ internal sealed class MomoAuthorization : IPaymentAuthorization
 public static partial class MomoGatewayBuilderExtensions
 {
     // Finishing an existing hold is permitted while draining. Revoked registrations are always blocked.
-    private static readonly PaymentOperation<MomoConfirmationRequest, PaymentResult> ConfirmPayment =
+    internal static readonly PaymentOperation<MomoConfirmationRequest, PaymentResult> ConfirmPayment =
         new(PaymentProviders.Momo, false, (provider, request, ct) =>
             provider is MomoPaymentProvider momo ? momo.ConfirmAsync(request, ct)
                 : throw new GlobalPayException("MoMo confirmation unavailable.", provider.ProviderKey, "UNSUPPORTED_OPERATION"));
