@@ -68,12 +68,20 @@ HAVING COUNT(*) > 1;
 
 测试工程使用 `Microsoft.Data.Sqlite` 10.0.16 和 `SQLitePCLRaw.bundle_e_sqlite3` 3.0.5，并直接检查运行中的 SQLite 版本。复制宿主示例时请独立检查自己的依赖和实际加载版本，参考 [GHSA-2m69-gcr7-jv3q](https://github.com/advisories/GHSA-2m69-gcr7-jv3q)。五个 SDK 包均不引入 SQLite。
 
+### 接入三渠道统一补查
+
+- 同步升级 Core 和渠道包，重新编译调用方。保留现有 `QueryPaymentAsync` 调用。需要恢复中断的支付时，导入 `GlobalPay`，用 [FindPaymentAsync](src/GlobalPay.Core/Gateway/PaymentLookup.cs) 一次查询原绑定。见[可编译示例与返回规则](README.zh-CN.md#建单中断后统一补查)。
+- 原 `IPaymentGateway`、`IPaymentProvider` 无新增必实现成员。SDK 的独立构建器和 DI 都提供补查。自定义网关或装饰器要实现 `IPaymentLookupGateway` 并在授权后转发。自定义渠道实现 `IPaymentLookupProvider`。缺少能力报 `UNSUPPORTED_OPERATION`，不能将其当作查无此单。
+- 恢复 `PaymentIdentifiers`、原业务单号和预留金额币种。MoMo、ZaloPay 必须保留建单前预留的 `ProviderOrderId`。仅传 `MerchantOrderId` 的旧式调用代表该值就是实际发往渠道的 `orderId` 或 `app_trans_id`。不确定时先核对，不能为丢失的尝试编号猜测替代值。
+- MoMo 的 `42` 仍抛出渠道错误。ZaloPay 的 `2/-101` 在无冲突证据时仅由补查返回 `null`，原查单继续返回 `Pending`。补查遇到 `-92`、`-401`、`-402` 抛出保留子码的请求错误。原受理记录、已知渠道编号和已确认的终态不会因一次空结果而失效。
+- 验收时在建单后丢弃响应，重启两个进程同时补查，确认没有第二次建单。跨日恢复 ZaloPay 原日期，检查 MoMo 授权条件及 Airwallex 重复回调。参见[独立进程回归](tests/GlobalPay.UnitTests/MerchantProcessTests.cs)和[并发隔离测试](tests/GlobalPay.UnitTests/PaymentLookupConcurrencyTests.cs)。
+
 ### 升级 Airwallex 登录与补查
 
 1. **先升级存储。** 商户注册、订单、尝试、端点及其他保存原绑定的记录都要能读写可空的 `LoginAsAccountId`。保留 `AccountId` 作为代收账户。原构造函数仍可用，新重载最后两个参数为 `accountId`、`loginAsAccountId`。旧绑定默认登录账户为空。不要从当前默认账户推断旧单身份。
 2. **再升级进程。** [SQLite 示例](samples/Host/SqliteAirwallexStore.cs)的 `Initialize()` 在事务中增补 `login_account`，旧记录保留 NULL。上线前升级主库和配置副本，更新支付、对账、回调、管理和任务节点。旧节点无法表达新身份，启用前先排空。回退时保留能识别完整绑定的服务处理已发生交易。
 3. **按密钥授权启用。** 需要支付登录账户时设置 `AirwallexOptions.LoginAsAccountId`。同一 Client ID 下改登录账户也要新建注册。旧单留在原绑定。支付登录、订阅管理登录、代收和验签分别配置。支付与订阅管理默认沙箱均为 `https://api.sandbox.airwallex.com`，核对代理与出站白名单。直接引用 `SandboxBaseUrl` 常量的调用方须重新编译。生产地址不变，外部注册和订阅管理仍拒绝自定义地址。
-4. **接入补查。** 引用 Airwallex 包并导入 `GlobalPay.Providers.Airwallex`。缺少意图 ID 时传原绑定、商户单号、预留金额和原请求号给 `FindAirwallexPaymentByMerchantOrderIdAsync`，已有意图 ID 时仍用 `QueryPaymentAsync`。旧单缺少尝试证据、存在多条结果或回传请求号冲突时先核实归属。查不到时保留原预留，禁止自动重新建单。
+4. **接入补查。** 传原绑定、商户单号、预留金额和原请求号给 `FindPaymentAsync`。若已知意图 ID，一并传入，SDK 会直接按 ID 读取。原 `FindAirwallexPaymentByMerchantOrderIdAsync` 仍可在没有意图 ID 时使用。旧单缺少尝试证据、存在多条结果或回传请求号冲突时先核实归属。查不到时保留原预留，禁止自动重新建单。
 5. **核对业务字段。** `PaymentResult.Metadata` 和 `WebhookEvent.Metadata` 保留渠道实际返回的支付信息，默认 System.Text.Json 序列化忽略这两个属性。如果回调消费依赖这些字段，显式保存必要值并同步更新消费者。详见[补查与重启恢复](docs/airwallex-recovery.md)。
 
 ### 复核中断的退款查询

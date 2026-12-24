@@ -7,6 +7,7 @@
 | 接入点 | 代码中的变化 | 升级时核对 |
 | --- | --- | --- |
 | 网关及自定义实现 | [网关接口](../src/GlobalPay.Core/Abstractions/IPaymentGateway.cs)保持 2.0 契约。按键准备与按选择提交由[扩展方法](../src/GlobalPay.Core/Merchants/PaymentPreparation.cs)实现 | 重新编译使用新方法的代码。目录和点查均从渠道的 `Describe` 投影准备规则 |
+| 统一支付补查 | [FindPaymentAsync](../src/GlobalPay.Core/Gateway/PaymentLookup.cs) 通过可选网关和渠道能力工作，保留原查单及 Airwallex 专用入口 | 自定义装饰器要转发补查。按[迁移步骤](../MIGRATION.md#接入三渠道统一补查)区分缺少能力、空结果、待核对和错误 |
 | 未发送的预留 | 产品、关联字段、端点与订单明细参与条件校验。v4 包含非空白描述、非空元数据或渠道明细。v5 另固定登录账户 | 按[已预留条件测试](../tests/GlobalPay.UnitTests/ReservedChannelTermsTests.cs)检查旧数据。仅有查单字段时先对账 |
 | Airwallex 原单恢复 | [按商户单号补查](airwallex-recovery.md)是渠道扩展。支付结果与已验签事件提供实际返回的元数据 | 迁移登录身份列与沙箱地址，检查请求号冲突时暂停关联、查单与回调并发时仅入账一次 |
 | 交易状态 | Airwallex 的实扣与订单金额分开。MoMo 授权可确认或取消，指令出站前互斥预留 | 仅在确认扣款成功后履约。按[多进程测试](../tests/GlobalPay.UnitTests/MomoDecisionProcessTests.cs)演练超时和重启 |

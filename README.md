@@ -138,7 +138,7 @@ public static partial class Examples
 
 Keys are trimmed and case-insensitive within a tenant and environment. The short form uses the normalized key as the stable registration ID. Use the explicit binding overload below for your own tenant, ID or state. Fixed registrations copy options at startup. Rebuild the gateway to rotate their credentials.
 
-Authorize the registration key on the server. After a timeout, use `ReconcileAirwallexAsync` below to restore the original `SavedPayment`. Save a recovered PaymentIntent ID as `ProviderOrderId` after verifying the attempt.
+Authorize the registration key on the server. After a timeout, use `FindReservedPaymentAsync` below to restore the original `SavedPayment`. Save a recovered PaymentIntent ID as `ProviderOrderId` after verifying the attempt.
 
 For an [API key covering multiple accounts](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys), set `AirwallexOptions.LoginAsAccountId` to the payment login account when required. Single-account keys normally omit it. Each registration owns its bearer cache. Save the login identity separately from the delegated `OnBehalfOfAccountId`, event owner `WebhookAccountId` and webhook management credentials. Change registration when switching login accounts. Both APIs default to `https://api.sandbox.airwallex.com` in the sandbox.
 
@@ -248,16 +248,11 @@ public static partial class Examples
         return await gateway.CreatePaymentAsync(choice, ct);
     }
 
-    public static async Task<PaymentResult?> ReconcileAirwallexAsync(
+    public static Task<PaymentResult?> FindReservedPaymentAsync(
         IPaymentGateway gateway, SavedPayment saved, CancellationToken ct)
     {
         var query = saved.Restore();
-        var binding = query.Payment!.Binding!;
-        if (binding.ChannelKey != PaymentProviders.Airwallex)
-            throw new ArgumentException("Expected an Airwallex payment.", nameof(saved));
-        if (query.Payment.ProviderOrderId != null)
-            return await gateway.QueryPaymentAsync(binding, query, ct);
-        return await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(binding, query, ct);
+        return gateway.FindPaymentAsync(query.Payment!.Binding!, query, ct);
     }
 
     public static Task<PaymentResult> QueryAsync(IPaymentGateway gateway, PaymentBinding saved,
@@ -292,13 +287,27 @@ Here `r` is the prepared request. Establish whether the attempt was sent. Keep t
 **Channel recovery.**
 
 - Airwallex success, cancellation and failure carry no payment action. A 401 invalidates only the rejected bearer. The next call logs in again. No request is automatically replayed. See [authentication errors](https://www.airwallex.com/docs/api/errors).
-- On an interrupted Airwallex create, use `QueryPaymentAsync` for a known intent ID. Otherwise call [FindAirwallexPaymentByMerchantOrderIdAsync](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs) on the original binding with the merchant order, saved request ID and expected amount. Only a complete empty page returns `null`. Keep the reservation. Never automatically create again. Multiple candidates or more pages raise `AIRWALLEX_PAYMENT_AMBIGUOUS`. A mismatch, missing evidence for the saved request or invalid page raises `INVALID_RESPONSE`. Review both outcomes before fulfillment. A timeout or HTTP error remains a separate failure.
+- For a missing Airwallex intent ID, `FindPaymentAsync` recovers by merchant order. The original [FindAirwallexPaymentByMerchantOrderIdAsync](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs) remains available for that case only. Multiple candidates or more pages raise `AIRWALLEX_PAYMENT_AMBIGUOUS`. A mismatch, missing evidence for the saved request or invalid page raises `INVALID_RESPONSE`. Review both outcomes before fulfillment.
 - The MoMo quickstart enables `RequireCheckoutUrls` to check that order overrides and defaults supply both URLs. The default is off for existing integrations. External merchants still need a trusted notification endpoint. Do not fulfill on `Authorized`. The host handles confirmation or cancellation for manual capture.
 - ZaloPay checks the [current date in Vietnam](https://docs.zalopay.vn/docs/specs/order-create/) for new orders. Inject `UtcNow` for tests. `ExplicitAppTimeMs` cannot backdate an order.
 
+### Find a payment after an interrupted submission
+
+Use `gateway.FindPaymentAsync(binding, query, ct)` for all three channels. Import `GlobalPay` and supply the original binding and `QueryPaymentRequest` from your server-side reservation. `QueryPaymentAsync` retains its existing known-order behavior. Both accept the original active or draining registration. Revocation blocks both.
+
+| Channel | How the lookup works | When the order is missing |
+| --- | --- | --- |
+| Airwallex | A known intent ID goes directly to the ID endpoint. Without it the SDK searches the merchant order under that account and verifies any saved request ID | Only a complete empty page returns `null`. A failed ID read never starts a list search |
+| MoMo | Use the original `orderId` saved as `ProviderOrderId` | [Code 42](https://developers.momo.vn/v3/docs/payment/api/result-handling/resultcode/) can also mean an invalid ID. It stays an error |
+| ZaloPay | Use the original `app_trans_id` including its Vietnam date, even after midnight | [Code 2 with subcode -101](https://docs.zalopay.vn/docs/developer-tools/knowledge-base/status-codes/) returns `null` only without processing, amount or transaction evidence |
+
+A bare `MerchantOrderId` on MoMo or ZaloPay must be the exact reference sent to the channel. If you supply `Payment` or a legacy transaction reference, supply the original provider order ID too. Never derive it from a request ID, settlement ID or today's date.
+
+`null` means no match on this read. `Pending` is a returned payment status. Timeouts, cancellation, rejected requests and ambiguous evidence are separate outcomes. Keep your reservation and never automatically create again. Verify identifiers, amount and business ownership before posting credit. Custom gateways and providers must opt into [payment lookup](src/GlobalPay.Core/Gateway/PaymentLookup.cs) or the call fails with `UNSUPPORTED_OPERATION`.
+
 ### Recover an order from stored fields
 
-This example saves `PaymentIdentifiers` linked to the business order and the expected amount as scalar fields. After restart, use `ReconcileAirwallexAsync` for Airwallex and `RecoverAsync` for a known provider order on other channels. Retain the original reservation. Preserve known IDs when a query or notification omits one. Save `RefundIdentifiers` for refunds in the same way. Avoid serializing entire SDK objects and log only explicitly approved fields.
+This example saves `PaymentIdentifiers` linked to the business order and the expected amount as scalar fields. After restart, the `FindReservedPaymentAsync` example above works across channels. The MoMo quickstart uses `RecoverAsync` for a known order. Retain the original reservation. Preserve known IDs when a query or notification omits one. Save `RefundIdentifiers` for refunds in the same way. Avoid serializing entire SDK objects and log only explicitly approved fields.
 
 ```csharp
 public sealed record SavedPayment(

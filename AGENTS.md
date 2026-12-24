@@ -81,6 +81,7 @@ Use `IPaymentGateway` as the business entry point. Derive `PaymentScope` from se
 1. **Core contract** in [IPaymentProvider.cs](src/GlobalPay.Core/Abstractions/IPaymentProvider.cs)
    - `IPaymentProvider` exposes `ProviderKey`, `Descriptor`, `CreatePaymentAsync` and `QueryPaymentAsync`.
 2. **Optional capabilities**
+   - [FindPaymentAsync](src/GlobalPay.Core/Gateway/PaymentLookup.cs) uses optional `IPaymentLookupGateway` and `IPaymentLookupProvider` contracts. Keep `QueryPaymentAsync` compatible. Resolve the original binding once, allow draining, reject revocation, and verify typed identifiers before returning. Never reconstruct an attempt, reroute or replay a create. Reserve null for clear absence. Keep channel codes and search rules in their providers.
    - `IRefundablePaymentProvider` submits a refund and `IRefundQueryProvider` queries its outcome.
    - `IWebhookPaymentProvider` exposes `CanHandleWebhook` and `VerifyAndParseWebhookAsync`. A match from the sniffer grants no authority. [IWebhookNotificationProvider](src/GlobalPay.Core/Models/WebhookNotification.cs) adds `VerifyNotificationAsync`.
    - `IPaymentMethodQueryProvider` exposes `GetAvailablePaymentMethodsAsync`.

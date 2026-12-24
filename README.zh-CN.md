@@ -138,7 +138,7 @@ public static partial class Examples
 
 同一租户、同一环境内，注册键会去除首尾空格并忽略大小写。简写注册使用规范化的注册键作为稳定注册 ID。要指定租户、稳定 ID 或状态，可用下一段的显式绑定重载。固定配置在注册时复制，轮换凭据需要重建网关。
 
-下单前由服务端授权具体注册键。超时后用下文的 `ReconcileAirwallexAsync` 恢复原 `SavedPayment`。核对本次尝试后将找回的 PaymentIntent ID 补存到 `ProviderOrderId`。
+下单前由服务端授权具体注册键。超时后用下文的 `FindReservedPaymentAsync` 恢复原 `SavedPayment`。核对本次尝试后将找回的 PaymentIntent ID 补存到 `ProviderOrderId`。
 
 [一把密钥覆盖多个账户](https://www.airwallex.com/docs/developer-tools/api/manage-api-keys)且需要账户级权限时，给每个注册设置独立的 `AirwallexOptions.LoginAsAccountId`。单账户密钥通常留空。各注册独立缓存令牌。分开保存支付登录账户、代收账户 `OnBehalfOfAccountId`、事件账户 `WebhookAccountId` 和订阅管理凭据。切换登录账户要新建注册。支付和订阅管理默认使用同一沙箱地址 `https://api.sandbox.airwallex.com`。
 
@@ -246,16 +246,11 @@ public static partial class Examples
         return await gateway.CreatePaymentAsync(choice, ct);
     }
 
-    public static async Task<PaymentResult?> ReconcileAirwallexAsync(
+    public static Task<PaymentResult?> FindReservedPaymentAsync(
         IPaymentGateway gateway, SavedPayment saved, CancellationToken ct)
     {
         var query = saved.Restore();
-        var binding = query.Payment!.Binding!;
-        if (binding.ChannelKey != PaymentProviders.Airwallex)
-            throw new ArgumentException("Expected an Airwallex payment.", nameof(saved));
-        if (query.Payment.ProviderOrderId != null)
-            return await gateway.QueryPaymentAsync(binding, query, ct);
-        return await gateway.FindAirwallexPaymentByMerchantOrderIdAsync(binding, query, ct);
+        return gateway.FindPaymentAsync(query.Payment!.Binding!, query, ct);
     }
 
     public static Task<PaymentResult> QueryAsync(IPaymentGateway gateway, PaymentBinding saved,
@@ -290,13 +285,27 @@ public static partial class Examples
 **渠道恢复。**
 
 - Airwallex 返回成功、取消或失败时不再提供支付动作。收到 401 只失效本次使用的令牌，后续调用重新登录，原请求不会自动重发。[认证错误说明](https://www.airwallex.com/docs/api/errors)
-- Airwallex 建单响应丢失时，有意图 ID 就用 `QueryPaymentAsync`。缺少 ID 时，按原绑定、商户单号、原请求号和预留金额调用 [FindAirwallexPaymentByMerchantOrderIdAsync](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs)。仅完整空页返回 `null`，保留预留，禁止自动重建。多条或有下一页报 `AIRWALLEX_PAYMENT_AMBIGUOUS`。标识冲突、原请求号缺少渠道佐证或分页异常报 `INVALID_RESPONSE`。两种情况均暂停自动确认。超时和 HTTP 错误单独处理。
+- Airwallex 缺少意图 ID 时，`FindPaymentAsync` 按商户单号补查。原有的 [FindAirwallexPaymentByMerchantOrderIdAsync](src/GlobalPay.Providers.Airwallex/AirwallexPaymentLookup.cs) 仍限用在缺少意图 ID 时。多条或有下一页报 `AIRWALLEX_PAYMENT_AMBIGUOUS`。标识冲突、原请求号缺少渠道佐证或分页异常报 `INVALID_RESPONSE`。两种情况均暂停自动确认。
 - MoMo 快速示例开启 `RequireCheckoutUrls`，检查订单和配置合并后的通知与跳转地址是否齐全。默认关闭以兼容旧接入，外部注册的受信任通知地址要求始终有效。`Authorized` 不触发履约。手动扣款由宿主按签约产品完成确认或取消。
 - ZaloPay 按[越南当日](https://docs.zalopay.vn/docs/specs/order-create/)校验新单。测试可注入 `UtcNow`。`ExplicitAppTimeMs` 不能把昨日订单当成今日新单。
 
+### 建单中断后统一补查
+
+导入 `GlobalPay`，从服务端预留记录还原原绑定和 `QueryPaymentRequest`。三个渠道统一调用 `gateway.FindPaymentAsync(binding, query, ct)`。已有的 `QueryPaymentAsync` 保持原查单语义。两个入口都支持原 `Active` 或 `Draining` 绑定，`Revoked` 拒绝。
+
+| 渠道 | 查询依据 | 未找到时的行为 |
+| --- | --- | --- |
+| Airwallex | 有意图 ID 直接查询。缺少时按原账户和商户订单号搜索，并核对已保存的请求号 | 仅完整空页返回 `null`。按 ID 查询失败不会触发列表搜索 |
+| MoMo | 原 `orderId`，保存在 `ProviderOrderId` | [错误码 42](https://developers.momo.vn/v3/docs/payment/api/result-handling/resultcode/) 也可能表示编号无效，保留原错误 |
+| ZaloPay | 原 `app_trans_id`，跨日保留原越南日期前缀 | [返回码 2、子码 -101](https://docs.zalopay.vn/docs/developer-tools/knowledge-base/status-codes/) 且没有处理中、非零金额或交易号等冲突证据时返回 `null` |
+
+MoMo 和 ZaloPay 仅传 `MerchantOrderId` 时，它必须恰好是原来发给渠道的订单编号。只要传入 `Payment` 或旧交易引用，就必须同时提供原 `ProviderOrderId`。不能从请求号、成交流水或今天的日期重建。
+
+`null` 仅表示本次没有匹配记录。`Pending` 是已返回的交易状态。超时、取消、拒绝请求和结果不唯一分别处理。保留原预留，禁止自动重建，入账前核对标识、金额及业务归属。自定义网关和渠道需实现[可选补查能力](src/GlobalPay.Core/Gateway/PaymentLookup.cs)，缺失时报 `UNSUPPORTED_OPERATION`。
+
 ### 按字段恢复原单
 
-以下示例将已关联业务订单的 `PaymentIdentifiers` 和原单金额保存为标量。重启后，Airwallex 使用 `ReconcileAirwallexAsync`，其他渠道已有订单号时使用 `RecoverAsync`。保留原预留，后续查单或回调缺少某个编号时不要用空值覆盖它。退款同样保存 `RefundIdentifiers`。避免整体序列化 SDK 对象，日志只记录允许的字段。
+以下示例将已关联业务订单的 `PaymentIdentifiers` 和原单金额保存为标量。重启后三个渠道均可使用上文的 `FindReservedPaymentAsync`。MoMo 快速示例中的 `RecoverAsync` 用于已知原订单号的查单。保留原预留，后续查单或回调缺少某个编号时不要用空值覆盖它。退款同样保存 `RefundIdentifiers`。避免整体序列化 SDK 对象，日志只记录允许的字段。
 
 ```csharp
 public sealed record SavedPayment(

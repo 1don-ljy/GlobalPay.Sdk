@@ -217,7 +217,7 @@ HTTP 层按收到的字节构造 `WebhookRawContext.RawBody`，保留签名所�
 
 跨账户事件的额外归属检查由 [SDK](../src/GlobalPay.Providers.Airwallex/AirwallexPaymentProvider.cs)执行。已经通过外层验签但对象账户冲突或缺少所需证据时，抛出 `PaymentProtocolException`。暂停履约或额度变更，按原绑定查单或查退。通过原账户发出的创建和查询 API 调用允许响应省略代收字段。
 
-已验签支付通知通过 `PaymentNotification.Payment.Metadata` 提供只读业务字段。先检查绑定和金额币种，再与原业务单核对。缺失时不要用本地建单请求补齐。默认 System.Text.Json 输出忽略这些字段，跨进程投递时显式选取所需内容。若缺少意图 ID，使用[商户单号补查](airwallex-recovery.md)，查单与回调共用原单入账事务和待办唯一键。
+已验签支付通知通过 `PaymentNotification.Payment.Metadata` 提供只读业务字段。先检查绑定和金额币种，再与原业务单核对。缺失时不要用本地建单请求补齐。默认 System.Text.Json 输出忽略这些字段，跨进程投递时显式选取所需内容。若缺少意图 ID，`FindPaymentAsync` 会按[商户单号补查](airwallex-recovery.md)，查单与回调共用原单入账事务和待办唯一键。
 
 `PaymentNotification.Payment.SubscriptionAccountId` 和 `RefundNotification.AccountId` 保留外层事件账户。支付事件须核对原意图和订单金额，`SUCCEEDED` 但实扣不符或缺失时按 `Pending` 处理。退款核对原支付意图、退款号、币种和**该笔退款的预留金额**。部分退款不能直接与原支付总额比较。详见[支付和退款账户回归测试](../tests/GlobalPay.UnitTests/AirwallexWebhookTests.cs)。
 
