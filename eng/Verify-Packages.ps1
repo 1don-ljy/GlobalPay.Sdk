@@ -72,6 +72,26 @@ function Test-PackageContents([string]$id, [string]$version) {
     } finally { $archive.Dispose() }
 }
 
+function Test-PaymentLookupSurface {
+    $paths = foreach ($project in $projects) { "$feed/$($project.BaseName).$current.nupkg" }
+    $api = & "$PSScriptRoot/Get-PublicApi.ps1" -Package $paths
+    $api | Export-Csv -LiteralPath "$work/public-api.csv" -NoTypeInformation
+    # The 2.0 baseline predates both lookup extensions and cannot catch a reintroduced alias.
+    $parameters = '(GlobalPay.IPaymentGateway,GlobalPay.PaymentBinding,GlobalPay.QueryPaymentRequest,System.Threading.CancellationToken)'
+    $expected = "M:GlobalPay.PaymentLookupExtensions.FindPaymentAsync$parameters"
+    foreach ($tfm in 'net462', 'netstandard2.0', 'net8.0') {
+        $matchesForTarget = @($api | Where-Object {
+            $_.Framework -eq $tfm -and $_.Extension -and $_.Id.EndsWith($parameters, [StringComparison]::Ordinal) -and
+            $_.Returns -cmatch '^System\.Threading\.Tasks\.Task<GlobalPay\.PaymentResult\??>$'
+        })
+        if ($matchesForTarget.Count -ne 1 -or $matchesForTarget[0].Package -cne 'GlobalPay.Core' -or
+            $matchesForTarget[0].Id -cne $expected) {
+            throw "Unexpected payment lookup extensions for $tfm. Review $work/public-api.csv"
+        }
+    }
+    Write-Output 'PASS one bound payment lookup extension across all SDK packages on each target'
+}
+
 function Test-MajorChanges {
     # Every reviewed diagnostic must occur exactly once in Core for each target. No wildcard suppressions.
     $expected = foreach ($tfm in "net462", "netstandard2.0", "net8.0") {
@@ -143,6 +163,8 @@ foreach ($project in $projects) {
         & "$tools/apicompat.exe" package "$feed/$id.$current.nupkg" --baseline-package "$feed/$id.$v1.nupkg"
     }
 }
+
+Test-PaymentLookupSurface
 
 # Keep both historical consumers immutable. Only replace binaries within the same major.
 Build-Consumer "app-legacy" "$work/v1" $legacy $false
