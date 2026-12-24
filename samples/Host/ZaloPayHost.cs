@@ -1,4 +1,3 @@
-using GlobalPay.Providers.ZaloPay;
 using Microsoft.Data.Sqlite;
 
 namespace GlobalPay.Samples;
@@ -277,7 +276,7 @@ public sealed class ZaloPayHost
             if (Existing(db) is { } existing) return existing;
             original = ReadPaid(db);
         }
-        var request = await _gateway.PrepareZaloPayRefundAsync(_binding, new RefundRequest
+        var request = await _gateway.PrepareRefundAsync(_binding, new RefundRequest
         {
             MerchantOrderId = (string)original[0], MerchantRefundId = refund, RefundAmount = value,
             Payment = new PaymentIdentifiers
@@ -322,7 +321,7 @@ public sealed class ZaloPayHost
                 ProviderRefundId = row[1] as string, ExpectedAmount = Money.Vnd((long)row[2])
             });
         }
-        catch (PaymentProtocolException error) when (error.InnerException is ZaloPayRefundConflictException conflict)
+        catch (PaymentProtocolException error) when (error.InnerException is IRefundConflictEvidence conflict)
         {
             // Locate the reservation by our own keys, even when the response names another merchant refund.
             var ids = new RefundIdentifiers

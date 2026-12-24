@@ -66,6 +66,68 @@ public sealed class PaymentLookupConcurrencyTests
     [InlineData("airwallex")]
     [InlineData("momo")]
     [InlineData("zalopay")]
+    public async Task ConcurrentRefundPreparationPinsEachTenantWithoutHttpAndRechecksAfterRotation(string channel)
+    {
+        var store = new TestMerchantStore();
+        var shops = new[] { Publish(store, channel, 11, 1), Publish(store, channel, 22, 1) };
+        RefundRequest Input(PaymentBinding shop) => new()
+        {
+            MerchantOrderId = "same-order", MerchantRefundId = "same-refund",
+            RefundAmount = channel == "airwallex" ? Money.Hkd(25) : Money.Vnd(10000),
+            Payment = Restore(shop).Payment! with
+            {
+                ProviderOrderId = channel == "airwallex" ? "intent" : "261212_attempt",
+                ProviderTransactionId = channel == "airwallex" ? null : "123"
+            }
+        };
+        var handler = new RecordedHttpMessageHandler((_, _, _) => throw new InvalidOperationException("Unexpected request"));
+        using var client = new HttpClient(handler);
+        RefundRequest[] saved;
+        using (var root = Build(store, client, TimeSpan.FromSeconds(10)))
+        {
+            var gateway = root.GetRequiredService<IPaymentGateway>();
+            var mismatch = await Assert.ThrowsAsync<GlobalPayException>(() => gateway.PrepareRefundAsync(shops[0], Input(shops[1])));
+            Assert.Equal("MERCHANT_BINDING_MISMATCH", mismatch.ProviderErrorCode);
+            Assert.Equal(0, store.Reads);
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tasks = Enumerable.Range(0, Batch).Select(async i =>
+            {
+                var shop = shops[i % 2];
+                await start.Task;
+                var result = await gateway.PrepareRefundAsync(shop, Input(shop));
+                Assert.Equal(shop, result.Binding);
+                Assert.Equal(shop, result.Payment!.Binding);
+                if (channel == "zalopay") Assert.EndsWith("_" + shop.MerchantId + "_same-refund", result.ProviderRefundRequestId);
+                else Assert.Equal("same-refund", result.ProviderRefundRequestId);
+                return result;
+            }).ToArray();
+            start.SetResult();
+            saved = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(2, saved.Distinct().Count());
+            Assert.Equal(2, store.Loads);
+        }
+
+        Publish(store, channel, 11, 2, MerchantState.Revoked);
+        Publish(store, channel, 22, 2);
+        using var restarted = Build(store, client, TimeSpan.FromSeconds(10));
+        var next = restarted.GetRequiredService<IPaymentGateway>();
+        Assert.Equal(saved[1], await next.PrepareRefundAsync(shops[1], saved[1]));
+        foreach (var wrong in new[] { shops[0], shops[1] })
+        {
+            var expected = wrong == shops[0] ? "MERCHANT_DISABLED" : "MERCHANT_BINDING_MISMATCH";
+            Assert.Equal(expected, (await Assert.ThrowsAsync<GlobalPayException>(() =>
+                next.PrepareRefundAsync(wrong, saved[0]))).ProviderErrorCode);
+            Assert.Equal(expected, (await Assert.ThrowsAsync<GlobalPayException>(() =>
+                next.RefundAsync(wrong, saved[0]))).ProviderErrorCode);
+        }
+        Assert.Equal(3, store.Loads);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("airwallex")]
+    [InlineData("momo")]
+    [InlineData("zalopay")]
     public async Task IdenticalReferencesAcrossTenantsStaySeparateWhenOneReaderCancels(string channel)
     {
         var store = new TestMerchantStore();
