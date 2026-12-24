@@ -30,6 +30,14 @@ if (args is ["recover", "momo" or "zalopay", _] or ["refund", "airwallex" or "mo
     return;
 }
 
+if (args is ["capabilities", var settings])
+{
+    var worker = new CapabilitySmoke(() => File.ReadAllText(settings));
+    while (Console.ReadLine() is { } input)
+        Console.WriteLine(await worker.ReadAsync(long.Parse(input, System.Globalization.CultureInfo.InvariantCulture)));
+    return;
+}
+
 if (args is ["airwallex", var paymentDatabase])
 {
     await AirwallexWorker.Run(paymentDatabase);

@@ -53,6 +53,7 @@ try
         .ConfigurePrimaryHttpMessageHandler(() => new RecordedChannel());
     using var dynamicRoot = dynamicServices.BuildServiceProvider(validateScopes: true);
     await ExerciseExternal(dynamicRoot.GetRequiredService<IPaymentGateway>(), store);
+    await CapabilitySmoke.Run();
     await AirwallexRecoverySmoke.Run();
     foreach (var channel in new[] { "airwallex", "momo", "zalopay" })
     {
@@ -69,7 +70,7 @@ try
     }
     Console.WriteLine("PASS FindPaymentAsync on all three channels, lost responses, restored identifiers and Vietnam midnight");
     Console.WriteLine("PASS Airwallex scoped login, lost response, restored binding, merchant lookup, signed metadata and capture checks");
-    Console.WriteLine("PASS standalone + DI, cache diagnostics, prefilter, eviction, fixed + dynamic, three channels, rotation, capture and redirect recovery, payments, queries, refunds, signatures, configuration pages, subscriptions");
+    Console.WriteLine("PASS standalone + DI, cache diagnostics, prefilter, eviction, fixed + dynamic, three channels, capabilities, rotation, capture and redirect recovery, payments, queries, refunds, signatures, configuration pages, subscriptions");
     return 0;
 }
 catch (Exception error)
@@ -134,6 +135,9 @@ static async Task ExerciseExternal(IPaymentGateway gateway, SmokeStore store)
     var merchant = await gateway.GetRegistrationAsync(scope, PaymentProviders.Airwallex);
     store.Revision++;
     ((IMerchantCacheInvalidator)gateway).Invalidate(merchant.Binding.Address, store.Revision);
+    var rotated = await gateway.GetCapabilitiesAsync(merchant.Binding);
+    Check(rotated.Revision == store.Revision && rotated.Supports(PaymentCapability.QueryBanks) && store.Loads == 3,
+        "metadata-only discovery after rotation");
     await gateway.GetAirwallexBanksAsync(merchant.Binding, "bank");
     Check(store.Loads == 4, "merchant rotation");
 }
@@ -155,6 +159,16 @@ static async Task Exercise(IPaymentGateway gateway)
     {
         var binding = registration.Binding;
         var key = binding.ProviderKey;
+        var capabilities = await gateway.GetCapabilitiesAsync(binding);
+        Check(capabilities.Binding == binding && capabilities.Revision == registration.Revision &&
+            capabilities.Supports(PaymentCapability.CreatePayment | PaymentCapability.QueryPayment |
+                PaymentCapability.FindPayment | PaymentCapability.PrepareRefund | PaymentCapability.Refund |
+                PaymentCapability.QueryRefund | PaymentCapability.VerifyPaymentNotification | PaymentCapability.QueryPaymentMethods) &&
+            capabilities.Supports(PaymentCapability.ManageWebhooks | PaymentCapability.QueryBanks |
+                PaymentCapability.VerifyRefundNotification) == (key == PaymentProviders.Airwallex) &&
+            capabilities.Supports(PaymentCapability.ConfirmPayment) == (key == PaymentProviders.Momo) &&
+            capabilities.Supports(PaymentCapability.GenerateOrderId | PaymentCapability.GenerateRefundRequestId |
+                PaymentCapability.ValidateRefund) == (key == PaymentProviders.ZaloPay), "bound capability discovery");
         var value = key == PaymentProviders.Airwallex ? Money.Usd(50) : Money.Vnd(50000);
         var choice = await gateway.ResolveBindingAsync(scope, key, new CreatePaymentRequest
         {

@@ -133,6 +133,39 @@ public sealed class MerchantProcessTests
         finally { File.Delete(path); }
     }
 
+    [Fact]
+    public async Task CapabilityDiscoveryRebuildsAllThreeChannelsAcrossMissedNotificationsAndRestarts()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"gp-capabilities-{Guid.NewGuid():N}.txt");
+        try
+        {
+            File.WriteAllText(path, "1 active admin journal callback");
+            await using var subscriber = new Node("capabilities", path);
+            await using (var missed = new Node("capabilities", path))
+            {
+                const string initial = "1:Active:True 1:Active:True 1:Active:True";
+                await Task.WhenAll(subscriber.Expect("0", initial), missed.Expect("0", initial));
+                File.WriteAllText(path, "2 active - - callback");
+                await Task.WhenAll(subscriber.Expect("2", "2:Active:False 2:Active:False 2:Active:True"),
+                    missed.Expect("0", initial)); // Opt-in TTL is still in effect on this node.
+            }
+
+            await using (var restarted = new Node("capabilities", path))
+            {
+                await restarted.Expect("0", "2:Active:False 2:Active:False 2:Active:True");
+                File.WriteAllText(path, "3 draining admin journal callback");
+                const string draining = "3:Draining:False 3:Draining:True 3:Draining:False";
+                await Task.WhenAll(subscriber.Expect("3", draining), restarted.Expect("3", draining));
+            }
+
+            File.WriteAllText(path, "4 revoked admin journal callback");
+            await using var cold = new Node("capabilities", path);
+            const string revoked = "disabled disabled disabled";
+            await Task.WhenAll(subscriber.Expect("4", revoked), cold.Expect("0", revoked));
+        }
+        finally { File.Delete(path); }
+    }
+
     private sealed class Node : IAsyncDisposable
     {
         private readonly Process _child;
