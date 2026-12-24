@@ -109,11 +109,31 @@ public interface IPaymentAuthorization
     string ProviderAuthorizationId { get; }
 }
 
+internal static class PaymentMetadata
+{
+    internal static IReadOnlyDictionary<string, string>? Snapshot(IReadOnlyDictionary<string, string>? source)
+    {
+        if (source == null) return null;
+        var copy = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var entry in source) copy.Add(entry.Key, entry.Value);
+        return new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(copy);
+    }
+}
+
 /// <summary>
 /// Unified result of creating or querying a payment.
 /// </summary>
 public sealed record PaymentResult
 {
+    private readonly IReadOnlyDictionary<string, string>? _metadata;
+    /// <summary>Provider-reported metadata. Null if omitted. Project only approved keys into logs or responses.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyDictionary<string, string>? Metadata
+    {
+        get => _metadata;
+        init => _metadata = PaymentMetadata.Snapshot(value);
+    }
+
     // Legacy transaction fields may also carry client tokens. Only format normalized values.
     public override string ToString() => $"PaymentResult({ProviderKey}, {Status})";
 
@@ -270,6 +290,17 @@ public sealed record WebhookRawContext
 /// </summary>
 public sealed record WebhookEvent
 {
+    public override string ToString() => $"WebhookEvent({ProviderKey}, {PaymentStatus})";
+
+    private readonly IReadOnlyDictionary<string, string>? _metadata;
+    /// <summary>Provider-reported metadata. Null if omitted. Project only approved keys into logs or responses.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyDictionary<string, string>? Metadata
+    {
+        get => _metadata;
+        init => _metadata = PaymentMetadata.Snapshot(value);
+    }
+
     /// <summary>Authenticated subscription identity. Never use it as a delegated API authorization header.</summary>
     public string? SubscriptionAccountId { get; init; }
     public PaymentIdentifiers? Identifiers { get; init; }

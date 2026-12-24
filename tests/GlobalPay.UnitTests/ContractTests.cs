@@ -147,6 +147,36 @@ public sealed class ContractTests
     }
 
     [Fact]
+    public void ObservedPaymentMetadataIsAnOrdinalSnapshotAndIsNotLogged()
+    {
+        var source = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["type"] = "private-value" };
+        var result = new PaymentResult
+        {
+            ProviderKey = PaymentProviders.Airwallex, MerchantOrderId = "o", ProviderTransactionId = "pi",
+            Amount = Money.Hkd(100), Status = PaymentStatus.Succeeded, Metadata = source
+        };
+        var notice = new WebhookEvent
+        {
+            ProviderKey = result.ProviderKey, MerchantOrderId = "o", ProviderTransactionId = "pi",
+            EventId = "e", EventType = "payment_intent.succeeded", Amount = result.Amount,
+            PaymentStatus = result.Status, Metadata = source
+        };
+        source.Clear();
+        foreach (var snapshot in new[] { result.Metadata!, notice.Metadata! })
+        {
+            Assert.Equal("private-value", snapshot["type"]);
+            Assert.False(snapshot.ContainsKey("TYPE"));
+            Assert.Throws<NotSupportedException>(() => ((IDictionary<string, string>)snapshot).Clear());
+        }
+        Assert.Null((result with { Metadata = null }).Metadata);
+        Assert.Empty((notice with { Metadata = source }).Metadata!);
+        Assert.DoesNotContain("private-value", result.ToString());
+        Assert.DoesNotContain("private-value", new PaymentNotification(notice).ToString());
+        Assert.DoesNotContain("private-value", JsonSerializer.Serialize(result, PaymentResultTestContext.Default.PaymentResult));
+        Assert.DoesNotContain("private-value", JsonSerializer.Serialize(notice, PaymentResultTestContext.Default.WebhookEvent));
+    }
+
+    [Fact]
     public void RefundQueryDoesNotInventAnAmountOrTransactionId()
     {
         var result = new RefundQueryResult
@@ -163,4 +193,5 @@ public sealed class ContractTests
 }
 
 [JsonSerializable(typeof(PaymentResult))]
+[JsonSerializable(typeof(WebhookEvent))]
 internal partial class PaymentResultTestContext : JsonSerializerContext { }

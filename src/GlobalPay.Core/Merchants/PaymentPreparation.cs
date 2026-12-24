@@ -65,12 +65,8 @@ internal static class SelectedPayment
     internal static CreatePaymentRequest SnapshotMetadata(CreatePaymentRequest request)
     {
         if (request.Metadata == null) return request;
-        var copy = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var item in request.Metadata) copy.Add(item.Key, item.Value);
-        return request with
-        {
-            Metadata = copy.Count == 0 ? null : new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(copy)
-        };
+        var copy = PaymentMetadata.Snapshot(request.Metadata);
+        return request with { Metadata = copy is { Count: > 0 } ? copy : null };
     }
 
     // A stable comparison of terms, not an authentication token. Use length-delimited fields
