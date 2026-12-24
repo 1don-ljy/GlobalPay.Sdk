@@ -63,18 +63,49 @@ public sealed class MerchantProcessTests
         }
     }
 
+    [Fact]
+    public async Task TimedOutCreationIsRecoveredOnceAcrossConcurrentPollingCallbacksAndRestarts()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"gp-intent-{Guid.NewGuid():N}.db");
+        try
+        {
+            await using (var submit = new Node("airwallex", path))
+                await submit.Expect("create", "timeout");
+
+            await using (var poll = new Node("airwallex", path))
+            await using (var webhook = new Node("airwallex", path))
+            {
+                Assert.NotEqual(poll.Id, webhook.Id);
+                await poll.Expect("partial", "hold");
+                await webhook.Expect("conflict", "hold");
+                await poll.Expect("totals", "unlinked 0 0");
+                // Both readers see a successful payment before either can apply it.
+                await Task.WhenAll(poll.Expect("lookup", "int_a"), webhook.Expect("notify", "int_a"));
+                await Task.WhenAll(poll.Expect("apply", "ok"), webhook.Expect("apply", "ok"));
+                await webhook.Expect("totals", "int_a 100 1");
+            }
+
+            await using var replay = new Node("airwallex", path);
+            await replay.Expect("notify", "int_a");
+            await replay.Expect("apply", "ok");
+            await replay.Expect("totals", "int_a 100 1");
+        }
+        finally { File.Delete(path); }
+    }
+
     private sealed class Node : IAsyncDisposable
     {
         private readonly Process _child;
         public int Id => _child.Id;
 
-        public Node(string primary, string replica, string name, string mode)
+        public Node(params string[] args)
         {
             var info = new ProcessStartInfo("dotnet")
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true,
-                ArgumentList = { Path.Combine(AppContext.BaseDirectory, "GlobalPay.CacheNode.dll"), primary, replica, name, mode }
+                ArgumentList = { Path.Combine(AppContext.BaseDirectory, "GlobalPay.CacheNode.dll") }
             };
+            foreach (var arg in args) info.ArgumentList.Add(arg);
             _child = Process.Start(info) ?? throw new InvalidOperationException("Could not start cache worker.");
         }
 

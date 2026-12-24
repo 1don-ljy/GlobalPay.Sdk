@@ -4,6 +4,12 @@ using GlobalPay.Http;
 using GlobalPay.Providers.Airwallex;
 using GlobalPay.Samples;
 
+if (args is ["airwallex", var paymentDatabase])
+{
+    await AirwallexWorker.Run(paymentDatabase);
+    return;
+}
+
 if (args is ["momo", var database])
 {
     await MomoWorker.Run(database);
