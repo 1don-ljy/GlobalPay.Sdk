@@ -11,7 +11,7 @@ namespace GlobalPay.Providers.Momo;
 /// Official Vietnam MoMo Pay v2 payment provider implementation.
 /// Supports PayUrl, App-to-App DeepLink, VietQR/MoMo QR, Query, Refund, and alphabetical HMAC-SHA256 IPN verification.
 /// </summary>
-public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
+public sealed partial class MomoPaymentProvider : IPaymentLookupProvider, IRefundablePaymentProvider, IRefundQueryProvider, IWebhookPaymentProvider, IPaymentMethodQueryProvider, IPaymentMerchantIdentity
 {
     private readonly IPaymentHttpTransport _transport;
     private readonly MomoOptions _options;
@@ -163,6 +163,21 @@ public sealed partial class MomoPaymentProvider : IRefundablePaymentProvider, IR
             RawStatusCode = response.ResultCode.ToString(CultureInfo.InvariantCulture),
             StatusMessage = response.Message
         };
+    }
+
+    async Task<PaymentResult?> IPaymentLookupProvider.FindPaymentAsync(QueryPaymentRequest request, CancellationToken ct)
+    {
+        if (request == null) throw new ArgumentNullException(nameof(request));
+        if (request.ExpectedAmount is { } amount && amount.Currency != Currency.VND)
+            throw new ArgumentException("MoMo payments require VND.", nameof(request));
+        _ = GetOptions(request.ProviderOptions);
+        // Only the bare legacy form asserts that the merchant reference itself was sent as orderId.
+        // Never reconstruct an identified attempt from its request ID or settlement transaction.
+        if (request.ResolveOrderId(ProviderKey) == null && (request.Payment != null || request.ProviderTransactionId != null))
+            throw new ArgumentException("Supply the original MoMo orderId for this payment.", nameof(request));
+
+        // Result 42 can mean either an invalid ID or no match. Preserve the query error and hold evidence.
+        return await QueryPaymentAsync(request, ct).ConfigureAwait(false);
     }
 
     public async Task<PaymentResult> QueryPaymentAsync(
